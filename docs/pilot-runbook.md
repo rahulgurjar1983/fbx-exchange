@@ -297,7 +297,8 @@ types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on 
 ### The GitHub release role
 
 `deploy/aws/terraform/release` makes what a GitHub-hosted job needs in the pilot account: GitHub's identity
-provider, the role `fbx-pilot-images` and the private bucket for the build cache. It has its own state, so the
+provider, the roles `fbx-pilot-images` and `fbx-pilot-release`, the private release bucket, and the endpoint a
+release reaches the host's SSH through. It has its own state, so the
 automatic applies above never touch it, and an IAM change is always a person's:
 
 ```
@@ -306,9 +307,24 @@ AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
 gh variable set FBX_PILOT_IMAGES --body hosted
 ```
 
-The plan adds 10 resources and changes none (9 when the account already holds the provider). From then on
+The plan adds 17 resources and changes none (one less when the account already holds the provider). From then on
 `pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
 FBX_PILOT_IMAGES`; the deploy runner builds them again.
+
+**Releases from a hosted runner.** Put the inputs in the bucket, then switch:
+
+```
+AWS_PROFILE=fbx-pilot deploy/aws/release-runner.sh seed
+gh variable set FBX_RELEASE_RUNNER --body hosted
+gh workflow run deploy-pilot.yml --ref main
+```
+
+`seed` copies the host's pinned key, the SSH key, the invite list, the SMTP file, the age recipients, the Terraform
+outputs and the last three rollouts' records. Run it again when one of them changes, such as a new invite. The records
+and full logs of hosted releases are in the bucket under `state/`; read them with
+`AWS_PROFILE=fbx-pilot aws s3 cp --recursive s3://fbx-pilot-release-688090942172-us-east-1-an/state/logs/ .`.
+To go back to the home runner, delete the variable: `gh variable delete FBX_RELEASE_RUNNER`. Keep the home runner until
+one hosted release was live and closed.
 
 ### Activate the cost tag
 

@@ -20,7 +20,7 @@ defaults:
 jobs:
   deploy:
     if: >-
-      github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
+      github.ref == 'refs/heads/main' && vars.FBX_RELEASE_RUNNER != 'hosted' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
       && contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event.workflow_run.event)))
     runs-on: fbx-deploy
@@ -51,3 +51,35 @@ jobs:
       - name: keep the count of unread feedback in the runner's private record, never in this log
         if: ${{ !cancelled() }}
         run: deploy/aws/pilot-feedback-watch.sh
+
+  hosted:
+    if: >-
+      github.ref == 'refs/heads/main' && vars.FBX_RELEASE_RUNNER == 'hosted' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+      && contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event.workflow_run.event)))
+    runs-on: ubuntu-24.04
+    environment:
+      name: pilot
+      deployment: false
+    concurrency:
+      group: deploy-pilot
+      cancel-in-progress: false
+    timeout-minutes: 58
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      deployments: write
+      id-token: write
+      issues: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        timeout-minutes: 5
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: deploy the newest green commit of main to the pilot with the release role, or stop with one line saying why
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: deploy/aws/release-runner.sh run
