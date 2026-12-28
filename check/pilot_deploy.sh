@@ -252,6 +252,7 @@ done
   || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode with exchange_ami unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt, issue #203)" >&2; exit 1; }
 echo "PASS I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode (W2's gate), through the real Terraform with exchange_ami unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; plan, apply and destroy carry -input=false"
 python3 -I "$root/check/runbook_tfvars.py"
+python3 -I "$root/check/runbook_breach.py"
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"

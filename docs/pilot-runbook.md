@@ -772,17 +772,29 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 restart cannot help: the on-call clears one proven to be the bucket's lifecycle expiry, on
 certification only, as below. Any other breach goes to the owner.
 
-These steps run on the pilot host from `/opt/fbx/deploy`. Load the stack's settings once, the
-same set the recovery's R4 uses, so `$FBX_COMPOSE` is defined for every command below:
+These steps run on the pilot host from `/opt/fbx/deploy`. Run the whole procedure from a root
+shell (`sudo -i`, or a root script): `/opt/fbx/host.env` is root-only, so an admin shell cannot
+load it. The host's own scripts run the AWS CLI from the
+`public.ecr.aws/aws-cli/aws-cli:2.22.0` container, not a host `aws`; its credentials come from
+the instance role, so do not export `AWS_PROFILE=fbx-pilot` in this shell; that profile is the
+operator machine's. Do not prefix the compose commands with `sudo -E`; the settings are already
+exported in this shell. Load the stack's settings once, the same set the recovery's R4 uses, so
+`$FBX_COMPOSE` is defined for every command below:
 
 ```bash
 cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
 export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
 ```
 
+Do not feed these steps to a shell over stdin (`ssh host 'bash -s' < file`): the first compose
+`exec` or `run` reads the rest of the script as its stdin and every later step is silently
+skipped. Copy the script to the host and run it there, and close stdin on each compose `exec` or
+`run` below (`< /dev/null`) unless it pipes input on purpose.
+
 1. Do not restart the exchange or edit the row. Keep the evidence: the row, the refusal lines,
    the exchange's log since the last start, and every version at that key
-   (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
+   (`docker run --rm public.ecr.aws/aws-cli/aws-cli:2.22.0 s3api list-object-versions \
+   --region <region> --bucket <bucket> --prefix <key>`).
 
 2. A breach is the lifecycle's, not a deletion or a tamper, only when the versions show:
    - the current version is a delete marker stamped `00:00:00Z` (the lifecycle writes one at a
@@ -790,10 +802,19 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
    - that midnight is the first at or after the object's creation (`LastModified`, whole
      seconds) plus `FBX_ARCHIVE_EXPIRY_DAYS` days, with no round-up when creation plus the days
      is already a midnight;
-   - the exchange host's clock is not behind S3's: `chronyc tracking` on the host reports an
-     offset within a second of UTC. The walk counts from the segment's last-record time on the
+   - the exchange host's clock was not behind S3's while the breach was decided: `chronyc tracking`
+     reports an offset within a second of UTC now, and the chrony journal from the segment's
+     last-record time to the walk's time (`journalctl -u chrony --since <start> --until <end>`)
+     shows no `System clock` step. The walk counts from the segment's last-record time on the
      exchange's clock while `LastModified` is S3's, so a host clock behind S3's would call a
-     removal lawful before S3 could write it. Keep the output with the evidence;
+     removal lawful before S3 could write it. That timestamp was taken when the segment was
+     written, `FBX_ARCHIVE_EXPIRY_DAYS` days before the marker, so the marker's day alone would
+     miss a clock step then. This proves the offset now and that the journal records no clock
+     step across that span. It does not prove the offset at the exact instant: chrony also
+     corrects small offsets by slewing, which leaves no journal line, and journal silence also
+     fits a chronyd that was not running. If the journal does not cover that span or the host's
+     clock history is in doubt, the breach is not proven: tell the owner. Keep both outputs
+     with the evidence;
    - no other version of the key holds other bytes or an earlier delete marker.
 
    The breach recorded at 21:20:45Z on 2026-12-13 met this for `.../00000000000004100197`:
@@ -804,17 +825,17 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
    `psql` below (stopping the `fbx-pilot` unit would take PostgreSQL down too):
 
    ```bash
-   sudo -E docker compose $FBX_COMPOSE stop exchange
+   docker compose $FBX_COMPOSE stop exchange
    ```
 
    Then clear exactly that row as the postgres superuser, substituting the recorded values (the
    `WHERE` refuses any other breach; exactly one row must change):
 
    ```bash
-   sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 \
+   docker compose $FBX_COMPOSE exec -T postgres psql -X -At -v ON_ERROR_STOP=1 \
      -U postgres -d journal -c \
      "UPDATE archive_walk SET breach = NULL, breach_first = NULL, breach_generation = NULL \
-      WHERE id = 1 AND breach_first = <n> AND breach = '<the recorded text>' RETURNING id;"
+      WHERE id = 1 AND breach_first = <n> AND breach = '<the recorded text>' RETURNING id;" < /dev/null
    ```
 
 4. The exchange also latched the same breach in `FBX_DATA_DIR/archive-breach` (the stack's
@@ -827,8 +848,8 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
    proven case and only with the exchange stopped, using the stack's Compose settings:
 
    ```bash
-   sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
-     -ec 'cat /var/lib/fbx/archive-breach; rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+   docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+     -ec 'cat /var/lib/fbx/archive-breach; rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx' < /dev/null
    ```
 
    Clear both the row and the marker, or neither. With the row cleared and the marker left, the
@@ -839,7 +860,7 @@ export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.i
    not this step. Once both are clear, restart the whole stack with
    `sudo systemctl restart fbx-pilot` (its unit carries the custody overlay and launch terms that a
    bare Compose command would drop) and wait for its clean startup walk (`archive walk: ... done
-   in ... ms` in `sudo -E docker compose $FBX_COMPOSE logs exchange`) before trading resumes.
+   in ... ms` in `docker compose $FBX_COMPOSE logs exchange`) before trading resumes.
 
 5. Any other breach — another version, an object that is not the segment's bytes, a weak lock, a
    missing object younger than the expiry, or a marker not at a lawful midnight — is not cleared.
@@ -2181,7 +2202,7 @@ blocked even after a clean startup audit.
 
 ```bash
 sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
-  -ec 'rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+  -ec 'rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx' < /dev/null
 ```
 
 **R13. Resume the rails with two keys.** Only after R12 passed, and after the archive breach
