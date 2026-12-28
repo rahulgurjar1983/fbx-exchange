@@ -364,9 +364,10 @@ the control that was pressed. Sentence case is drawn by CSS (`::first-letter`), 
 page, which the checks read, does not change.
 
 A single order's cancel owns its status line: `order <id> cancelled`, `cancel queued: …`,
-`not cancelled: …` and the unknown-outcome line all carry the order, and a redraw that drops the
-order never replaces that line with `order <id> is no longer open` (`orderGone` in app.js). A
-status set by anything else is replaced as before.
+`not cancelled: …`, the unknown-outcome line and a refusal such as `too many requests; wait a
+moment` all carry the order, and a redraw that drops the order never replaces that line with
+`order <id> is no longer open` (`orderGone` in app.js). A status set by anything else is replaced
+as before.
 
 ## 9. Order and key cards
 
