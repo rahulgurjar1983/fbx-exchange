@@ -1154,7 +1154,7 @@ def snapshots_needed(tmp):
         problems.append(f"once needs-snapshots says no the deploy should go on: {rc} {out[-300:]}")
     s = Rig(tmp / "snapshots-stale")
     s.touch("needs", "yes the run on main's head upgraded from another release")
-    s.run("upgrade-snapshots.yml", s.to, event="schedule")
+    s.run("upgrade-snapshots.yml", s.to, event="push")
     rc, out = s.go()
     if rc != 0 or s.state()["dispatches"] != [{"workflow": "upgrade-snapshots.yml", "ref": "main"}] or s.calls():
         problems.append(f"a successful run on main's head that this deploy did not start and that does not qualify should start one fresh run and never fall through to the gate: {rc} {s.state()['dispatches']} {out[-300:]}")
