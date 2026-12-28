@@ -437,6 +437,7 @@ fn config() -> AppConfig {
         sessions: None,
         daily: fbx_api::sign_up::Daily::default(),
         open_registration: false,
+        invites_enforced: false,
         lookup_bound: Duration::from_mins(1),
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -1008,6 +1009,48 @@ async fn markets_needs_no_key_and_states_the_fee() {
     assert_eq!(v["market"], "BTC/USDT");
     assert_eq!(v["taker_fee_micros"], 4_000);
     assert_eq!(v["seal_interval_ms"], 3_600_000);
+}
+
+async fn markets_with(config: AppConfig) -> Value {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config,
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::new(FixedFeed::new(None)),
+    ))
+    .await;
+    markets_of(&s).await
+}
+
+#[tokio::test]
+async fn markets_say_whether_sign_up_is_open_or_by_invitation() {
+    let mut invited = markets_with(AppConfig {
+        invites_enforced: true,
+        ..config()
+    })
+    .await;
+    let mut open = markets_with(config()).await;
+    assert_eq!(invited["sign_up"], "invited", "{invited}");
+    assert_eq!(open["sign_up"], "open", "{open}");
+    for body in [&mut invited, &mut open] {
+        let fields = body.as_object_mut().expect("an object");
+        fields.remove("sign_up");
+        fields.remove("watermark").expect("a watermark");
+    }
+    assert_eq!(invited, open, "the setting changes nothing else");
 }
 
 #[tokio::test]

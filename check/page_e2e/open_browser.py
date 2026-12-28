@@ -28,6 +28,7 @@ SIGN_UP_REFUSED = "too many sign-ups from your network; try again in an hour"
 SENT = "thank you; your feedback was sent"
 MARKUP_REFUSED = "feedback cannot contain < or > or control characters"
 REGISTRATION = "/auth/self-service/registration?flow="
+HINT = "You are not signed in. If you want an answer, include your email address."
 OUTAGE = "the exchange is not answering; try again shortly"
 
 
@@ -41,8 +42,10 @@ def shoot(page, name):
 def sign_up_screen(page):
     page.goto("/")
     b.heading(page, "Sign in")
+    b.sign_up_fact(page, "open")
     page.get_by_role("button", name="Create an account").click()
     b.heading(page, "Sign up")
+    b.sign_up_line(page, b.SIGN_UP_LINES["open"])
 
 
 def terms_line_and_page(run):
@@ -124,7 +127,7 @@ def signed_out_feedback(run, words):
     box = feedback_form(page)
     if page.get_by_label("You may reply to my account email").count():
         b.fail("a signed-out visitor is offered a reply to an account email they do not have")
-    expect(page.get_by_text("You are not signed in, so we cannot reply.")).to_be_visible()
+    expect(page.get_by_text(HINT, exact=True)).to_be_visible()
     shoot(page, "feedback-signed-out")
     box.fill(words)
     page.get_by_role("button", name="Send", exact=True).click()

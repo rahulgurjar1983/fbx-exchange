@@ -3872,7 +3872,7 @@ fn catching_up(answer: &(u16, serde_json::Value)) -> bool {
         )
 }
 
-async fn generation(addr: SocketAddr) -> String {
+async fn markets_served(addr: SocketAddr) -> Value {
     for _ in 0..RESUMING_TRIES {
         let answer = http(
             addr,
@@ -3882,10 +3882,7 @@ async fn generation(addr: SocketAddr) -> String {
         if !catching_up(&answer) {
             let (status, v) = answer;
             assert_eq!(status, 200, "{v}");
-            return v["watermark"]["gen"]
-                .as_str()
-                .expect("a generation")
-                .to_owned();
+            return v;
         }
         #[expect(
             clippy::disallowed_methods,
@@ -3894,6 +3891,13 @@ async fn generation(addr: SocketAddr) -> String {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("/v1/markets still answered 503 while catching up after {RESUMING_TRIES} tries");
+}
+
+async fn generation(addr: SocketAddr) -> String {
+    markets_served(addr).await["watermark"]["gen"]
+        .as_str()
+        .expect("a generation")
+        .to_owned()
 }
 
 const RESUMING_TRIES: u64 = 100;
@@ -6634,6 +6638,43 @@ async fn open_registration_starts_without_reading_an_invite_list_and_false_or_un
         assert!(
             stderr.contains("FBX_REGISTRATION_INVITES"),
             "{setting:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_running_binary_says_invited_with_a_list_and_open_with_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let listed = write(dir.path(), "invites", "tester@example.test\n");
+    let listed = ("FBX_REGISTRATION_INVITES", listed.to_str().expect("UTF-8"));
+    let (open, closed) = (
+        ("FBX_OPEN_REGISTRATION", "true"),
+        ("FBX_OPEN_REGISTRATION", "false"),
+    );
+    for (settings, want) in [
+        (vec![listed], "invited"),
+        (vec![listed, closed], "invited"),
+        (vec![open], "open"),
+        (vec![listed, open], "open"),
+        (vec![], "open"),
+    ] {
+        let mut overrides = settings.clone();
+        overrides.extend([
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+        ]);
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let addr = x.addr().await;
+        let markets = markets_served(addr).await;
+        assert_eq!(markets["sign_up"], want, "{settings:?}: {markets}");
+        assert!(
+            !markets.to_string().contains("example.test"),
+            "no address: {markets}"
         );
     }
 }

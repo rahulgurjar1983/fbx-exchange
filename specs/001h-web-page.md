@@ -65,7 +65,7 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    code" repeats the first submission. Then it goes to Sign in.
    - The proxy's 403 `invite` (an address the invite list does not hold, spec 1l): "Sign-up is by
      invitation, and this address cannot sign up. Check that you typed the exact address you were
-     invited with." It is the same words for any address the list does not hold, registered or
+     invited with. To ask for an invitation, use Send feedback on the sign-in page." It is the same words for any address the list does not hold, registered or
      not: the 403 says only that the list does not hold the address (spec 1l), and a registered
      address taken off the list gets the same 403. A listed address that is already registered
      still gets Kratos's own 400 message, as before. The outage words ("the exchange is not answering") stay for a

@@ -92,6 +92,7 @@ impl std::fmt::Debug for CsrfKeys {
 
 /// The API's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
@@ -122,6 +123,9 @@ pub struct AppConfig {
     /// Whether sign-up is open to anyone (`FBX_OPEN_REGISTRATION`): then the faucet also limits
     /// the claims one network may make; with invitations enforced it does not.
     pub open_registration: bool,
+    /// Whether only listed addresses may sign up: `FBX_REGISTRATION_INVITES` is set and
+    /// `open_registration` is false. `GET /v1/markets` says it as `sign_up`.
+    pub invites_enforced: bool,
     /// The bound on each database call a request makes: `LOOKUP_BOUND`.
     pub lookup_bound: Duration,
     /// The commands the service task's queue holds: `REQUEST_QUEUE` (spec 1s section 3).
@@ -6050,6 +6054,14 @@ async fn markets_answer(st: &AppState) -> Response {
             ),
             ("faucet".to_owned(), json!(st.config.faucet && faucet)),
             ("rails".to_owned(), Value::Array(rails)),
+            (
+                "sign_up".to_owned(),
+                json!(if st.config.invites_enforced {
+                    "invited"
+                } else {
+                    "open"
+                }),
+            ),
         ]);
     }
     (StatusCode::OK, Json(body)).into_response()

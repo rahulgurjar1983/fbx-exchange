@@ -1120,13 +1120,10 @@ u10() {
   out="$(host_script feedback-count)"
   unlisted="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\1/p' <<<"$out")"
   smoke="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\2/p' <<<"$out")"
-  [[ "$unlisted" =~ ^[0-9]+$ && "$smoke" =~ ^[0-9]+$ ]] || refuse "the host gave no feedback count"
+  [[ "$unlisted" =~ ^[0-9]+$ && "$smoke" =~ ^[0-9]+$ && "$unlisted" -ge "$smoke" ]] || refuse "the host gave no feedback count"
   others=$((unlisted - smoke))
-  if [ "$others" != 0 ]; then
-    echo "FAIL $step: $others unread feedback rows are not the smoke's; nothing was marked read; the owner reads them first (docs/pilot-runbook.md)" >&2
-    return 41
-  fi
-  pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
+  echo "$others unread feedback rows are not the smoke's, $smoke are; none marked read" > "$rolldir/feedback.txt"
+  pass "$(cat "$rolldir/feedback.txt"): the overseer reads them with pilot-feedback.sh (docs/pilot-runbook.md)"
 }
 judge_snapshots() {
   head="$(python3 -I "$here/rollout/snapshots.py" "$1" header)"
@@ -1263,7 +1260,7 @@ u12() {
     echo "-- comparison (U7)"; cat "$rolldir/compare.txt"
     echo "-- routes"; cat "$rolldir/routes.txt"
     echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
-    echo "-- feedback: the smoke's rows stay unread; the owner reads and marks them (docs/pilot-runbook.md)"
+    echo "-- feedback, counted at U10; the overseer reads it with pilot-feedback.sh, which marks it read (docs/pilot-runbook.md)"; cat "$rolldir/feedback.txt"
     echo "-- follow-up (F3), the exchange and its newest snapshot"; python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -E '^(T|NEWEST_SNAPSHOT|EXCH) '
     if has F3 breach; then
       echo "-- F3: a records snapshot failed and recovered: recorded as a breach (exit 46), not a pass"

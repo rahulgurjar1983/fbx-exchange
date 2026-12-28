@@ -1905,19 +1905,24 @@ def roll_smoke_and_feedback(rig):
         f.go(step=s)
     f.host("after", "feedback-count", lambda t: "FEEDBACK_UNLISTED 3 SMOKE 2\nDONE\n")
     rc, out, err = f.go()
-    later = [s for s in ("F1", "F2", "F3", "U12") if f.began("r", s)]
-    ended = [l for l in f.record("r") if l["event"] == "end"]
-    if rc != 41 or not ended or ended[-1]["step"] != "U10" or ended[-1]["exit"] != 41 or later or (f.fake / "feedback-run").exists() \
-            or "pilot-feedback.sh" in f.log() or "gh pr" in f.log():
-        problems.append(f"an unread row that is not the smoke's must stop the run at U10 with 41, mark nothing and run nothing after: "
-                        f"{rc} later {later} {(out + err)[-200:]}")
-    if "1 unread" not in out + err:
+    if rc != 75 or ends_of(f, "U10") != [0] or not f.began("r", "F3") or "pilot-feedback.sh" in f.log():
+        problems.append(f"an unread row that is not the smoke's must not stop the run at U10: {rc} {f.steps()[-3:]} {(out + err)[-200:]}")
+    if "1 unread" not in out:
         problems.append(f"U10 should name the count of unread rows that are not the smoke's (1): {(out + err)[-200:]}")
-    f.host("after", "feedback-count", lambda t: "FEEDBACK_UNLISTED 0 SMOKE 0\nDONE\n")
-    rc, out, err = f.go(step="U10")
+    rc, out, err = through(f, ("5001000",))
+    body = text(f.config / "rollout-r.txt")
+    if rc != 0 or "1 unread" not in body or (f.fake / "feedback-run").exists() or "pilot-feedback.sh" in f.log():
+        problems.append(f"the run should end with the count (1) in its record file and nothing marked read: {rc} {body[-600:]} {(out + err)[-200:]}")
+    for said in ("", "FEEDBACK_UNLISTED  SMOKE 2\n", "FEEDBACK_UNLISTED some SMOKE 2\n", "FEEDBACK_UNLISTED 1 SMOKE 2\n", "FEEDBACK_UNLISTED 2 SMOKE 2\n" * 2):
+        r.host("after", "feedback-count", lambda t: said + "DONE\n")
+        rc, out, err = r.go(step="U10")
+        if rc != 1 or "gave no feedback count" not in err:
+            problems.append(f"U10 took {said!r} as a count: {rc} {(out + err)[-200:]}")
+    r.host("after", "feedback-count", lambda t: "FEEDBACK_UNLISTED 0 SMOKE 0\nDONE\n")
+    rc, out, err = r.go(step="U10")
     if rc != 0:
         problems.append(f"with no unread row U10 should pass: {rc}")
-    check("R.12", "the_smoke_stops_the_run_on_failure_u10_marks_nothing_and_a_testers_row_stops_everything_after_it", problems)
+    check("R.12", "the_smoke_stops_the_run_on_failure_u10_marks_nothing_and_strangers_rows_are_counted_in_the_record_and_stop_nothing", problems)
 
 
 def next_ask(r):

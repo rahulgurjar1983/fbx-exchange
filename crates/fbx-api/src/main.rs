@@ -1753,6 +1753,7 @@ fn app_config(s: &Settings) -> AppConfig {
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         daily: fbx_api::sign_up::Daily::default(),
         open_registration: s.open_registration,
+        invites_enforced: s.registration_invites.is_some() && !s.open_registration,
         lookup_bound: fbx_budget::LOOKUP_BOUND,
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
