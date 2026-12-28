@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | idle | late | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -28,6 +28,7 @@ io_calm_wait_s=300
 io_calm_every_s=10
 follow_every_s=30
 f3_minutes=70
+f3_after_hour_s=120
 timeshift_from=1030
 timeshift_to=1330
 ready_wait_s=300
@@ -444,7 +445,7 @@ superseded() {
     cat "$file"
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || true
-    echo "-- not run in this rollout: U7 (comparison), U8 (routes), U9 (smoke), U10 (feedback), F1 to F3 (follow-ups), U12 (release pull request)"
+    echo "-- not run in this rollout: U7 (comparison), U8 (routes), U9 (smoke), U10 (feedback), F3 (follow-up), U12 (release pull request)"
     echo "-- what the later rollout proved: $later's U1 ended 0 at $(grep -F '"step":"U1","event":"end"' "$later_record" | grep -F '"exit":0}' | tail -1 | sed -nE 's/.*"time":"([^"]+)".*/\1/p'): the host ran $commit's W1 images and pilot-release at $pinned_commit named $commit"
     echo "-- deploy/aws/pilot-release on origin/main: $(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null || echo unreadable)"
   } > "$config/rollout-$id.txt"
@@ -747,7 +748,7 @@ extra_args() {
   shift
   [ "$#" -le 2 ] && return 0
   [ "$allow" = wait ] && [ "$#" = 3 ] && [ "$3" = --wait ] && return 0
-  refuse "only --wait may follow the input file, and only on all and F1 to F3; got: ${*:3}"
+  refuse "only --wait may follow the input file, and only on all and F3; got: ${*:3}"
 }
 pin_roll() {
   local commit="${1:?$step needs the commit}" input="${2:?$step needs the input file}"
@@ -1126,60 +1127,62 @@ u10() {
   fi
   pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
 }
-follow() {
-  local minutes="$1" base now due out head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch
-  shift
-  roll_args "$@"
-  base="$(field U7 begin t)"
-  [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
-  now="$(date +%s)"
-  due=$((base + minutes * 60))
-  if [ "${3:-}" = --wait ]; then
-    [ $((due - now)) -le $((minutes * 60)) ] || refuse "the clock stands $((due - now - minutes * 60)) s before U7 began, so the $minutes minute follow-up is further away than its offset"
-    while [ "$now" -lt "$due" ]; do
-      left=$((due - now))
-      echo "waiting $left s for the $minutes minute follow-up"
-      sleep "$((left < every ? left : every))"
-      now="$(date +%s)"
-    done
-  fi
-  if [ "$now" -lt "$due" ]; then
-    echo "not due: $minutes minutes after the restart is $((due - now)) s away; run the same command again then"
-    return 75
-  fi
-  out="$(host_script snapshots)"
-  if [ -f "$rolldir/snapshots-$minutes.txt" ]; then cp "$rolldir/snapshots-$minutes.txt" "$rolldir/snapshots-$minutes-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
-  printf '%s\n' "$out" > "$rolldir/snapshots-$minutes.txt"
-  head="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$minutes.txt" header)"
-  [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=0' <<<"$head")" = 1 ] || refuse "the exchange restarted after W8, or the evidence has no single EXCH line before its log lines"
-  before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
-  [[ "$before_epoch" =~ ^[0-9]+$ ]] || refuse "the before-record names no lease epoch"
-  code=0
-  verdict="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$minutes.txt" "$before_epoch")" || code=$?
-  if [ "$code" = 46 ]; then
-    printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "$rolldir/snapshots-$minutes-verdict.txt"
-    read -r _ failures first_at last_at works_at newest_at newest_epoch <<<"$(grep '^FIELDS ' <<<"$verdict")"
-    note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
-    grep -v '^FIELDS ' <<<"$verdict" >&2
-    echo "BREACH $step: $minutes minutes after the restart a records snapshot failed and recovered, and a newer snapshot from the new process is in the journal; recorded as a breach (exit 46), not a pass" >&2
-    return 46
-  fi
-  [ "$code" = 0 ] || refuse "the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
-  if [ "$minutes" = 70 ]; then
-    epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
-    [[ "$epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt "$before_epoch" ] || refuse "the newest snapshot is from epoch ${epoch:-none}, not from the new process (after epoch $before_epoch)"
-  fi
-  pass "$minutes minutes after the restart: no restart, no failed snapshot"
-}
-f1() { follow 15 "$@"; }
-f2() { follow 40 "$@"; }
-f3() { follow "$f3_minutes" "$@"; }
 judge_snapshots() {
   head="$(python3 -I "$here/rollout/snapshots.py" "$1" header)"
   before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
   [[ "$before_epoch" =~ ^[0-9]+$ ]] || refuse "the before-record names no lease epoch"
   code=0
   verdict="$(python3 -I "$here/rollout/snapshots.py" "$1" "$before_epoch")" || code=$?
+}
+f3() {
+  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch evidence="$rolldir/snapshots-$f3_minutes.txt"
+  roll_args "$@"
+  base="$(field U7 begin t)"
+  [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
+  now="$(date +%s)"
+  due=$(((base / 3600 + 1) * 3600 + f3_after_hour_s))
+  end=$((base + f3_minutes * 60))
+  if [ "${3:-}" = --wait ]; then
+    [ "$now" -ge "$base" ] || refuse "the clock stands $((base - now)) s before U7 began, so the follow-up is further away than its bound"
+    while [ "$now" -lt "$due" ]; do
+      left=$((due - now))
+      echo "waiting $left s for the first hourly snapshot after the restart"
+      sleep "$((left < every ? left : every))"
+      now="$(date +%s)"
+    done
+  fi
+  if [ "$now" -lt "$due" ]; then
+    echo "not due: 2 minutes after the first hour since the restart is $((due - now)) s away; run the same command again then"
+    return 75
+  fi
+  if [ -f "$evidence" ]; then cp "$evidence" "${evidence%.txt}-$(date -u +%Y%m%dT%H%M%SZ).txt"; fi
+  while :; do
+    now="$(date +%s)"
+    host_script snapshots > "$evidence"
+    judge_snapshots "$evidence"
+    [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=0' <<<"$head")" = 1 ] || refuse "the exchange restarted after W8, or the evidence has no single EXCH line before its log lines"
+    if [ "$code" = 46 ]; then
+      printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "${evidence%.txt}-verdict.txt"
+      read -r _ failures first_at last_at works_at newest_at newest_epoch <<<"$(grep '^FIELDS ' <<<"$verdict")"
+      note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
+      grep -v '^FIELDS ' <<<"$verdict" >&2
+      echo "BREACH $step: after the restart a records snapshot failed and recovered, and a newer snapshot from the new process is in the journal; recorded as a breach (exit 46), not a pass" >&2
+      return 46
+    fi
+    [ "$code" = 0 ] || refuse "the exchange logged a failed records snapshot: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"
+    epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
+    [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "the evidence does not name one newest snapshot and its epoch"
+    if [ "$epoch" -gt "$before_epoch" ]; then break; fi
+    [ "$now" -lt "$end" ] || refuse "the newest snapshot is from epoch $epoch, not from the new process (after epoch $before_epoch), $f3_minutes minutes after the restart"
+    if [ "${3:-}" != --wait ]; then
+      echo "not due: the new process has no snapshot in the journal yet, and has $((end - now)) s left; run the same command again then"
+      return 75
+    fi
+    left=$((end - now))
+    echo "the new process has no snapshot in the journal yet; asking again for up to $left s"
+    sleep "$((left < every ? left : every))"
+  done
+  pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
 }
 late() {
   local base now head before_epoch code verdict seen evidence="$rolldir/snapshots-late.txt"
@@ -1206,11 +1209,9 @@ late() {
   esac
 }
 u12() {
-  local record_file="$config/rollout-$id.txt" branch url wt now lost new f n
+  local record_file="$config/rollout-$id.txt" branch url wt now lost new
   roll_args "$@"
-  for f in F1 F2 F3; do
-    passed_last "$f" || breached "$f" || refuse "$f has not passed or recorded a records snapshot breach (exit 46); nothing is closed"
-  done
+  passed_last F3 || breached F3 || refuse "F3 has not passed or recorded a records snapshot breach (exit 46); nothing is closed"
   now="$(host_script sessions)"
   printf '%s\n' "$now" > "$rolldir/sessions-close.txt"
   python3 -I "$here/rollout/identities.py" "$rolldir/after/sessions.txt" "$rolldir/sessions-close.txt" > "$rolldir/identities-close.txt" || refuse "the after-record or the host gave no Kratos identity list that matches its count"
@@ -1240,15 +1241,12 @@ u12() {
     echo "-- routes"; cat "$rolldir/routes.txt"
     echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
     echo "-- feedback: the smoke's rows stay unread; the owner reads and marks them (docs/pilot-runbook.md)"
-    echo "-- follow-ups"; for n in 15 40 70; do echo "$n min: $(grep -c 'restarts=0' "$rolldir/snapshots-$n.txt" || true) restarts-zero line"; done
-    for f in F1 F2 F3; do
-      if has "$f" breach; then
-        n="$(case "$f" in F1) echo 15 ;; F2) echo 40 ;; *) echo 70 ;; esac)"
-        echo "-- $f: a records snapshot failed and recovered: recorded as a breach (exit 46), not a pass"
-        cat "$rolldir/snapshots-$n-verdict.txt"
-      fi
-    done
-    echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
+    echo "-- follow-up (F3), the exchange and its newest snapshot"; python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -E '^(T|NEWEST_SNAPSHOT|EXCH) '
+    if has F3 breach; then
+      echo "-- F3: a records snapshot failed and recovered: recorded as a breach (exit 46), not a pass"
+      cat "$rolldir/snapshots-$f3_minutes-verdict.txt"
+    fi
+    echo "-- unproven: a restart or a failed snapshot after F3 (auto-deploy.sh reads the host once more, $f3_minutes minutes or more after the restart, unless a newer rollout began); whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
   } > "$record_file"
   chmod 600 "$record_file"
   host_script lock drop "rollout-$id" >/dev/null
@@ -1281,9 +1279,7 @@ u12() {
     fi
     printf 'What: records that the pilot now runs %s, so the next upgrade rehearsal starts from it.\nVerify: the nightly upgrade-rehearsal job rehearses from it; not visible on the pilot, which is already on it (rollout %s).\nExpect: one file changes, deploy/aws/pilot-release; class B, docs class for CI.\n' "$commit" "$id" > "$rolldir/release-pr-body.txt"
     if done_ok W8R; then printf "Note: %s; the stack was recovered by hand (W8R); the outage budget was breached and U7 did not pass. The record file says what was done.\n" "$(w8r_sequence)" >> "$rolldir/release-pr-body.txt"; fi
-    for f in F1 F2 F3; do
-      if has "$f" breach; then printf 'Note: at %s a records snapshot failed (last at %s) and worked again at %s, with a newer snapshot at %s; recorded as a breach (exit 46), not a pass (issue #384).\n' "$f" "$(field "$f" breach last_failed_at)" "$(field "$f" breach works_again_at)" "$(field "$f" breach newest_snapshot_at)" >> "$rolldir/release-pr-body.txt"; fi
-    done
+    if has F3 breach; then printf 'Note: at %s a records snapshot failed (last at %s) and worked again at %s, with a newer snapshot at %s; recorded as a breach (exit 46), not a pass (issue #384).\n' F3 "$(field F3 breach last_failed_at)" "$(field F3 breach works_again_at)" "$(field F3 breach newest_snapshot_at)" >> "$rolldir/release-pr-body.txt"; fi
     url="$(cd "$root" && gh pr create --draft --base main --head "$branch" --title "pilot-release: the pilot runs ${commit:0:8}" --body-file "$rolldir/release-pr-body.txt")"
   fi
   echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
@@ -1372,7 +1368,7 @@ declined() {
   echo "NOT DECLINED $s: the host lock was not dropped as rollout-$id: another owner holds it or the host did not answer (lock.sh said: ${answer:-nothing}); this stop is not a clean decline" >&2
 }
 all() {
-  local s rc wait_flag="" f closed="" said
+  local s rc wait_flag="" said
   roll_args "$@"
   ! has superseded closed || refuse "rollout $id was closed as superseded by $(field superseded closed by); nothing more runs in it"
   not_declined
@@ -1380,7 +1376,7 @@ all() {
   trap all_stopped EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  for s in U1 U2 U3 C1 W1 U4 U5 U6 C2 W8 U7 U8 U9 U10 F1 F2 F3 U12; do
+  for s in U1 U2 U3 C1 W1 U4 U5 U6 C2 W8 U7 U8 U9 U10 F3 U12; do
     case "$s" in
       C1) if done_ok W1; then echo "SKIP $s: W1 has ended"; continue; fi ;;
       U5 | U6 | C2) if done_ok W8 || done_ok W8R; then echo "SKIP $s: W8 has ended"; continue; fi ;;
@@ -1388,7 +1384,7 @@ all() {
         if done_ok W8; then echo "SKIP $s: finished"; continue; fi ;;
       U7) if done_ok W8R && ended_with U7 45; then echo "SKIP U7: compared after W8R; not a pass"; continue; fi
         if done_ok U7; then echo "SKIP $s: finished"; continue; fi ;;
-      F1 | F2 | F3) if passed_last "$s"; then echo "SKIP $s: finished"; continue; fi
+      F3) if passed_last "$s"; then echo "SKIP $s: finished"; continue; fi
         if breached "$s"; then echo "SKIP $s: a records snapshot breach is recorded (exit 46); not a pass"; continue; fi ;;
       *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
     esac
@@ -1397,14 +1393,14 @@ all() {
     if ! began W8; then case "$before_play" in *" $s "*) said="$rolldir/all-$s.txt" ;; esac; fi
     case "$s" in
       W1) caught "$said" w1_with_retry || rc=$? ;;
-      F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
+      F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
       *) caught "$said" bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
     esac
     if [ "$s" = U7 ] && [ "$rc" = 45 ] && done_ok W8R; then
       echo "U7: not a pass (W8 recovered by hand); going on with the read-only checks and the smoke"
       continue
     fi
-    if [[ "$s" == F[123] ]] && [ "$rc" = 46 ] && breached "$s"; then
+    if [ "$s" = F3 ] && [ "$rc" = 46 ] && breached "$s"; then
       echo "$s: a records snapshot failed and recovered; recorded as a breach (exit 46), not a pass; going on"
       continue
     fi
@@ -1413,9 +1409,8 @@ all() {
       exit "$rc"
     fi
   done
-  for f in F1 F2 F3; do if has "$f" breach; then closed="$closed $f"; fi; done
-  if [ -n "$closed" ]; then
-    echo "CLOSED all: rollout $id is closed with a records snapshot breach at${closed} (exit 46); the record and the pilot-release pull request say so; not a pass" >&2
+  if has F3 breach; then
+    echo "CLOSED all: rollout $id is closed with a records snapshot breach at F3 (exit 46); the record and the pilot-release pull request say so; not a pass" >&2
     exit 46
   fi
   echo "PASS all: rollout $id is done"
@@ -1429,17 +1424,17 @@ idle() {
     exit 3
   fi
   records_outage
-  horizon_s=$((gap_wait_s + watch_wait_s + ready_wait_s + (outage_ms + 999) / 1000 + f3_minutes * 60))
+  horizon_s=$((gap_wait_s + watch_wait_s + ready_wait_s + (outage_ms + 999) / 1000))
   hhmm="$(TZ=Australia/Sydney date +%H%M)"
   now_m=$((10#${hhmm:0:2} * 60 + 10#${hhmm:2:2}))
   from_m=$((10#${timeshift_from:0:2} * 60 + 10#${timeshift_from:2:2}))
   to_m=$((10#${timeshift_to:0:2} * 60 + 10#${timeshift_to:2:2}))
   end_m=$((now_m + (horizon_s + 59) / 60))
   if { [ "$now_m" -lt "$to_m" ] && [ "$end_m" -gt "$from_m" ]; } || [ "$((end_m - 1440))" -gt "$from_m" ]; then
-    echo "WAIT the rollout's longest path, $horizon_s s (U5 $gap_wait_s s, U6 $watch_wait_s s, W8 $ready_wait_s s and RECORDS_OUTAGE, F3 $f3_minutes min), from $hhmm would reach $timeshift_from in Sydney, when Timeshift runs on this box"
+    echo "WAIT the rollout's longest path to the end of its play, $horizon_s s (U5 $gap_wait_s s, U6 $watch_wait_s s, W8 $ready_wait_s s and RECORDS_OUTAGE), from $hhmm would reach $timeshift_from in Sydney, when Timeshift runs on this box"
     exit 3
   fi
-  echo "IDLE the box is idle, and the rollout's longest path, $horizon_s s, from $hhmm ends before $timeshift_from in Sydney"
+  echo "IDLE the box is idle, and the rollout's longest path to the end of its play, $horizon_s s, from $hhmm ends before $timeshift_from in Sydney"
 }
 
 runs_now() {
@@ -1537,8 +1532,6 @@ case "$step" in
   U8) extra_args none "$@"; pin_roll "$@"; run u8 "$@" ;;
   U9) extra_args none "$@"; pin_roll "$@"; run u9 "$@" ;;
   U10) extra_args none "$@"; pin_roll "$@"; run u10 "$@" ;;
-  F1) extra_args wait "$@"; pin_roll "$@"; run f1 "$@" ;;
-  F2) extra_args wait "$@"; pin_roll "$@"; run f2 "$@" ;;
   F3) extra_args wait "$@"; pin_roll "$@"; run f3 "$@" ;;
   U12) extra_args none "$@"; pin_roll "$@"; run u12 "$@" ;;
   *) echo "$usage" >&2; exit 1 ;;

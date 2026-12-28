@@ -16,7 +16,7 @@ decline_wait_s=1800
 decline_wait_max_s=21600
 check_start_s=3600
 stall_s=21600
-step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F1 F2 F3 U12 page-release "
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
