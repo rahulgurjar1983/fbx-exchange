@@ -1174,9 +1174,13 @@ def front_old_or_missing(run):
 
 def front_unavailable(run):
     for size in (DESKTOP, PHONE):
-        ctx, page = front_page(run, front_down, paused=True, viewport=size)
-        front_says(page, "Reading prices", "—", "Reference price: not read yet.", OUTSIDE_OLD)
+        boot, held = iter([front_down]), []
+        ctx, page = front_page(run, lambda route: next(boot, held.append)(route), paused=True, viewport=size)
         page.clock.run_for(1)
+        front_says(page, "Reading prices", "—", "Reference price: not read yet.", OUTSIDE_OLD)
+        page.act = front_down
+        for route in held:
+            front_down(route)
         front_says(page, "Unavailable", "—", "Not answering now. This page keeps trying.", OUTSIDE_OLD)
         expect(page.locator("#front-pitch")).to_have_text("FbatchEx collects BTC/USDT orders and matches them together in batches.")
         expect(page.locator("header #money")).to_be_hidden()
