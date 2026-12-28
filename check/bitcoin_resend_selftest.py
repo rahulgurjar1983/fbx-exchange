@@ -1,6 +1,7 @@
 import atexit
 import hashlib
 import json
+import os
 import queue
 import re
 import shlex
@@ -150,12 +151,88 @@ def life(bin_dir, work, resends, args, conf, problems):
 
 
 def guarded(unit, conf, work):
-    before = re.search(r"^ExecStartPre=(.* )/srv/\S+/bitcoin\.conf$", unit.read_text(), re.M)
-    exits = []
-    for text in (conf, conf.replace("walletbroadcast=0", "walletbroadcast=1"), conf.replace("walletbroadcast=0\n", "")) if before else ():
+    before = re.search(r"^ExecStartPre=([^\\$%]*) /srv/\S+/bitcoin\.conf$", unit.read_text(), re.M)
+    line = "walletbroadcast=0\n"
+    cases = ((conf, 0), (conf.replace(line, "walletbroadcast=0 \t\n"), 0), (conf.replace(line, " walletbroadcast = 0 # issue 618\n"), 0),
+             (conf.replace(line, "walletbroadcast=1\n"), 1), (conf.replace(line, ""), 1), (conf.replace(line, "#" + line), 1),
+             ("walletbroadcast=1\n" + conf, 1), (conf + "[main]\nwalletbroadcast=1\n", 1), (conf + "main.walletbroadcast=1\n", 1),
+             (conf.replace(line, "") + "[test]\n" + line, 1))
+    problems = [] if before else [f"{unit.name} starts the node without a look at its configuration"]
+    for text, want in cases if before else ():
         (work / "guarded.conf").write_text(text)
-        exits.append(subprocess.run([*before[1].split(), str(work / "guarded.conf")]).returncode)
-    return [] if exits == [0, 1, 1] else [f"{unit.name} does not refuse to start without walletbroadcast=0: {exits}"]
+        got = subprocess.run([*shlex.split(before[1]), str(work / "guarded.conf")]).returncode
+        if got != want:
+            problems.append(f"{unit.name}'s check exits {got}, not {want}, on {text!r}")
+    return problems
+
+
+def runbook_reads_the_last_start(log, work):
+    command = re.search(r"sudo ([^`\n]*)/srv/bitcoin/debug\.log([^`\n]*)", (ROOT / "docs/pilot-runbook.md").read_text())
+    path = work / "starts.log"
+    said = []
+    for text in (log, log + re.sub(".*arg: walletbroadcast=.*\n", "", log)):
+        path.write_text(text)
+        said.append(subprocess.run(["bash", "-c", f"{command[1]}{path}{command[2]}"], capture_output=True, text=True).stdout.splitlines())
+    if len(said[0]) != 1 or not said[0][0].endswith('Config file arg: walletbroadcast="0"') or said[1]:
+        return [f"the runbook's log check prints {said[0]} for a start with the setting and {said[1]} for a later start without it"]
+    return []
+
+
+def wipes_only_what_left(bin_dir, work, args):
+    node = Node(bin_dir, work / "wiped", T0, *args)
+    node("createwallet", "hot")
+    node("generatetoaddress", "1", node("-rpcwallet=hot", "getnewaddress"))
+    node("generatetoaddress", "100", NOWHERE)
+    tools, broken, downs, state = work / "tools", work / "broken", work / "downs", work / "root/fbx-staging-check"
+    tools.mkdir()
+    (tools / "systemctl").write_text('#!/bin/bash\n[[ " $* " != *" is-active "* ]]\n')
+    (tools / "docker").write_text(f'''#!/bin/bash
+case "$1 $2 $*" in
+  "volume inspect "*) echo '{{"fbx.staging.owner":"fbx-staging-check","fbx.staging.chain":"regtest","fbx.staging.launched":"{T0}"}}' ;;
+  "compose "*" ps -q bitcoind") echo node ;;
+  "compose "*" down "*) echo down >> {downs} ;;
+  "exec node "*)
+    [[ " $* " != *" sendrawtransaction "* ]] || [ ! -e {broken} ] || exit 1
+    shift 3
+    for word; do
+      shift
+      [[ "$word" == -chain=* || "$word" == -datadir=* || "$word" == -rpcconnect=* || "$word" == -rpccookiefile=* ]] || set -- "$@" "$word"
+    done
+    exec {shlex.join(node.cli)} "$@" ;;
+esac
+''')
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    problems = []
+
+    def wipe(when, want, *more):
+        state.mkdir(parents=True, exist_ok=True)
+        downs.write_text("")
+        r = subprocess.run(["bash", str(STAGING / "wipe.sh"), "regtest", *more], capture_output=True, text=True,
+                           env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "FBX_STAGING_ROOT": str(work / "root"), "XDG_RUNTIME_DIR": str(work)})
+        if (r.returncode, downs.read_text() != "", state.exists()) != (want, want == 0, want != 0):
+            problems.append(f"wipe.sh {when} exits {r.returncode}, not {want}, and {'removes' if downs.read_text() else 'keeps'} the stack: {(r.stdout + r.stderr)[-400:]}")
+
+    broken.touch()
+    wipe("whose sweep the node does not take", 1, "--sweep", NOWHERE)
+    wipe("again, the sweep still not taken", 2, "--sweep", NOWHERE)
+    wipe("again without --sweep", 2)
+    if node.pool():
+        c.fail(f"the broken hand-over reached the mempool: {node.pool()}")
+    broken.unlink()
+    wipe("once the node takes the sweep", 0)
+    sweeps = node.pool()
+    if len(sweeps) != 1:
+        problems.append(f"after the wipe the mempool holds {sweeps}, not the sweep")
+    else:
+        bump = node.read("-rpcwallet=hot", "bumpfee", *sweeps, '{"fee_rate": 20, "original_change_index": 0}')["txid"]
+        node("sendrawtransaction", node.read("-rpcwallet=hot", "gettransaction", bump)["hex"])
+        wipe("after a bump replaced the sweep", 0)
+        if node.pool() != {bump}:
+            problems.append(f"the mempool holds {node.pool()}, not the bump {bump}")
+    node.process.kill()
+    node.process.wait()
+    return problems
 
 
 def main():
@@ -180,7 +257,11 @@ def main():
             problems = []
             (tmp / str(n)).mkdir()
             life(tmp / folder / "bin", tmp / str(n), n == 0, args, text, problems)
-            problems += guarded(unit, text, tmp) if unit else []
+            if unit:
+                log = (tmp / str(n) / "node/regtest/debug.log").read_text()
+                problems += guarded(unit, text, tmp) + runbook_reads_the_last_start(log, tmp)
+            if name.endswith("regtest.yaml"):
+                problems += wipes_only_what_left(tmp / folder / "bin", tmp / str(n), args)
             failed = failed or bool(problems)
             print(f"FAIL {name}: {'; '.join(problems)}" if problems else
                   f"PASS {name}: the node by itself sends a dropped payment {'again' if n == 0 else 'never again'}, hot or watch-only", flush=True)
