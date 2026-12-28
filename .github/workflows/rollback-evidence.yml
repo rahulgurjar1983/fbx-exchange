@@ -1,0 +1,42 @@
+name: rollback-evidence
+
+on:
+  push:
+    branches: ["gha/fast-gate-3-**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rollback-evidence-${{ github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+jobs:
+  rollback:
+    name: rollback ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: free disk, as ci's upgrade-rehearsal
+        run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Docker mirror
+        run: check/ci_docker_mirror.sh
+      - name: selftest
+        run: python3 -I check/upgrade_rehearsal_selftest.py
+      - name: rollback
+        run: python3 -I check/upgrade_rehearsal.py --rollback --from b859f403bbb6295b42fdc8d0eb58bfbfd322dc17
