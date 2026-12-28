@@ -1556,9 +1556,9 @@ one-character password, which Kratos refuses, so no identity or mail is made. Op
 Kratos's 400 for the probe's own flow with an error on the password node; invited passes only on
 the proxy's 403 `invite`. With sign-up open the probe still uses limits: one of the 5 hourly
 registrations of the operator's network, one of its 15 hourly emailed codes and one of the
-address's 5; U9's smoke uses one more registration and two more emailed codes. Only the day counts
-are given back for the refused probe. Three U7 and U9 runs within an hour use 6 registrations, so
-the third U9 fails 429 `signup_rate`: wait an hour. `all` refuses `"open"` at U1 when the host runs
+address's 5; U9's smoke uses two more registrations and four more emailed codes. Only the day counts
+are given back for the refused probe. Two U7 and U9 runs within an hour use 6 registrations, so
+the second U9 fails 429 `signup_rate`: wait an hour. `all` refuses `"open"` at U1 when the host runs
 custody listeners, and any other value of `sign_up` before the first step; W8 given an input other
 than the pinned one exits 42 before the play. `pilot-rollout.sh <id> probe` prints `PROBE sign-up open` or
 `closed`. The invite list stays mounted and is not read while sign-up is open.
