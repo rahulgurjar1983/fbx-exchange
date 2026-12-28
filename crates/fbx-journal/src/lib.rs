@@ -28,10 +28,11 @@ pub use custody::{
     canonical_address_with_tokens, hard_maximum,
 };
 pub use custody_kinds::{
-    AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
-    Feed, FinalOut, GAS_FLOOR, INDEX_TOP, Identity, InputsOrNonce, KillSwitch, Ledger,
-    OperatorSignature, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature, PilotStop,
-    ProofAttempt, QuarantineReason, RailHeight, Spender, SuspenseReason, SwitchRecord, ZrEvent,
+    AMOUNT_BOUND, AdjustReason, AttemptKind, AttemptTerms, BitcoinTermInput, BitcoinTermOutput,
+    BitcoinTerms, Block, BroadcastResult, CustodyBalance, CustodyEvent, EthereumTerms, Feed,
+    FinalOut, GAS_FLOOR, INDEX_TOP, Identity, InputsOrNonce, KillSwitch, Ledger, OperatorSignature,
+    Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature, PilotStop, ProofAttempt,
+    QuarantineReason, RailHeight, Spender, SuspenseReason, SwitchRecord, ZrEvent,
     canonical_ip_range, is_ledger, ledger_id, ledger_of,
 };
 pub use error::{CommitError, JournalError};

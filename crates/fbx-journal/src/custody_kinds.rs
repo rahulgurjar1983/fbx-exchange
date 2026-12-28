@@ -1,6 +1,8 @@
+mod money;
 mod pilot;
 mod zr;
 
+pub use money::{AttemptTerms, BitcoinTermInput, BitcoinTermOutput, BitcoinTerms, EthereumTerms};
 pub use pilot::{
     InputsOrNonce, KillSwitch, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature,
     PilotStop, SwitchRecord,

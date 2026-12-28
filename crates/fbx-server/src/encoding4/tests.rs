@@ -1298,11 +1298,14 @@ async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (C
     let bytes = snapshot(&at, FORMAT).expect("the cut state encodes");
     let (head, mut restored) =
         parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
-    restored
+    let cut_ledgers = book.ledgers.clone().expect("the cut's ledgers");
+    let restored_ledgers = restored
         .ledgers
         .as_mut()
-        .expect("the restored book holds ledgers")
-        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the restored book holds ledgers");
+    restored_ledgers.adopt_terms(cut_ledgers.terms());
+    restored_ledgers
+        .fill_from(cut_ledgers)
         .expect("the snapshot agrees with the journal");
     let used = records[..cut]
         .iter()
@@ -2155,6 +2158,317 @@ fn grown(batches: u64, finished: u64) -> (fbx_journal::Checkpoint, Book) {
     }
     book.engine = fbx_core::engine::Engine::from_state(book.engine.config(), st);
     (head, book)
+}
+
+const MONEY_TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+const MONEY_BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+const MONEY_BTC_DEPOSIT: &str = "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca";
+const MONEY_TXID: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
+const MONEY_EVIDENCE: &str = "Akcwbo8S6Bi9nnCv2YfUGzTdEIKOR0HIi76HQw2U0PpdMCgs0+hVybsLyXe2LWUnLhyVnHIxUWUM2dEeGWA1HqQAITcTirMKISECkM5k8peO0kOYDmoRrvmf1pLs8yKry2oirlwfVjjB/JY=";
+const MONEY_WALLET_ACTIVE: &str = "2026-11-06T00:00:01.000000Z";
+
+fn money_operator(key: &SigningKey) -> String {
+    OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string()
+}
+
+fn money_terms() -> Custody {
+    let keys = operator_keys();
+    let operators: Vec<String> = keys.iter().map(money_operator).collect();
+    let file = serde_json::json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "50000", "deposit_day": "50000", "exchange_day": "50000", "net": "50000"},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "20000000", "deposit_day": "20000000", "exchange_day": "20000000", "net": "20000000"},
+        },
+        "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}},
+        "money_v0": {"accounts": 1, "signer": "manual"},
+        "operators": operators,
+        "rails": [
+            {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+            {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+            {"minimum": "1000000", "rail": "USDT/ethereum", "token": MONEY_TETHER},
+        ],
+    });
+    Custody::from_launch_terms(file.to_string().as_bytes()).expect("Money v0 terms")
+}
+
+fn money_signature_hex(bytes: &[u8; 64]) -> String {
+    hex(bytes)
+}
+
+fn money_operators(message: &[u8], keys: &[SigningKey; 2]) -> Vec<fbx_journal::PilotSignature> {
+    let mut operators: Vec<fbx_journal::PilotSignature> = keys
+        .iter()
+        .map(|key| fbx_journal::PilotSignature {
+            operator: money_operator(key),
+            signature: money_signature_hex(&key.sign(message).to_bytes()),
+        })
+        .collect();
+    operators.sort_by(|a, b| a.operator.cmp(&b.operator));
+    operators
+}
+
+fn money_signed_kind(
+    keys: &[SigningKey; 2],
+    launch: RecordHash,
+    generation: Generation,
+    kind: impl Fn(Vec<fbx_journal::PilotSignature>) -> PilotKind,
+) -> CustodyEvent {
+    let bare = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(Vec::new()))));
+    let message = bare
+        .mainnet_signed_message(launch, generation)
+        .expect("a signed message");
+    let operators = money_operators(&message, keys);
+    CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(operators))))
+}
+
+fn money_deposit_address(
+    keys: &[SigningKey; 2],
+    account: AccountId,
+    address: &str,
+    nonce: &str,
+    launch: RecordHash,
+    generation: Generation,
+) -> CustodyEvent {
+    let placeholders = |signature: String| {
+        let mut entries: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|key| {
+                serde_json::json!({"operator": money_operator(key), "signature": signature.clone()})
+            })
+            .collect();
+        entries.sort_by(|a, b| a["operator"].as_str().cmp(&b["operator"].as_str()));
+        entries
+    };
+    let mut body = serde_json::json!({
+        "address": address,
+        "index": null,
+        "nonce": nonce,
+        "operators": placeholders("00".repeat(64)),
+        "rail": "BTC/bitcoin",
+    });
+    let draft = CustodyEvent::pilot_rules("deposit_address", &body).expect("a draft address");
+    let message = draft
+        .seat_signed_message(launch, generation, account)
+        .expect("a seat message");
+    let operators: Vec<serde_json::Value> = money_operators(&message, keys)
+        .into_iter()
+        .map(|p| serde_json::json!({"operator": p.operator, "signature": p.signature}))
+        .collect();
+    body["operators"] = serde_json::Value::Array(operators);
+    CustodyEvent::pilot_rules("deposit_address", &body).expect("a signed address")
+}
+
+fn money_btc_script(address: &str) -> String {
+    let parsed = address
+        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+        .expect("an address");
+    let address = parsed
+        .require_network(bitcoin::Network::Bitcoin)
+        .expect("a mainnet address");
+    hex(address.script_pubkey().as_bytes())
+}
+
+fn money_authorization_event(body: serde_json::Value) -> CustodyEvent {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    let line = doc["journals"][0]["lines"][28]["line"]
+        .as_str()
+        .expect("line");
+    let mut value: serde_json::Value = serde_json::from_str(line).expect("record JSON");
+    value["body"] = body;
+    let record = Record::parse_line(&value.to_string()).expect("the complete terms parse");
+    let Body::Custody(event) = record.body else {
+        panic!("custody")
+    };
+    event
+}
+
+struct MoneyDriven {
+    book: Book,
+    chain: Chain,
+    records: Vec<Record>,
+}
+
+impl MoneyDriven {
+    fn new() -> Self {
+        let terms = money_terms();
+        let (mut chain, launch) = Chain::launch_format_2(
+            Generation::new(0x5f0c_2b9e_7a1d_4c3b_8e6f_0a9d_2c7b_1e45),
+            UtcMicros::new(T0),
+            2,
+            terms.clone(),
+        )
+        .expect("a Money v0 launch");
+        let listed = chain
+            .append(UtcMicros::new(T0), None, Body::BookListed)
+            .expect("the listing");
+        let mut book = Book::new();
+        book.start_custody(terms, true, launch.position)
+            .expect("Money v0 custody");
+        book.set_pilot_launch_hash(launch.hash().expect("launch hash"));
+        book.launched(UtcMicros::new(T0));
+        Self {
+            book,
+            chain,
+            records: vec![launch, listed],
+        }
+    }
+
+    fn step<T>(&mut self, time: u64, call: impl FnOnce(&mut Book, &mut Tx) -> T) -> T {
+        let mut tx = Tx::new(self.chain.clone(), UtcMicros::new(time));
+        let out = call(&mut self.book, &mut tx);
+        self.records.extend(tx.records.iter().cloned());
+        self.chain = tx.chain;
+        out
+    }
+}
+
+fn money_journal_with_authorization() -> Vec<Record> {
+    let mut d = MoneyDriven::new();
+    let keys = operator_keys();
+    let launch = d.records[0].hash().expect("launch hash");
+    let generation = d.records[0].position.generation();
+    d.step(T0 + 1_000, |b, tx| {
+        b.request(tx, Request::OpenAccount(A), None)
+    })
+    .expect("an account");
+    let enrol = money_signed_kind(&keys, launch, generation, |operators| {
+        PilotKind::PilotAccountEnrolled {
+            account: format!("{:032x}", A.get()),
+            nonce: "01".repeat(16),
+            operators,
+            seat: "retail-1".to_owned(),
+        }
+    });
+    d.step(T0 + 2_000, |b, tx| b.pilot_inventory(tx, enrol))
+        .expect("enrolment");
+    let wallet = money_signed_kind(&keys, launch, generation, |operators| {
+        PilotKind::OwnerWalletAdded {
+            active_at: MONEY_WALLET_ACTIVE.to_owned(),
+            address: MONEY_BTC_WALLET.to_owned(),
+            evidence: MONEY_EVIDENCE.to_owned(),
+            nonce: "02".repeat(16),
+            operators,
+            rail: "BTC/bitcoin".to_owned(),
+        }
+    });
+    d.step(T0 + 3_000, |b, tx| b.pilot_inventory(tx, wallet))
+        .expect("owner wallet");
+    let deposit = money_deposit_address(
+        &keys,
+        A,
+        MONEY_BTC_DEPOSIT,
+        &"03".repeat(16),
+        launch,
+        generation,
+    );
+    d.step(T0 + 90_000_000_000, |b, tx| {
+        b.signed_address(tx, A, deposit)
+    })
+    .expect("deposit address");
+    let identity = Identity {
+        amount: 30_000_u128.into(),
+        k: 0,
+        network: "bitcoin".to_owned(),
+        to: MONEY_BTC_DEPOSIT.to_owned(),
+        token: None,
+        txid: [7; 32],
+    };
+    let block = Block {
+        hash: [9; 32],
+        height: 201,
+    };
+    d.step(T0 + 90_000_001_000, |b, tx| {
+        b.credit_from(
+            tx,
+            "BTC/bitcoin",
+            identity,
+            block,
+            &[Some(MONEY_BTC_WALLET.to_owned())],
+        )
+    })
+    .expect("a deposit");
+    let id = d
+        .step(T0 + 90_000_002_000, |b, tx| {
+            b.request_withdrawal(tx, A, "BTC/bitcoin", MONEY_BTC_WALLET, 20_000, 1)
+        })
+        .expect("a withdrawal")
+        .seq();
+    let terms = serde_json::json!({
+        "bitcoin": {
+            "fee": "1410",
+            "input_values": ["21410"],
+            "inputs": [{"sequence": 4_294_967_293_u64, "txid": MONEY_TXID, "vout": 0}],
+            "lock_time": 0,
+            "outputs": [{"amount": "20000", "script": money_btc_script(MONEY_BTC_WALLET)}],
+            "version": 2,
+        }
+    });
+    let body = serde_json::json!({
+        "amount": "20000",
+        "attempt": 1,
+        "destination": MONEY_BTC_WALLET,
+        "fence": 1,
+        "id": id,
+        "inputs_or_nonce": [{"txid": MONEY_TXID, "vout": 0}],
+        "kind": "send",
+        "terms": terms,
+    });
+    let event = money_authorization_event(body);
+    d.step(T0 + 90_000_003_000, |b, tx| b.pilot_inventory(tx, event))
+        .expect("the complete terms are authorized");
+    d.records
+}
+
+#[tokio::test]
+async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
+    let records = money_journal_with_authorization();
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the Money v0 journal replays");
+    let full = state(full_chain.head(), &full_book).expect("its state");
+    let Value::Array(authorizations) = field(field(&full, "pilot"), "authorizations") else {
+        panic!("the full replay's authorizations")
+    };
+    assert_eq!(
+        authorizations.len(),
+        1,
+        "the full replay holds the new body's authorization"
+    );
+    let (keys, authorization) = super::pair(&authorizations[0]);
+    assert_eq!(keys.len(), 2, "an authorization pair's keys");
+    assert_eq!(keys.get(1), Some(&Value::Int(1)), "attempt 1");
+    let Value::Map(fields) = authorization else {
+        panic!("an authorization body")
+    };
+    assert_eq!(fields.len(), 9);
+    assert_eq!(
+        field(authorization, "kind"),
+        &Value::Text("send".to_owned())
+    );
+    assert_eq!(field(authorization, "fence"), &Value::Int(1));
+    let before = records.len().saturating_sub(1);
+    let (chain, book) = restored_and_replayed(&records, before, records.len()).await;
+    assert_eq!(
+        state(chain.head(), &book).expect("the restored state"),
+        full,
+        "a snapshot before the authorization replays the new body to the replay's state"
+    );
+    let (chain, book) = restored_and_replayed(&records, records.len(), records.len()).await;
+    let restored = state(chain.head(), &book).expect("the restored state");
+    assert_eq!(
+        field(field(&restored, "pilot"), "authorizations"),
+        field(field(&full, "pilot"), "authorizations"),
+        "the restored state holds the new body's authorization"
+    );
+    assert_eq!(
+        restored, full,
+        "a snapshot holding the new body restores to the replay's state"
+    );
 }
 
 fn encode_and_decode(head: fbx_journal::Checkpoint, book: &Book) -> std::time::Duration {

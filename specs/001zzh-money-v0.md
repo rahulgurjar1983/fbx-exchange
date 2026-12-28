@@ -620,6 +620,39 @@ apply while the journal is open (V9, V10, V11, one live withdrawal per rail).
    order, output script or amount, fee, input values, locktime or sequence for Bitcoin, and no
    sender, gas limit, max fee, priority fee, chain id, `to`, value or data for USDT. That is gap
    G6; slice S1c signing recovery closes it with a record format amendment before launch.
+   **Complete terms (slice S1c part 1).** A Money v0 journal's `attempt_authorized` body adds one
+   key, `terms`, to those fields; no other journal may carry it. It is an amended body of the
+   same kind in format 2, selected by `terms`'s presence as the mainnet `origin` and `fence`
+   amendments (`specs/001c-record-format-2.md:74`, `:137-138`;
+   `crates/fbx-journal/src/custody_kinds/pilot.rs:326-332`) and plan 1zr's `index` and `gas`
+   amendments (`001zr:129-139`; `crates/fbx-journal/src/custody_kinds/zr.rs:42-66`) are: no new
+   format number and no new kind. Every existing journal keeps the old body and replays byte for
+   byte; the Money v0 profile (V18.5) requires `terms` on every authorization and every other
+   journal refuses it. `terms` is `{"bitcoin": {...}}` with outpoints or `{"ethereum": {...}}`
+   with a nonce:
+   - **Bitcoin:** `version` (2 only), `inputs` in serialization order, each `{"txid": 64 hex,
+     "vout": integer 0 to 2^32 − 1, "sequence": 4294967293}`, distinct; `input_values`, an array
+     of the same length holding each input's value as read from the node, in satoshis; `outputs`
+     in serialization order, each `{"amount": decimal string, "script": lower-case even-length
+     hex}`; `lock_time` (below 500,000,000); and `fee` (decimal string). Inputs and outputs are 1
+     to 1,000 each, each input value and output amount is at most 21,000,000 × 10^8 satoshis, a
+     script is 0 to 200 hex characters, outputs sum to at most the supply, and `fee` equals the
+     input values' sum less the outputs' sum. The outpoints, sorted by `txid` then `vout`, equal
+     `inputs_or_nonce`. A `send` or `bump` has exactly one output paying `destination` its
+     `amount`, and every other output pays a journaled `house_address` of the rail; a `cancel`'s
+     every output pays `destination`, the house address.
+   - **Ethereum:** `sender` (mainnet canonical address), `nonce` (equal to `inputs_or_nonce`),
+     `gas_limit`, `max_fee_per_gas`, `max_priority_fee_per_gas`, `chain_id` (`"1"`), `to`,
+     `value` (canonical decimal strings except `to`) and `data` (lower-case even-length hex of 0 to
+     131,072 characters). `gas_limit` is at least 21,000, `max_priority_fee_per_gas` at most
+     `max_fee_per_gas`, and each fee and `value` at most 2^126. A `send` or `bump` has `to` equal
+     Tether's pinned contract, `value` `"0"` and `data` exactly `a9059cbb`, `destination`
+     left-padded to 32 bytes and `amount` as a 32-byte big-endian integer; a `cancel` has `to` equal
+     to `destination`, `value` `"0"`, empty `data` and `gas_limit` `"21000"`, at the nonce of the
+     live attempt it replaces. Its `sender` is the operation's sender.
+   The canonical line is at most 2^20 bytes. The writer and replay refuse a missing `terms` on a
+   Money v0 journal, `terms` on any other journal, a fee or terms that disagree with the record or
+   its transaction, and a cancel in any other shape.
 3. **The device signs only the journaled unsigned transaction.** The device is asked to sign only
    what a journaled `attempt_authorized` holds, byte for byte. So for exchange operations while
    the journal is open every signature that can exist is for a journaled unsigned transaction, and

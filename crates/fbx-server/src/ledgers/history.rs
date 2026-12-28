@@ -393,6 +393,10 @@ impl Ledgers {
                     )),
                 }
             }
+            PilotEvent::Authorized { .. } => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                self.inventory_transition(&event, at, r.time)
+            }
             PilotEvent::Kind(kind) => {
                 let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
                 if !matches!(
