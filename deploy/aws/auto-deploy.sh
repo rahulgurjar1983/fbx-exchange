@@ -16,6 +16,7 @@ decline_wait_s=1800
 decline_wait_max_s=21600
 check_start_s=3600
 stall_s=21600
+late_unread_max=3
 step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe idle late runs page-state all U1 U2 U3 C1 C2 U4 U5 U6 U7 U8 U9 U10 F3 U12 page-release "
 before_play=" U1 U2 U3 C1 W1 U4 U5 U6 C2 "
 
@@ -128,16 +129,32 @@ Nothing is wrong with the pilot. Hold merges until one head deploys."
   done
 }
 waiting() { echo "WAIT $1"; stalled; exit 0; }
+late_unread() {
+  local record="$config/pilot-rollout-$followed.jsonl" last
+  last="$(grep . "$2" | tail -n 1)" || last=""
+  case "$last" in
+    "FAIL late: the host's "*) unread=host-no-answer ;;
+    "FAIL late: this box holds no record "*) unread=no-record ;;
+    "FAIL late: "*) unread=record-or-evidence-incomplete ;;
+    *) unread="exit-$1" ;;
+  esac
+  python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
+    "$followed" late unread "$(ago 0)" "$unread" "$last" >> "$record"
+  misses="$(grep -cF '"step":"late","event":"unread"' "$record")"
+  [ "$misses" -lt "$late_unread_max" ] || return 0
+  echo "WAIT late reading unread: $unread ($misses of $late_unread_max)"
+  exit 0
+}
 late_reading() {
-  local said rc reason
+  local said rc reason unread=none misses=0 err="$logs/late.err"
   [ -n "$followed" ] && [ "$followed" != none ] && [ -z "$(issue_of "$followed")" ] || return 0
   : >> "$logs/late-checks"
   ! grep -qxF -- "$followed" "$logs/late-checks" || return 0
   set +e
-  said="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$followed" late 2>>"$logs/late.log")"
+  said="$(cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$followed" late 2>"$err")"
   rc=$?
   set -e
-  printf '%s %s exit %s: %s\n' "$(ago 0)" "$followed" "$rc" "$said" >> "$logs/late.log"
+  { tail -n +1 "$err"; printf '%s %s exit %s: %s\n' "$(ago 0)" "$followed" "$rc" "$said"; } >> "$logs/late.log"
   case "$rc:$said" in
     "75:LATE not due: "*) return 0 ;;
     "0:LATE ok: "*)
@@ -145,11 +162,22 @@ late_reading() {
       say "the late reading of rollout $followed found no restart and no failed snapshot"
       return 0
       ;;
-    "3:LATE restarted: "* | "3:LATE failed: "* | "3:LATE breach: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
-    *) reason=late-unread ;;
+    "46:LATE breach: "*)
+      decline_notice "deploy-plan: a records snapshot failed and worked again after a rollout" "reason: late-breach (issue #384; recorded as a breach in the rollout's record, not a pass)
+rollout: $followed
+run: $run_url
+log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late-verdict.txt)
+
+Nothing waits on this issue. The next rollout with a breach updates it; close it when the cause is fixed."
+      echo "$followed" >> "$logs/late-checks"
+      return 0
+      ;;
+    "3:LATE restarted: "* | "3:LATE gone: "* | "3:LATE failed: "*) reason="${said#LATE }"; reason="late-${reason%%:*}" ;;
+    *) late_unread "$rc" "$err"; reason=late-unread ;;
   esac
   halt "deploy-halt (late reading): $reason after the rollout closed [rollout $followed]" "rollout: $followed
-reason: $reason (read once, 70 minutes or more after the restart: late-restarted is an exchange process other than the one F3 saw, late-failed a records snapshot that failed, late-breach one that failed and worked again, late-unread an answer that could not be read)
+reason: $reason (read once, 70 minutes or more after the restart: late-restarted is an exchange process other than the one F3 saw, late-gone no running exchange, late-failed a records snapshot that failed with no newer one after it, late-unread $late_unread_max runs in a row without a readable answer)
+last error: $unread
 run: $run_url
 log on the deploy runner: $shown_logs/late.log (evidence ~/.config/fbx/pilot-rollout-$followed/snapshots-late.txt)
 
@@ -256,6 +284,7 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
     if [ -z "$followed" ] && [ "$described" != page ] && ! grep -qxE 'inactive|success page' <<<"$states"; then
       followed=none
       if grep -qx 'success stack' <<<"$states"; then followed="$rollout"; fi
+      if [ "$followed" = unnamed ] || [[ ! "$followed" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]; then followed="deployment-$dep"; fi
     fi
     at="$(sed -n 's/^success-at //p' <<<"$states" | head -n 1)"
     if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then

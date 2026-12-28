@@ -1134,8 +1134,14 @@ judge_snapshots() {
   code=0
   verdict="$(python3 -I "$here/rollout/snapshots.py" "$1" "$before_epoch")" || code=$?
 }
+record_breach() {
+  local failures first_at last_at works_at newest_at newest_epoch
+  printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "${1%.txt}-verdict.txt"
+  read -r _ failures first_at last_at works_at newest_at newest_epoch <<<"$(grep '^FIELDS ' <<<"$verdict")"
+  note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
+}
 f3() {
-  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict failures first_at last_at works_at newest_at newest_epoch evidence="$rolldir/snapshots-$f3_minutes.txt"
+  local base now due end head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left code verdict evidence="$rolldir/snapshots-$f3_minutes.txt"
   roll_args "$@"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1162,9 +1168,7 @@ f3() {
     judge_snapshots "$evidence"
     [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=0' <<<"$head")" = 1 ] || refuse "the exchange restarted after W8, or the evidence has no single EXCH line before its log lines"
     if [ "$code" = 46 ]; then
-      printf '%s\n' "$verdict" | grep -v '^FIELDS ' > "${evidence%.txt}-verdict.txt"
-      read -r _ failures first_at last_at works_at newest_at newest_epoch <<<"$(grep '^FIELDS ' <<<"$verdict")"
-      note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
+      record_breach "$evidence"
       grep -v '^FIELDS ' <<<"$verdict" >&2
       echo "BREACH $step: after the restart a records snapshot failed and recovered, and a newer snapshot from the new process is in the journal; recorded as a breach (exit 46), not a pass" >&2
       return 46
@@ -1185,7 +1189,7 @@ f3() {
   pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
 }
 late() {
-  local base now head before_epoch code verdict seen evidence="$rolldir/snapshots-late.txt"
+  local base now head before_epoch code verdict seen running evidence="$rolldir/snapshots-late.txt"
   [ -s "$record" ] || refuse "this box holds no record of rollout $id"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1195,6 +1199,11 @@ late() {
     return 75
   fi
   seen="$(python3 -I "$here/rollout/snapshots.py" "$rolldir/snapshots-$f3_minutes.txt" header | grep -xE 'EXCH started=[^ ]+ restarts=0')" || refuse "F3's evidence names no exchange process to compare with"
+  running="$(on_host "sudo -n docker ps --format '{{.Names}}'")" || refuse "the host's Docker did not list its running containers"
+  if ! grep -qxF fbx-exchange-1 <<<"$running"; then
+    echo "LATE gone: the host runs no fbx-exchange-1"
+    return 3
+  fi
   host_script snapshots > "$evidence"
   judge_snapshots "$evidence"
   [ "$(grep -cxE 'EXCH started=[^ ]+ restarts=[0-9]+' <<<"$head")" = 1 ] || refuse "the evidence has no single EXCH line before its log lines"
@@ -1204,7 +1213,11 @@ late() {
   fi
   case "$code" in
     0) echo "LATE ok: no restart and no failed snapshot $((now - base)) s after the restart of the rollout" ;;
-    46) echo "LATE breach: a records snapshot failed and worked again after the rollout"; return 3 ;;
+    46)
+      has late breach || record_breach "$evidence"
+      echo "LATE breach: a records snapshot failed and worked again, and a newer one is in the journal"
+      return 46
+      ;;
     *) echo "LATE failed: $(tr '\n' ' ' <<<"$verdict" | cut -c1-400)"; return 3 ;;
   esac
 }
