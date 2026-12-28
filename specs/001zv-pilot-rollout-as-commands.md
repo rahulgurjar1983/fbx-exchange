@@ -68,6 +68,32 @@ minutes with cold image layers (measured in the PR body), in parallel with the o
 `ci_release_evidence.py` already requires every job of class `full`, so a candidate without a green
 rehearsal on it (or an ancestor with only docs and page paths changed) is refused by W1 and W8.
 
+## 2a. The rollback rehearsal (U33 to U36)
+
+`check/upgrade_rehearsal.py --rollback` asks what only the two real programs can answer: does each
+release open what the other wrote. Both run in the settings their own `deploy/aws/pilot-settings.json`
+names. The old release takes the traffic of section 2 and writes its hourly snapshot; the new one is
+upgraded onto it (U2 to U16), restarts an hour later, writes its own snapshot and takes a resting
+order, a cancel and a crossing pair; then the old images come back on the migrated schema.
+
+- **U33:** both starts of the new release are from the old release's snapshot, 0 passed over, and the
+  snapshot is in the form the old settings name. The second start keeps each user's orders and balance
+  (U10 and U11 hold them across the upgrade).
+- **U34:** the new release's snapshot is in the form its settings name, alone.
+- **U35:** the old release starts from the new one's snapshot, 0 passed over, serves inside
+  `START_BOUND` without a restart, and gives every user the orders and balance the new release gave,
+  those after the snapshot included. One that never serves is red with its last log lines.
+- **U36:** the chain has no gap or bad hash and loses no row, and the old release takes a new order.
+
+Hours are stepped, not waited for. The clock is set only on a GitHub-hosted runner, only with the
+exchange and the front stopped (Postgres judges the lease by it), only forward and at most 2 h 10 min
+in total, and is set back from the uptime however the run ends. Each step lands 60 s before an hour,
+and the snapshot awaited is later than the newest one before the step, so a real hour in between is
+not taken for it. A pilot setting this rehearsal does not know stops it.
+
+Not covered: a record format 2 journal, the pilot's journal size, the rollout's own play, its host and
+its older compose files. No deploy asks for this check yet.
+
 ## 3. PR 2: one command
 
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above
