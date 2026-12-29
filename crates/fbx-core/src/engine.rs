@@ -1161,7 +1161,6 @@ impl Engine {
     }
 
     /// Every open order with its account, by order id.
-    #[must_use]
     pub fn live_orders(&self) -> impl Iterator<Item = &Live> {
         self.live.values()
     }
