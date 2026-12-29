@@ -7,11 +7,11 @@ ROOT = Path(__file__).resolve().parent.parent
 ROUTES = ROOT / "crates/fbx-api/src/http.rs"
 PATHS = ROOT / "deploy/front/cors.d/public-paths.conf"
 
-PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/trades", "/v1/candles", "/v1/book"}
+PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/trades", "/v1/candles", "/v1/book", "/v1/leaderboard"}
 SIGNED_IN = {
     "/v1/backup-position", "/v1/balance", "/v1/deposit-address", "/v1/rails", "/v1/deposits",
     "/v1/withdrawals", "/v1/orders/open", "/v1/orders/history", "/v1/fills", "/v1/history",
-    "/v1/session", "/v1/keys",
+    "/v1/session", "/v1/keys", "/v1/leaderboard/me",
 }
 GET_ROUTE = re.compile(r'"(/v1/[^"]+)",\s*(?:\w+\(\w+\)\.)*(?:axum::routing::)?get\(|"(/v1/[^"]+)",\s*\w+\(\w+\)(?:\.\w+\(\w+\))*\.get\(')
 
