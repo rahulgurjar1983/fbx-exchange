@@ -300,6 +300,22 @@ def health(op):
     pil.check("O.6", "health_shows_the_writer_clearing_mail_errors_disk_memory_and_load_on_one_screen", problems)
 
 
+def leaderboard_commands(op, stack, operator, other):
+    for command, user in (("operator", operator), ("clear-link", other), ("restore-link", other)):
+        result = op.run(command, user["account"])
+        if result.returncode != 0:
+            k.fail(f"{command} failed with exit {result.returncode}: {result.stderr[-300:]}")
+        account = user["account"]
+        if command == "operator":
+            query = f"SELECT operator::int FROM leaderboard_profile WHERE account=decode('{account}','hex')"
+        else:
+            query = f"SELECT count(*) FROM competition_link_override WHERE account=decode('{account}','hex')"
+        want = "0" if command == "restore-link" else "1"
+        if sql(stack, "identity", query) != want:
+            k.fail(f"{command} did not update the competition record")
+    print("PASS: operator, clear-link and restore-link update the identity store", flush=True)
+
+
 def run(stack, tmp, keys):
     op = Operator(stack, tmp)
     refusals(op, tmp)
@@ -327,6 +343,7 @@ def run(stack, tmp, keys):
     stop(op, stack, mallory, bob, key, keys)
     start(op, stack, mallory, key)
     pause(op, stack)
+    leaderboard_commands(op, stack, mallory, bob)
     health(op)
     told = "\n".join(op.said)
     shown = [line for line in told.splitlines() if re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]", line)]
