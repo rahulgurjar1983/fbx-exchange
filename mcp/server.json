@@ -1,0 +1,41 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.rahulgurjar1983/fbatchex-mcp",
+  "title": "FbatchEx",
+  "description": "Read the FbatchEx BTC/USDT market, manage orders and claim test funds. Test money only.",
+  "repository": {
+    "url": "https://github.com/rahulgurjar1983/fbx-exchange",
+    "source": "github",
+    "subfolder": "mcp"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "fbatchex-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {"type": "stdio"},
+      "environmentVariables": [
+        {
+          "name": "FBX_KEY",
+          "description": "Pilot API key ID for account tools.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "FBX_SECRET",
+          "description": "Pilot API key secret for account tools.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "FBX_API_URL",
+          "description": "Certification exchange origin. The default is the FbatchEx pilot.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
