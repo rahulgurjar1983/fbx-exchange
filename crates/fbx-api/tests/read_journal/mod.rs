@@ -162,6 +162,7 @@ async fn start(p: Parts, journal: &Client) -> Server {
         "large journal: inserted and analyzed {inserted} rows in {:?}",
         started.elapsed()
     );
+    drop(PLANS.take());
     app.set_read_watermark_for_test(Position::new(
         G1,
         u64::try_from(tail).expect("positive tail"),
