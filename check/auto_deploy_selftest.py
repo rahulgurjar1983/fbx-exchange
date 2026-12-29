@@ -1644,12 +1644,12 @@ def the_images_go_ahead_while_the_checks_run(tmp):
     rc, out = h.go()
     if rc != 0 or f"WAIT the images of {h.to} are still being built by run 8001; its end starts this workflow again" not in out.splitlines() or h.calls():
         problems.append(f"a release whose images are still being built should wait for them, not build them again: {rc} {out[-300:]}")
-    for conclusion in ("success", "failure", "skipped"):
+    for conclusion in ("success", "skipped"):
         e = Rig(tmp / f"images-{conclusion}")
         e.run("pilot-images.yml", e.to, conclusion=conclusion)
         rc, out = e.go()
-        if rc != 0 or len(e.calls("pilot-rollout.sh")) != 1:
-            problems.append(f"images whose build ended {conclusion} should hold no release; W1 pulls them or builds what is missing: {rc} {out[-300:]}")
+        if rc != 0 or len(e.calls("pilot-rollout.sh")) != 1 or e.open_issues():
+            problems.append(f"images whose build ended {conclusion} should allow the rollout with no fallback notice: {rc} {out[-300:]}")
     p = Rig(tmp / "images-ahead-page", page=True)
     p.touch("auto-said", "AUTO page")
     p.touch("page-evidence", "no")
@@ -1657,6 +1657,37 @@ def the_images_go_ahead_while_the_checks_run(tmp):
     rc, out = p.go()
     if rc != 0 or (p.fake / "pushes").exists():
         problems.append(f"a page-only change needs no stack image: {rc} {out[-300:]}")
+    return problems
+
+
+def a_failed_hosted_image_build_names_the_local_fallback_once(tmp):
+    problems = []
+    for fallback in ("W1", "images-ahead", "page-release.sh"):
+        waiting_for_ci = fallback == "images-ahead"
+        page = fallback == "page-release.sh"
+        r = Rig(tmp / f"images-failed-{fallback}", page=page)
+        r.run("pilot-images.yml", r.to, conclusion="failure")
+        if page:
+            r.touch("auto-said", "AUTO page")
+        if waiting_for_ci:
+            r.touch("evidence", "no")
+            r.run("ci.yml", r.to, status="in_progress", conclusion=None)
+        for attempt in range(2 if waiting_for_ci else 1):
+            rc, out = r.go()
+            url = "https://github.com/owner/repo/actions/runs/8000"
+            title = f"deploy-plan: {r.to[:12]} hosted image build failed"
+            issues = r.open_issues()
+            if (rc != 0 or len(issues) != 1 or issues[0]["title"] != title or issues[0]["labels"] != ["deploy-plan"]
+                    or url not in issues[0]["body"] or r.to not in issues[0]["body"]
+                    or (attempt == 0 and not any("pilot-images" in line and "failure" in line and url in line and fallback in line
+                                                 for line in out.splitlines()))):
+                problems.append(f"{fallback} should log the failed hosted run and have one deploy-plan notice: {rc} {issues} {out[-500:]}")
+        pushes = r.fake / "pushes"
+        if waiting_for_ci:
+            if r.calls() or not pushes.exists() or pushes.read_text().splitlines() != [f"{r.to} pilot"]:
+                problems.append("a failed hosted build should fall back once while the rollout waits for CI")
+        elif [c["tool"] for c in r.calls()] != ["page-release.sh" if page else "pilot-rollout.sh"] or pushes.exists():
+            problems.append(f"a failed hosted build should leave the fallback to {fallback} when CI is ready")
     return problems
 
 
@@ -2298,7 +2329,8 @@ CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_i
          a_failed_upgrade_check_is_tried_once_more_then_named, a_push_run_from_another_release_is_dispatched_again,
          the_heads_own_check_is_waited_for_when_older_evidence_covers_it, a_red_first_run_and_a_green_second_one_leave_a_note,
          a_dispatch_the_api_does_not_list_yet_is_not_sent_again, a_check_that_has_not_started_in_an_hour_is_named_once,
-         the_newest_green_commit_goes_first_when_mains_head_is_not_ready, the_images_go_ahead_while_the_checks_run, a_merge_during_a_rollout_does_not_stop_it_at_w8,
+         the_newest_green_commit_goes_first_when_mains_head_is_not_ready, the_images_go_ahead_while_the_checks_run,
+         a_failed_hosted_image_build_names_the_local_fallback_once, a_merge_during_a_rollout_does_not_stop_it_at_w8,
          a_reviewed_stop_deploys_with_no_dispatch_and_no_issue, a_reviewed_stop_description_fits_the_deployment_api,
          every_reviewed_stop_note_survives_in_the_deployment_payload,
          a_blocking_stop_opens_one_plan_issue_per_head,
@@ -2338,6 +2370,7 @@ def main():
     print(f"PASS: deploy/aws/auto-deploy.sh stops quietly on an open deploy-halt issue and ignores legacy plan halts; "
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and notes a restart, a failed snapshot or the third unread answer in a row in one issue that is no halt, never holding a release for it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; deploys the newest green commit when main's head is not ready, prints WAIT for pending evidence and a running or newly started snapshot run while it sends the images ahead, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour, and is not stopped at W8 by a later merge's check; "
+          f"logs a failed hosted image build before local fallback and opens one deploy-plan notice for the commit; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head; a failed W8 still halts; "
           f"after W8 passes and the lock drops, records the live stack for the next release and opens a non-blocking notice while the failed smoke still fails its run; "

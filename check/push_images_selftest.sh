@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in git bash mktemp grep sed docker; do command -v "$tool" >/dev/null || { echo "FAIL: $tool is required" >&2; exit 1; }; done
+for tool in git bash mktemp grep sed python3; do command -v "$tool" >/dev/null || { echo "FAIL: $tool is required" >&2; exit 1; }; done
 name=push_images_takes_an_existing_tag_only_with_its_commits_label
 root="$(cd "$(dirname "$0")/.." && pwd)"
 script="$root/deploy/aws/push-images.sh"
@@ -13,10 +13,13 @@ mkdir -p "$fake/bin" "$fake/home" "$fake/store"
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
-repo=""; tag=""; prev=""
+repo=""; tag=""; digest=""; prev=""
 for a in "$@"; do
   [ "$prev" = --repository-name ] && repo="$a"
-  case "$a" in imageTag=*) tag="${a#imageTag=}" ;; esac
+  case "$a" in
+    imageTag=*) tag="${a#imageTag=}" ;;
+    imageDigest=*) digest="${a#imageDigest=}" ;;
+  esac
   prev="$a"
 done
 has=no
@@ -31,6 +34,30 @@ case "$*" in
   "ecr describe-images "*)
     [ -z "${FAKE_ECR_ERROR:-}" ] || { echo "An error occurred ($FAKE_ECR_ERROR) when calling the DescribeImages operation" >&2; exit 254; }
     [ "$has" = yes ] || { echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254; } ;;
+  "ecr batch-get-image "*)
+    python3 -I -c '
+import json, sys
+from pathlib import Path
+
+manifest = Path(sys.argv[1]).read_bytes().decode()
+media_type = json.loads(manifest)["mediaType"] if manifest.startswith("{") else "application/vnd.oci.image.manifest.v1+json"
+print(json.dumps({"imageManifest": manifest, "imageManifestMediaType": media_type}))' "$FAKE_STORE/ecr-digest-$repo-$digest.manifest" ;;
+  "ecr put-image "*)
+    python3 -I -c '
+import hashlib, json, sys
+from pathlib import Path
+
+store = Path(sys.argv[1])
+image = json.loads(Path(sys.argv[2].removeprefix("file://")).read_text())
+repo, tag = image["repositoryName"], image["imageTag"]
+manifest = image["imageManifest"].encode()
+digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+if image["imageDigest"] != digest or not (store / f"ecr-digest-{repo}-{digest}.manifest").exists():
+    sys.exit("ImageDigestDoesNotMatchException")
+if manifest.startswith(b"{") and image["imageManifestMediaType"] != json.loads(manifest)["mediaType"]:
+    sys.exit("incorrect manifest media type")
+(store / f"ecr-{repo}-{tag}.digest").write_text(digest + "\n")
+(store / f"ecr-{repo}-{tag}.label").write_bytes((store / f"ecr-digest-{repo}-{digest}.label").read_bytes())' "$FAKE_STORE" "${!#}" ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 FAKE
@@ -73,7 +100,8 @@ case "$1" in
     digest="sha256:$(printf '%s' "$repo:$lbl" | sha256sum | cut -c1-64)"
     printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-$repo-$tag.label"
     printf '%s\n' "$digest" > "$FAKE_STORE/ecr-$repo-$tag.digest"
-    printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.label" ;;
+    printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.label"
+    printf '%s' "$repo:$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.manifest" ;;
   pull) ;;
   image)
     ref="${!#}"; ref="${ref##*/}"; repo="${ref%%@*}"; digest="${ref#*@}"
@@ -198,6 +226,34 @@ reused=push_images_unchanged_images_keep_their_digest
 reuse_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $reused: $1" >&2; exit 1; }
 rm -rf "$fake/store"/*
 pushed="$commit" run > "$fake/out" 2>&1 || reuse_fail "it refused the first release before the unchanged-image cases: $(tail -n 1 "$fake/out")"
+declare -A original_digest
+for service in exchange minio chrony postgres; do
+  repo="fbx-$service"
+  leaf="$(label_digest "$service" "$commit")"
+  original_digest[$service]="$leaf"
+  case "$service" in
+    minio | postgres)
+      cat > "$fake/index" <<INDEX
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "$leaf", "size": 1,
+     "platform": {"os": "linux", "architecture": "amd64"}},
+    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "$(digest_of "$service")", "size": 1,
+     "platform": {"os": "unknown", "architecture": "unknown"},
+     "annotations": {"vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": "$leaf"}}
+  ]
+}
+INDEX
+      index="sha256:$(sha256sum "$fake/index" | cut -d ' ' -f1)"
+      original_digest[$service]="$index"
+      mv "$fake/index" "$fake/store/ecr-digest-$repo-$index.manifest"
+      cp "$fake/store/ecr-digest-$repo-$leaf.label" "$fake/store/ecr-digest-$repo-$index.label"
+      printf '%s\n' "$index" > "$fake/store/ecr-$repo-$commit.digest"
+      ;;
+  esac
+done
 printf '\n' >> "$fake/repo/deploy/front/Caddyfile"
 printf '%s\n' "$commit" > "$fake/repo/deploy/aws/pilot-release"
 git -C "$fake/repo" add -A
@@ -212,16 +268,17 @@ done
 grep -qE '^docker compose .* build front$' "$fake/log" || reuse_fail "it did not build the changed front image alone"
 grep -qxF "docker push -q $registry/fbx-front:$c2" "$fake/log" || reuse_fail "it did not push the changed front image"
 for service in exchange minio chrony postgres; do
-  grep -qxF "docker pull -q $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/log" || reuse_fail "it did not pull the unchanged $service image by the previous digest"
-  grep -qxF "docker push -q $registry/fbx-$service:$c2" "$fake/log" || reuse_fail "it did not tag the unchanged $service digest for the new commit"
-  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
+  grep -qxF "docker pull -q $registry/fbx-$service@${original_digest[$service]}" "$fake/log" || reuse_fail "it did not pull the unchanged $service image by the previous digest"
+  if grep -qxF "docker push -q $registry/fbx-$service:$c2" "$fake/log"; then reuse_fail "it pushed the local $service image during reuse"; fi
+  grep -qxF "${original_digest[$service]}" "$fake/store/ecr-fbx-$service-$c2.digest" || reuse_fail "the new tag did not point to the original $service digest"
+  grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not print the changed front image's new digest"
 : > "$fake/log"
 pushed="$c2" run > "$fake/out" 2>&1 || reuse_fail "it refused a rerun whose reused tags carry the unchanged images' older revision label: $(tail -n 1 "$fake/out")"
-if grep -q '^docker push \|^docker tag \|^docker compose .* build ' "$fake/log"; then reuse_fail "it built or pushed on a rerun of tags already in ECR"; fi
+if grep -q '^docker push \|^docker tag \|^docker compose .* build \|^aws ecr put-image ' "$fake/log"; then reuse_fail "it built or pushed on a rerun of tags already in ECR"; fi
 for service in exchange minio chrony postgres; do
-  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "a rerun did not keep the unchanged $service digest"
+  grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || reuse_fail "a rerun did not keep the unchanged $service digest"
 done
 printf '\n' >> "$fake/repo/crates/fbx-server/src/lib.rs"
 printf '%s\n' "$c2" > "$fake/repo/deploy/aws/pilot-release"
@@ -238,10 +295,10 @@ grep -qxF "docker-compose-line   install:" "$fake/log" || reuse_fail "it did not
 [ "$(grep -c "^docker-compose-line  *org\.opencontainers\.image\.revision: \"$c3\"$" "$fake/log")" = 1 ] || reuse_fail "its Compose build did not label the changed exchange image $c3"
 grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || reuse_fail "it did not print the changed exchange image's new digest"
 for service in minio chrony postgres; do
-  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
+  grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not keep the unchanged front image's digest from the commit that last changed it"
-echo "PASS $reused: deploy/aws/push-images.sh builds and pushes only the images whose inputs changed from the previous release's pointer, tags the unchanged images with the release commit pointing at their previous digest, keeps that digest and revision label, and accepts a rerun of those reused tags"
+echo "PASS $reused: MinIO and Postgres keep their OCI index digests, unchanged images keep their revision labels, and immutable tags are reusable on rerun"
 
 running_name=push_images_reuses_the_release_that_runs_not_the_stale_pointer
 running_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $running_name: $1" >&2; exit 1; }
@@ -259,7 +316,7 @@ if grep -qxF "docker-compose-line   install:" "$fake/log"; then running_fail "it
 grep -qE '^docker compose .* build front$' "$fake/log" || running_fail "it did not build the changed front image alone"
 grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || running_fail "it did not keep the exchange digest of the running release"
 for service in minio chrony postgres; do
-  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
+  grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
 done
 printf 'notes\n' > "$fake/repo/docs-note.txt"
 git -C "$fake/repo" add -A
@@ -270,9 +327,9 @@ git -C "$fake/repo" update-ref refs/remotes/origin/main "$c5"
 running="$c4" pushed="$c5" run > "$fake/out" 2>&1 || running_fail "it refused a commit that changed no image input: $(tail -n 1 "$fake/out")"
 if grep -q '^docker compose .* build ' "$fake/log"; then running_fail "it built an image for a commit that changed no image input"; fi
 for service in exchange minio chrony postgres; do
-  want="$commit"
-  [ "$service" = exchange ] && want="$c3"
-  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$want")" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
+  want="${original_digest[$service]}"
+  [ "$service" = exchange ] && want="$(label_digest exchange "$c3")"
+  grep -qxF "fbx-$service $registry/fbx-$service@$want" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out" || running_fail "it did not keep the front digest of the running release"
 echo "PASS $running_name: deploy/aws/push-images.sh takes the previous release from FBX_PILOT_RELEASE, the release the pilot runs, when it is set, so a stale deploy/aws/pilot-release does not make it rebuild; a front-only commit builds only the front and a commit with no image input builds nothing and keeps all five digests"
@@ -289,8 +346,9 @@ grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out
 grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || running_fail "it did not keep the stack release's exchange digest"
 echo "PASS $running_name: built only MinIO and kept the live page's front and the live stack's exchange digests"
 
+[ "${1:-}" != --fake-only ] || exit 0
 modes=push_images_pushes_only_images_whose_user_runs_their_helpers
-real_docker="$(command -v docker)"
+real_docker="$(command -v docker)" || { echo "FAIL: docker is required" >&2; exit 1; }
 "$real_docker" info >/dev/null || { echo "FAIL $modes: Docker does not answer" >&2; exit 1; }
 real="$fake/real"
 built=()
