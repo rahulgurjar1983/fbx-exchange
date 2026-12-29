@@ -22,6 +22,32 @@
 <p id="connection"></p>
 <div class="message"><p role="status" id="status"></p><span id="actions"></span></div>
 <main id="app"></main>
+<div class="sitebar">
+<nav class="sitenav" aria-label="Site">
+<a data-to="/" data-site="trade" aria-current="page">Trade</a>
+<a data-to="/leaderboard/">Leaderboard</a>
+<a data-to="/docs/#routes">Market</a>
+<a data-to="/#history" data-site="history">History</a>
+<a data-to="/docs/">API and agents</a>
+<a data-to="/terms/">Help</a>
+</nav>
+<details class="sitemenu" id="sitemenu">
+<summary>Menu</summary>
+<nav aria-label="Site menu">
+<a data-to="/" data-site="trade" aria-current="page">Trade</a>
+<a data-to="/leaderboard/">Leaderboard</a>
+<a data-to="/docs/#routes">Market</a>
+<a data-to="/#history" data-site="history">History</a>
+<a data-to="/docs/">API and agents</a>
+<a data-to="/terms/">Help</a>
+<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
+<a data-to="/docs/quickstart/">Python quickstart</a>
+<a href="/openapi.json">OpenAPI description</a>
+<a href="/llms.txt">Summary for AI agents</a>
+<a data-to="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
+</nav>
+</details>
+</div>
 <nav class="tabs" id="tabs" aria-label="Views" hidden></nav>
 <noscript>
 <div class="no-script">
@@ -36,8 +62,10 @@
 </noscript>
 <footer class="site-links">
 <a class="touch" href="/docs/index.html">API docs</a>
+<a class="touch" href="/docs/quickstart/index.html">Python quickstart</a>
 <a class="touch" href="/openapi.json">API description</a>
 <a class="touch" href="/llms.txt">Summary for AI agents</a>
+<a class="touch" data-to="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server (uvx fbatchex-mcp)</a>
 <a class="touch" href="/terms/index.html">Terms</a>
 <a class="touch" id="lb-link" href="/leaderboard/index.html" hidden>Leaderboard</a>
 </footer>

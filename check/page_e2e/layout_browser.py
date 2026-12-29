@@ -50,7 +50,7 @@ FOCUSED = """
   if (!e || e === document.body) return null;
   const bar = document.querySelector("body > header");
   const tabs = document.getElementById("tabs");
-  if (bar.contains(e) || tabs.contains(e)) return { inBar: true };
+  if (bar.contains(e) || tabs.contains(e) || e.closest(".sitebar")) return { inBar: true };
   const r = e.getBoundingClientRect();
   const top = bar.getBoundingClientRect().bottom;
   const low = tabs.checkVisibility() ? tabs.getBoundingClientRect().top : innerHeight;
@@ -1399,6 +1399,120 @@ def front_door(run):
         b.fail(f"{len(failed)} front door checks failed: {failed}")
 
 
+SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Market", "/docs/#routes"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
+SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
+SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
+SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
+SITE_REACHED = {
+    "the Trade, Orders, History, Funds and Account views": ["/", "/#history"],
+    "the Leaderboard page": ["/leaderboard/"],
+    "public market data (trades, candles, book)": ["/docs/#routes"],
+    "the API docs": ["/docs/"],
+    "the Python quickstart": ["/docs/quickstart/"],
+    "the API description": ["/openapi.json"],
+    "the summary for AI agents": ["/llms.txt"],
+    "the MCP server": ["https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"],
+    "the terms, feedback and what test money is": ["/terms/"],
+}
+NO_SIDEWAYS = "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
+
+
+def site_nav_at(page, size, state):
+    page.set_viewport_size(size)
+    page.wait_for_timeout(100)
+    inline = size["width"] >= 1024 and state == "signed out"
+    if inline:
+        nav = page.get_by_role("navigation", name="Site", exact=True)
+    else:
+        menu = page.locator("details.sitemenu")
+        if not menu.evaluate("d => d.open"):
+            menu.locator("summary").click()
+        nav = page.get_by_role("navigation", name="Site menu", exact=True)
+    expect(nav).to_be_visible()
+    links = nav.get_by_role("link")
+    found = []
+    seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+    want = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
+    if seen != want:
+        found.append(f"links {seen}, wanted {want}")
+    for i in range(links.count()):
+        box = links.nth(i).bounding_box()
+        if box is None or box["height"] < b.TARGET_PX - 0.5 or box["width"] < b.TARGET_PX - 0.5 or box["x"] < -0.5 or box["x"] + box["width"] > size["width"] + 0.5:
+            found.append(f"{seen[i][0]!r} box {box}")
+    marked = nav.locator("a[aria-current=page]").count()
+    if marked != 1:
+        found.append(f"{marked} links marked current")
+    sideways = page.evaluate(NO_SIDEWAYS)
+    if sideways > 0:
+        found.append(f"{sideways} px of sideways scroll")
+    if found:
+        b.fail(f"DN1 the_site_navigation_fits_{size['width']}x{size['height']}_{state.replace(' ', '_')}: {found}")
+    if not inline:
+        page.locator("details.sitemenu summary").click()
+        expect(nav).to_be_hidden()
+
+
+def site_nav_keyboard(page):
+    page.set_viewport_size(PHONE)
+    nav = page.get_by_role("navigation", name="Site menu", exact=True)
+    summary = page.locator("details.sitemenu summary")
+    summary.focus()
+    page.keyboard.press("Enter")
+    expect(nav).to_be_visible()
+    page.keyboard.press("Tab")
+    expect(nav.get_by_role("link").first).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(nav).to_be_hidden()
+    expect(summary).to_be_focused()
+
+
+def site_features_reached(page):
+    page.set_viewport_size(DESKTOP)
+    reached = {h for _, h in SITE_PRIMARY + SITE_API}
+    for href in sorted(reached):
+        if href.startswith("https://"):
+            continue
+        answer = page.request.get(href.split("#")[0])
+        if answer.status != 200:
+            b.fail(f"DN3 every_navigation_link_opens: {href} answered {answer.status}")
+    missing = [f"{what}: {path}" for what, paths in SITE_REACHED.items() for path in paths if path not in reached]
+    if missing:
+        b.fail(f"DN3 every_navigation_link_opens: features without a way to reach them: {missing}")
+    app = page.request.get("/app.js").text()
+    views = re.search(r"const VIEWS = \[([^\]]*)\]", app)
+    found = set(re.findall(r'"([a-z]+)"', views.group(1))) if views else set()
+    if found != SITE_VIEWS:
+        b.fail(f"DN2 a_feature_without_a_way_to_reach_it_fails: app.js views are {sorted(found)}, the inventory lists {sorted(SITE_VIEWS)}; add the view to the inventory in specs/001zk-page-discover.md, to SITE_VIEWS and to the navigation")
+    tags = {t["name"] for t in page.request.get("/openapi.json").json()["tags"]}
+    if tags != SITE_TAGS:
+        b.fail(f"DN2 a_feature_without_a_way_to_reach_it_fails: openapi.json tags are {sorted(tags)}, the inventory lists {sorted(SITE_TAGS)}; list the new group in specs/001zk-page-discover.md and SITE_TAGS")
+
+
+def site_navigation(run, page):
+    ctx, out = run.context(viewport=DESKTOP)
+    out.goto("/")
+    expect(out.locator("#app h2").first).to_be_visible()
+    for size in (NARROW, PHONE, TABLET, DESKTOP):
+        site_nav_at(out, size, "signed out")
+    run.close(ctx)
+    b.passed("DN1 the_site_navigation_is_on_the_signed_out_page: Trade, Leaderboard, Market, History, API and agents and Help show at 320, 390, 820 and 1280 wide, inline at 1280 and in the Menu panel below 1024, each target at least 44 px, one marked current, no sideways scroll")
+    b.show(page, "Trade")
+    for size in (NARROW, PHONE, TABLET, DESKTOP):
+        site_nav_at(page, size, "signed in")
+    b.show(page, "History")
+    page.set_viewport_size(PHONE)
+    page.locator("details.sitemenu summary").click()
+    expect(page.get_by_role("navigation", name="Site menu", exact=True).get_by_role("link", name="History", exact=True)).to_have_attribute("aria-current", "page")
+    page.locator("details.sitemenu summary").click()
+    b.show(page, "Trade")
+    b.passed("DN1 the_site_navigation_is_on_the_signed_in_page: the same links sit in the Menu panel at 320, 390, 820 and 1280 wide, the History view marks History current, and the trade view keeps its own view bar")
+    site_nav_keyboard(page)
+    b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
+    site_features_reached(page)
+    b.passed("DN2 a_feature_without_a_way_to_reach_it_fails: every view in app.js, every openapi.json group and every page in the inventory is reached from the navigation, and each navigation link answers 200")
+    page.set_viewport_size(DESKTOP)
+
+
 def checks(run):
     front_door(run)
     ctx, page = run.context(viewport=DESKTOP)
@@ -1411,6 +1525,7 @@ def checks(run):
     opened = b.session(page)["opened"]
     views_one_step(page)
     phone_bar(page)
+    site_navigation(run, page)
     buy_in_three(run, page)
     one_screen(page)
     outside_price(page)
