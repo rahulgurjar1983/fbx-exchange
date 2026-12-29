@@ -728,7 +728,7 @@ impl Inner {
             } else if answer.status == StatusCode::UNPROCESSABLE_ENTITY
                 && error_id(&answer.body).as_deref() == Some("browser_location_change_required")
             {
-                Some(self.identity_of(&sign_up::plain(identifier)).await?)
+                Some(self.identity_of(identifier).await?)
             } else {
                 None
             };
