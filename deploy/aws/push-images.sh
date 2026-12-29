@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-for tool in git docker aws mktemp; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in git docker aws mktemp python3; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
 usage="usage: deploy/aws/push-images.sh <commit> [try|pilot [front]]"
 commit="${1:?$usage}"
@@ -223,10 +223,20 @@ for service in "${services[@]}"; do
   elif [ -n "${reused_from[$service]:-}" ]; then
     digest="${deploy[$service]#*@}"
     source="${reused_from[$service]}"
-    docker tag "${deploy[$service]}" "$registry/fbx-$service:$commit"
-    docker push -q "$registry/fbx-$service:$commit" >/dev/null
+    aws ecr batch-get-image --region "$region" --repository-name "fbx-$service" --image-ids "imageDigest=$digest" --query 'images[0]' --output json |
+      python3 -I -c '
+import json, sys
+repo, tag, digest = sys.argv[1:]
+image = json.load(sys.stdin)
+if not image or not image.get("imageManifest"):
+    sys.exit(f"batch-get-image returned no manifest for {repo}@{digest}")
+request = dict(repositoryName=repo, imageTag=tag, imageDigest=digest, imageManifest=image["imageManifest"])
+if image.get("imageManifestMediaType"):
+    request["imageManifestMediaType"] = image["imageManifestMediaType"]
+json.dump(request, sys.stdout)' "fbx-$service" "$commit" "$digest" > "$work/retag.json"
+    aws ecr put-image --region "$region" --output json --cli-input-json "file://$work/retag.json" >/dev/null
     pushed_digest="$(ecr_digest "fbx-$service" "$commit")"
-    [ "$pushed_digest" = "$digest" ] || { echo "fbx-$service:$commit was pushed from the unchanged $source image as $digest but ECR answers $pushed_digest; refused" >&2; exit 1; }
+    [ "$pushed_digest" = "$digest" ] || { echo "fbx-$service:$commit was retagged from the unchanged $source image as $digest but ECR answers $pushed_digest; refused" >&2; exit 1; }
     echo "fbx-$service is unchanged since $source; $commit keeps its digest $digest"
   else
     digest="$(ecr_digest "fbx-$service" "$commit")"
