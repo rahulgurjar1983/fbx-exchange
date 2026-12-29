@@ -23232,7 +23232,10 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     assert_eq!(trade1["price"], json!(10_100_000), "{v}");
     assert_eq!(trade1["volume"], json!("1"), "{v}");
     assert_eq!(trade1["time"], json!(time_text(clears[0].1)), "{v}");
-    assert!(trade1.get("aggressor").is_none(), "spec 1 defines no batch aggressor: {v}");
+    assert!(
+        trade1.get("aggressor").is_none(),
+        "spec 1 defines no batch aggressor: {v}"
+    );
     assert_eq!(trade1["position"]["gen"], json!(s.generation), "{v}");
     assert!(
         trade1["batch"]["seq"].as_u64().expect("a batch seq")
@@ -23246,7 +23249,11 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     archived_to_the_head(&s, &clock).await;
     let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["trades"].as_array().map(Vec::len), Some(1), "a no-trade makes no trade: {v}");
+    assert_eq!(
+        v["trades"].as_array().map(Vec::len),
+        Some(1),
+        "a no-trade makes no trade: {v}"
+    );
 
     place_market_order(&s, &clock, &keys[0], 5, "buy", 10_200_000, 2).await;
     place_market_order(&s, &clock, &keys[1], 6, "sell", 10_200_000, 2).await;
@@ -23269,14 +23276,20 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     assert_eq!(page1["trades"].as_array().map(Vec::len), Some(1), "{page1}");
     assert_eq!(page1["trades"][0]["price"], json!(10_200_000), "{page1}");
     let next = page1["next"].as_u64().expect("an older trade is next");
-    assert_eq!(next, page1["trades"][0]["position"]["seq"].as_u64().expect("seq"));
+    assert_eq!(
+        next,
+        page1["trades"][0]["position"]["seq"].as_u64().expect("seq")
+    );
     let (status, page2) = s
         .call_unsigned("GET", &format!("/v1/trades?limit=1&before={next}"))
         .await;
     assert_eq!(status, 200, "{page2}");
     assert_eq!(page2["trades"].as_array().map(Vec::len), Some(1), "{page2}");
     assert_eq!(page2["trades"][0]["price"], json!(10_100_000), "{page2}");
-    assert!(page2["next"].is_null(), "the oldest trade has no next: {page2}");
+    assert!(
+        page2["next"].is_null(),
+        "the oldest trade has no next: {page2}"
+    );
 }
 
 async fn trades_and_candles_wait_for_public(format: RecordFormat) {
@@ -23292,22 +23305,40 @@ async fn trades_and_candles_wait_for_public(format: RecordFormat) {
     let before = outcomes_and_clears(&admin).await.0;
     s.parts.cut.cut();
     let seal = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "the clear commits under a cut archive", before + 1, seal).await;
+    until_outcomes(
+        &admin,
+        "the clear commits under a cut archive",
+        before + 1,
+        seal,
+    )
+    .await;
     after_a_published_turn(&s).await;
     let (status, trades) = s.call_unsigned("GET", "/v1/trades").await;
     assert_eq!(status, 200, "{trades}");
-    assert_eq!(trades["trades"].as_array().map(Vec::len), Some(0), "not public yet: {trades}");
+    assert_eq!(
+        trades["trades"].as_array().map(Vec::len),
+        Some(0),
+        "not public yet: {trades}"
+    );
     let (status, candles) = s.call_unsigned("GET", "/v1/candles?interval=1m").await;
     assert_eq!(status, 200, "{candles}");
-    assert_eq!(candles["candles"].as_array().map(Vec::len), Some(0), "not public yet: {candles}");
+    assert_eq!(
+        candles["candles"].as_array().map(Vec::len),
+        Some(0),
+        "not public yet: {candles}"
+    );
     let (status, book) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{book}");
     assert_eq!(book["bids"], json!([]), "not public yet: {book}");
     s.parts.cut.mend();
-    let v = until_market_read(&clock, "the trade is public after the archive mends", || async {
-        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
-        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
-    })
+    let v = until_market_read(
+        &clock,
+        "the trade is public after the archive mends",
+        || async {
+            let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+            (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
+        },
+    )
     .await;
     assert_eq!(v["trades"][0]["price"], json!(10_100_000), "{v}");
 }
@@ -23335,7 +23366,13 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
     archived_to_the_head(&s, &clock).await;
     feed.set(Some(quote_at(10_000_000, UtcMicros::new(first_bucket))));
     clock.advance(Duration::from_micros(first_bucket + 1_000 - now));
-    until_outcomes(&admin, "the older bucket's clear", before + 1, UtcMicros::new(first_bucket)).await;
+    until_outcomes(
+        &admin,
+        "the older bucket's clear",
+        before + 1,
+        UtcMicros::new(first_bucket),
+    )
+    .await;
     before += 1;
     archived_to_the_head(&s, &clock).await;
 
@@ -23346,7 +23383,13 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
     archived_to_the_head(&s, &clock).await;
     feed.set(Some(quote_at(10_000_000, UtcMicros::new(second_bucket))));
     clock.advance(Duration::from_micros(second_bucket + 1_000 - at));
-    until_outcomes(&admin, "the newer bucket's first clear", before + 1, UtcMicros::new(second_bucket)).await;
+    until_outcomes(
+        &admin,
+        "the newer bucket's first clear",
+        before + 1,
+        UtcMicros::new(second_bucket),
+    )
+    .await;
     before += 1;
     archived_to_the_head(&s, &clock).await;
 
@@ -23357,7 +23400,13 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
     let third = second_bucket + 60_000_000;
     feed.set(Some(quote_at(10_000_000, UtcMicros::new(third))));
     clock.advance(Duration::from_micros(third + 1_000 - at));
-    until_outcomes(&admin, "the newer bucket's second clear", before + 1, UtcMicros::new(third)).await;
+    until_outcomes(
+        &admin,
+        "the newer bucket's second clear",
+        before + 1,
+        UtcMicros::new(third),
+    )
+    .await;
     archived_to_the_head(&s, &clock).await;
 
     let v = until_market_read(&clock, "two candles are public", || async {
@@ -23366,14 +23415,22 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
     })
     .await;
     let newest = &v["candles"][0];
-    assert_eq!(newest["start"], json!(time_text(UtcMicros::new(second_bucket))), "{v}");
+    assert_eq!(
+        newest["start"],
+        json!(time_text(UtcMicros::new(second_bucket))),
+        "{v}"
+    );
     assert_eq!(newest["open"], json!(10_200_000), "{v}");
     assert_eq!(newest["high"], json!(10_200_000), "{v}");
     assert_eq!(newest["low"], json!(10_100_000), "{v}");
     assert_eq!(newest["close"], json!(10_100_000), "{v}");
     assert_eq!(newest["volume"], json!("3"), "{v}");
     let older = &v["candles"][1];
-    assert_eq!(older["start"], json!(time_text(UtcMicros::new(first_bucket))), "{v}");
+    assert_eq!(
+        older["start"],
+        json!(time_text(UtcMicros::new(first_bucket))),
+        "{v}"
+    );
     assert_eq!(older["open"], json!(10_100_000), "{v}");
     assert_eq!(older["close"], json!(10_100_000), "{v}");
     assert_eq!(older["volume"], json!("1"), "{v}");
@@ -23383,22 +23440,45 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
         .call_unsigned("GET", "/v1/candles?interval=5m&limit=1")
         .await;
     assert_eq!(status, 200, "{page1}");
-    assert_eq!(page1["candles"].as_array().map(Vec::len), Some(1), "{page1}");
-    assert_eq!(page1["candles"][0]["start"], json!(time_text(UtcMicros::new(second_bucket))), "{page1}");
+    assert_eq!(
+        page1["candles"].as_array().map(Vec::len),
+        Some(1),
+        "{page1}"
+    );
+    assert_eq!(
+        page1["candles"][0]["start"],
+        json!(time_text(UtcMicros::new(second_bucket))),
+        "{page1}"
+    );
     let next = page1["next"].as_u64().expect("an older bucket is next");
     let (status, page2) = s
-        .call_unsigned("GET", &format!("/v1/candles?interval=5m&limit=1&before={next}"))
+        .call_unsigned(
+            "GET",
+            &format!("/v1/candles?interval=5m&limit=1&before={next}"),
+        )
         .await;
     assert_eq!(status, 200, "{page2}");
-    assert_eq!(page2["candles"].as_array().map(Vec::len), Some(1), "{page2}");
-    assert_eq!(page2["candles"][0]["start"], json!(time_text(UtcMicros::new(first_bucket))), "{page2}");
+    assert_eq!(
+        page2["candles"].as_array().map(Vec::len),
+        Some(1),
+        "{page2}"
+    );
+    assert_eq!(
+        page2["candles"][0]["start"],
+        json!(time_text(UtcMicros::new(first_bucket))),
+        "{page2}"
+    );
     assert!(page2["next"].is_null(), "{page2}");
 }
 
 #[tokio::test]
 async fn candles_require_a_known_interval() {
     let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    for target in ["/v1/candles", "/v1/candles?interval=2m", "/v1/candles?interval=10m"] {
+    for target in [
+        "/v1/candles",
+        "/v1/candles?interval=2m",
+        "/v1/candles?interval=10m",
+    ] {
         let (status, v) = s.call_unsigned("GET", target).await;
         assert_eq!(status, 400, "{target}: {v}");
         assert_eq!(v["code"], json!("body"), "{target}: {v}");
@@ -23412,7 +23492,11 @@ async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch()
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!((v["bids"].clone(), v["asks"].clone()), (json!([]), json!([])), "{v}");
+    assert_eq!(
+        (v["bids"].clone(), v["asks"].clone()),
+        (json!([]), json!([])),
+        "{v}"
+    );
 
     place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 2).await;
     place_market_order(&s, &clock, &keys[1], 2, "buy", 10_100_000, 1).await;
@@ -23428,11 +23512,7 @@ async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch()
         (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
     })
     .await;
-    assert_eq!(
-        v["bids"],
-        json!([{"price": 9_900_000, "size": "2"}]),
-        "{v}"
-    );
+    assert_eq!(v["bids"], json!([{"price": 9_900_000, "size": "2"}]), "{v}");
     assert_eq!(
         v["asks"],
         json!([{"price": 10_100_000, "size": "1"}]),
@@ -23441,7 +23521,11 @@ async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch()
 
     let (status, two) = s.call_unsigned("GET", "/v1/book?depth=2").await;
     assert_eq!(status, 200, "{two}");
-    assert_eq!(two["bids"], json!([{"price": 9_900_000, "size": "2"}]), "{two}");
+    assert_eq!(
+        two["bids"],
+        json!([{"price": 9_900_000, "size": "2"}]),
+        "{two}"
+    );
     assert_eq!(
         two["asks"],
         json!([
@@ -23510,7 +23594,10 @@ async fn book_three_carries_no_account_or_order_id() {
     assert!(!book["asks"].as_array().expect("asks").is_empty(), "{book}");
     let text = serde_json::to_string(&book).expect("json");
     for account in [A, B] {
-        assert!(!text.contains(&format!("{:032x}", account.get())), "no account id: {book}");
+        assert!(
+            !text.contains(&format!("{:032x}", account.get())),
+            "no account id: {book}"
+        );
     }
     for side in ["bids", "asks"] {
         for order in book[side].as_array().expect("levels") {
@@ -23518,7 +23605,9 @@ async fn book_three_carries_no_account_or_order_id() {
             let fields: Vec<&str> = object.keys().map(String::as_str).collect();
             assert_eq!(fields, vec!["batch", "price", "size"], "{book}");
             assert!(
-                object.values().all(|value| value.as_u64() != Some(order_id)),
+                object
+                    .values()
+                    .all(|value| value.as_u64() != Some(order_id)),
                 "no field carries the order id: {book}"
             );
         }
@@ -23532,21 +23621,35 @@ async fn book_is_as_of_the_last_public_outcome() {
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!((v["bids"].clone(), v["asks"].clone()), (json!([]), json!([])), "{v}");
+    assert_eq!(
+        (v["bids"].clone(), v["asks"].clone()),
+        (json!([]), json!([])),
+        "{v}"
+    );
 
     place_market_order(&s, &clock, &keys[0], 1, "buy", 10_100_000, 2).await;
     place_market_order(&s, &clock, &keys[1], 2, "sell", 10_100_000, 1).await;
     archived_to_the_head(&s, &clock).await;
     let before = outcomes_and_clears(&admin).await.0;
     let seal1 = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "the first clear leaves a resting bid", before + 1, seal1).await;
+    until_outcomes(
+        &admin,
+        "the first clear leaves a resting bid",
+        before + 1,
+        seal1,
+    )
+    .await;
     archived_to_the_head(&s, &clock).await;
     let first = until_market_read(&clock, "the first resting book is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
         (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
     })
     .await;
-    assert_eq!(first["bids"], json!([{"price": 10_100_000, "size": "1"}]), "{first}");
+    assert_eq!(
+        first["bids"],
+        json!([{"price": 10_100_000, "size": "1"}]),
+        "{first}"
+    );
 
     place_market_order(&s, &clock, &keys[0], 3, "buy", 10_050_000, 1).await;
     place_market_order(&s, &clock, &keys[1], 4, "sell", 10_050_000, 1).await;
@@ -23554,7 +23657,13 @@ async fn book_is_as_of_the_last_public_outcome() {
     s.parts.cut.cut();
     let before = outcomes_and_clears(&admin).await.0;
     let seal2 = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "the second clear commits under a cut", before + 1, seal2).await;
+    until_outcomes(
+        &admin,
+        "the second clear commits under a cut",
+        before + 1,
+        seal2,
+    )
+    .await;
     after_a_published_turn(&s).await;
     let (status, during) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{during}");
@@ -23633,9 +23742,17 @@ async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
     .await;
-    assert_eq!(fills_a["fills"][0]["liquidity"], json!("resting"), "{fills_a}");
+    assert_eq!(
+        fills_a["fills"][0]["liquidity"],
+        json!("resting"),
+        "{fills_a}"
+    );
     assert_eq!(fills_a["fills"][0]["fee"], json!(0), "{fills_a}");
-    assert_eq!(fills_b["fills"][0]["liquidity"], json!("arriving"), "{fills_b}");
+    assert_eq!(
+        fills_b["fills"][0]["liquidity"],
+        json!("arriving"),
+        "{fills_b}"
+    );
     assert_eq!(fills_b["fills"][0]["fee"], json!(4_000), "{fills_b}");
     assert_eq!(fills_a["fills"][0]["price"], json!(10_100_000), "{fills_a}");
     assert_eq!(fills_a["fills"][0]["lots"], json!(1), "{fills_a}");
@@ -23651,17 +23768,35 @@ async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 2)).then_some(v)
     })
     .await;
-    assert_eq!(fills_a["fills"][0]["liquidity"], json!("arriving"), "{fills_a}");
+    assert_eq!(
+        fills_a["fills"][0]["liquidity"],
+        json!("arriving"),
+        "{fills_a}"
+    );
     assert_eq!(fills_a["fills"][0]["fee"], json!(4_000), "{fills_a}");
-    assert_eq!(fills_a["fills"][1]["liquidity"], json!("resting"), "{fills_a}");
+    assert_eq!(
+        fills_a["fills"][1]["liquidity"],
+        json!("resting"),
+        "{fills_a}"
+    );
 
-    let (status, page1) = s.call(&keys[0], "GET", "/v1/fills?limit=1", Value::Null).await;
+    let (status, page1) = s
+        .call(&keys[0], "GET", "/v1/fills?limit=1", Value::Null)
+        .await;
     assert_eq!(status, 200, "{page1}");
     assert_eq!(page1["fills"].as_array().map(Vec::len), Some(1), "{page1}");
     let next = page1["next"].as_u64().expect("an older fill is next");
-    assert_eq!(next, page1["fills"][0]["position"]["seq"].as_u64().expect("seq"));
+    assert_eq!(
+        next,
+        page1["fills"][0]["position"]["seq"].as_u64().expect("seq")
+    );
     let (status, page2) = s
-        .call(&keys[0], "GET", &format!("/v1/fills?limit=1&before={next}"), Value::Null)
+        .call(
+            &keys[0],
+            "GET",
+            &format!("/v1/fills?limit=1&before={next}"),
+            Value::Null,
+        )
         .await;
     assert_eq!(status, 200, "{page2}");
     assert_eq!(page2["fills"].as_array().map(Vec::len), Some(1), "{page2}");
@@ -23674,7 +23809,9 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
-    let (status, v) = s.call(&keys[0], "GET", "/v1/orders/history", Value::Null).await;
+    let (status, v) = s
+        .call(&keys[0], "GET", "/v1/orders/history", Value::Null)
+        .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["entries"].as_array().map(Vec::len), Some(0), "{v}");
 
@@ -23690,13 +23827,21 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
         ),
     )
     .await;
-    assert_eq!((status, m["reply"].clone()), (200, json!("modified")), "{m}");
+    assert_eq!(
+        (status, m["reply"].clone()),
+        (200, json!("modified")),
+        "{m}"
+    );
     let (status, c) = ticking(
         &clock,
         s.call(&keys[0], "DELETE", &format!("/v1/orders/{id}"), Value::Null),
     )
     .await;
-    assert_eq!((status, c["reply"].clone()), (200, json!("cancelled")), "{c}");
+    assert_eq!(
+        (status, c["reply"].clone()),
+        (200, json!("cancelled")),
+        "{c}"
+    );
     place_market_order(&s, &clock, &keys[0], 2, "buy", 10_100_000, 1).await;
     place_market_order(&s, &clock, &keys[1], 3, "sell", 10_100_000, 1).await;
     archived_to_the_head(&s, &clock).await;
@@ -23705,7 +23850,9 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
     until_outcomes(&admin, "A's buy fills", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
     let entries = until_market_read(&clock, "A's order history has its fill", || async {
-        let (status, v) = s.call(&keys[0], "GET", "/v1/orders/history", Value::Null).await;
+        let (status, v) = s
+            .call(&keys[0], "GET", "/v1/orders/history", Value::Null)
+            .await;
         (status == 200 && v["entries"].as_array().is_some_and(|e| e.len() >= 5)).then_some(v)
     })
     .await;
@@ -23717,7 +23864,11 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
         .collect();
     assert_eq!(kinds.len(), 5, "{entries}");
     assert_eq!(kinds[0], "fill", "newest first: {entries}");
-    assert_eq!(entries["entries"][0]["liquidity"], json!("arriving"), "{entries}");
+    assert_eq!(
+        entries["entries"][0]["liquidity"],
+        json!("arriving"),
+        "{entries}"
+    );
     assert_eq!(kinds[1], "order_accepted", "{entries}");
     assert_eq!(kinds[2], "order_cancelled", "{entries}");
     assert_eq!(kinds[3], "order_modified", "{entries}");
@@ -23764,7 +23915,10 @@ async fn private_history_refuses_unsigned_and_isolates_accounts() {
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
     .await;
-    assert_ne!(a["fills"][0]["position"], b["fills"][0]["position"], "{a} {b}");
+    assert_ne!(
+        a["fills"][0]["position"], b["fills"][0]["position"],
+        "{a} {b}"
+    );
     assert_ne!(a["fills"][0]["order"], b["fills"][0]["order"], "{a} {b}");
     assert_eq!(a["fills"][0]["liquidity"], json!("arriving"), "{a}");
     assert_eq!(b["fills"][0]["liquidity"], json!("arriving"), "{b}");
