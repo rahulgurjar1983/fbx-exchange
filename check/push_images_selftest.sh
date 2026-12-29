@@ -278,7 +278,7 @@ grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out
 echo "PASS $running_name: deploy/aws/push-images.sh takes the previous release from FBX_PILOT_RELEASE, the release the pilot runs, when it is set, so a stale deploy/aws/pilot-release does not make it rebuild; a front-only commit builds only the front and a commit with no image input builds nothing and keeps all five digests"
 
 running_name=push_images_reuses_the_live_page_and_rebuilds_only_the_missing_image
-rm -f "$fake/store/"ecr-fbx-*"-$c5."* "$fake/store/"ecr-fbx-minio-"$c3."*
+rm -f "$fake/store/ecr-fbx-"*"-$c5."* "$fake/store/ecr-fbx-minio-$c3."*
 for service in exchange minio chrony postgres; do
   rm -f "$fake/store/ecr-fbx-$service-$c4."*
 done
