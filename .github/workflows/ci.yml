@@ -87,6 +87,16 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: check/ci_deploy_class.sh "$BASE" "$HEAD"
+      - name: no commit message, title or body of this pull request holds a GitHub skip word, which would start no workflow on main after the squash
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 -I check/skip_words_selftest.py
+          python3 -I check/skip_words.py "$BASE" "$HEAD"
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
       - name: the CI jobs and the change classes (plan 1zh part 3)
@@ -111,6 +121,8 @@ jobs:
         run: |
           python3 -I check/migrations_additive.py
           python3 -I check/migrations_additive_selftest.py
+      - name: every public signed-out GET route is on the CORS list
+        run: python3 -I check/public_cors.py
       - name: no migration takes a long lock or rewrites a table, linted by Squawk (pinned release, SHA-256 checked)
         env:
           SQUAWK_VERSION: 2.77.0

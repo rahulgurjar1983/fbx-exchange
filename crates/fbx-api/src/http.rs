@@ -60,21 +60,27 @@ pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
 const TRADES_SQL: &str = "SELECT seq, line FROM journal WHERE kind = 'outcome' \
     AND seq <= $1 AND (line::jsonb -> 'body' ->> 'result') = 'clear' \
     ORDER BY seq DESC LIMIT $2";
-/// The public candles page: clear outcomes grouped into interval buckets, newest first.
-const CANDLES_SQL: &str = "WITH clears AS ( \
-    SELECT seq, (line::jsonb ->> 'time')::timestamptz AS t, \
+/// One chunk of the public candles read.
+///
+/// It takes the newest fills at or before an upper sequence, each
+/// fill's own outcome, and for each distinct clear that outcome's time, price and volume, with
+/// the chunk's fill count and lowest fill. Fills exist only where a batch traded, so the read
+/// walks `journal_kind_seq` over fills and never over the many outcomes that cleared nothing.
+pub const CANDLES_SQL: &str = "WITH page AS (SELECT seq FROM journal WHERE kind = 'fill' \
+    AND seq <= $1 ORDER BY seq DESC LIMIT $2), \
+    stats AS (SELECT COUNT(*) AS n, MIN(seq) AS low FROM page), \
+    outs AS (SELECT DISTINCT o.seq AS seq, o.line AS line FROM page p JOIN LATERAL ( \
+    SELECT seq, line FROM journal WHERE kind = 'outcome' AND seq < p.seq \
+    ORDER BY seq DESC LIMIT 1) o ON true), \
+    clears AS (SELECT seq, \
+    FLOOR(EXTRACT(EPOCH FROM (line::jsonb ->> 'time')::timestamptz) * 1000000)::bigint AS t, \
     (line::jsonb -> 'body' ->> 'price')::bigint AS price, \
-    (line::jsonb -> 'body' ->> 'volume')::numeric AS volume \
-    FROM journal WHERE kind = 'outcome' AND seq <= $1 \
-    AND (line::jsonb -> 'body' ->> 'result') = 'clear'), \
-    buckets AS (SELECT seq, price, volume, \
-    ((FLOOR(EXTRACT(EPOCH FROM t) * 1000000)::bigint / $2) * $2) AS start \
-    FROM clears) \
-    SELECT start, (ARRAY_AGG(price ORDER BY seq ASC))[1] AS open, \
-    MAX(price) AS high, MIN(price) AS low, \
-    (ARRAY_AGG(price ORDER BY seq DESC))[1] AS close, \
-    SUM(volume)::text AS volume, MIN(seq) AS first_seq \
-    FROM buckets GROUP BY start ORDER BY start DESC LIMIT $3";
+    (line::jsonb -> 'body' ->> 'volume') AS volume FROM outs \
+    WHERE (line::jsonb -> 'body' ->> 'result') = 'clear') \
+    SELECT c.seq, c.t, c.price, c.volume, stats.n, stats.low \
+    FROM stats LEFT JOIN clears c ON true ORDER BY c.seq DESC NULLS LAST";
+const CANDLE_CHUNK_FILLS: i64 = 500;
+const CANDLE_CHUNKS_MAX: usize = 40;
 /// The signed-in account's fills page, with each fill's liquidity against its joining seal.
 const FILLS_SQL: &str = "WITH page AS (SELECT seq, line FROM journal \
     WHERE kind = 'fill' AND (line::jsonb ->> 'account') = $1 AND seq <= $2 \
@@ -8427,36 +8433,25 @@ async fn candles_answer(
             "generation": st.generation,
         }));
     };
-    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let rows = st
-        .bounded(
-            "the journal is unavailable",
-            st.journal.query(CANDLES_SQL, &[&upper, &interval, &fetch]),
-        )
-        .await?;
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
-    let more = rows.len() > keep;
+    let (buckets, more) = candle_buckets(st, upper, interval, keep).await?;
     let mut candles = Vec::new();
     let mut last = None;
-    for row in rows.iter().take(keep) {
-        let start = u64::try_from(row.get::<_, i64>(0))
-            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
-        let open: i64 = row.get(1);
-        let high: i64 = row.get(2);
-        let low: i64 = row.get(3);
-        let close: i64 = row.get(4);
-        let volume: String = row.get(5);
-        let first = u64::try_from(row.get::<_, i64>(6))
+    for bucket in buckets.iter().take(keep) {
+        let start = u64::try_from(bucket.start)
             .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
         candles.push(json!({
             "start": crate::internal_protocol::time_text(fbx_journal::UtcMicros::new(start)),
-            "open": open,
-            "high": high,
-            "low": low,
-            "close": close,
-            "volume": volume,
+            "open": bucket.open,
+            "high": bucket.high,
+            "low": bucket.low,
+            "close": bucket.close,
+            "volume": bucket.volume.to_string(),
         }));
-        last = Some(first);
+        last = Some(
+            u64::try_from(bucket.first_seq)
+                .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?,
+        );
     }
     Ok(json!({
         "interval": raw,
@@ -8465,6 +8460,95 @@ async fn candles_answer(
         "watermark": position_json(st.acknowledged(), &st.generation),
         "generation": st.generation,
     }))
+}
+
+struct CandleBucket {
+    start: i64,
+    open: i64,
+    high: i64,
+    low: i64,
+    close: i64,
+    volume: u128,
+    first_seq: i64,
+}
+
+/// The newest candles at or before `upper`, newest first, and whether older ones exist. The
+/// journal is read in chunks of fills, newest first, until one more bucket than `keep` is seen
+/// or the fills run out, so the work follows the buckets asked for and not the journal's length.
+/// After `CANDLE_CHUNKS_MAX` chunks the bucket still open is left out of the page.
+async fn candle_buckets(
+    st: &AppState,
+    upper: i64,
+    interval: i64,
+    keep: usize,
+) -> Result<(Vec<CandleBucket>, bool), ApiError> {
+    let unavailable = || ApiError::unavailable("the journal is unavailable");
+    let mut buckets: Vec<CandleBucket> = Vec::new();
+    let mut ceiling = upper;
+    let mut lowest_seen = i64::MAX;
+    for chunk in 0..CANDLE_CHUNKS_MAX {
+        let rows = st
+            .bounded(
+                "the journal is unavailable",
+                st.journal
+                    .query(CANDLES_SQL, &[&ceiling, &CANDLE_CHUNK_FILLS]),
+            )
+            .await?;
+        let mut fills = 0_i64;
+        let mut low = None;
+        for row in &rows {
+            fills = row.get::<_, i64>(4);
+            low = row.get::<_, Option<i64>>(5);
+            let Some(seq) = row.get::<_, Option<i64>>(0) else {
+                continue;
+            };
+            if seq >= lowest_seen {
+                continue;
+            }
+            lowest_seen = seq;
+            let time: i64 = row.try_get(1).map_err(|_e| unavailable())?;
+            let price: i64 = row.try_get(2).map_err(|_e| unavailable())?;
+            let volume: u128 = row
+                .try_get::<_, String>(3)
+                .map_err(|_e| unavailable())?
+                .parse()
+                .map_err(|_e| unavailable())?;
+            let start = time.div_euclid(interval).saturating_mul(interval);
+            match buckets.last_mut() {
+                Some(bucket) if bucket.start == start => {
+                    bucket.open = price;
+                    bucket.high = bucket.high.max(price);
+                    bucket.low = bucket.low.min(price);
+                    bucket.volume = bucket.volume.saturating_add(volume);
+                    bucket.first_seq = seq;
+                }
+                _ => buckets.push(CandleBucket {
+                    start,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume,
+                    first_seq: seq,
+                }),
+            }
+        }
+        if buckets.len() > keep {
+            return Ok((buckets, true));
+        }
+        let Some(low) = low.filter(|_| fills >= CANDLE_CHUNK_FILLS) else {
+            return Ok((buckets, false));
+        };
+        if chunk.saturating_add(1) == CANDLE_CHUNKS_MAX {
+            buckets.pop();
+            return Ok((buckets, true));
+        }
+        ceiling = low.saturating_sub(1);
+        if ceiling < 1 {
+            return Ok((buckets, false));
+        }
+    }
+    Ok((buckets, false))
 }
 
 async fn book(

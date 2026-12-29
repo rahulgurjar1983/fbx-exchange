@@ -98,7 +98,12 @@ ecr_digest() {
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $registry/$1:$2, not sha256 and 64 hex digits" >&2; exit 1; }
   printf '%s\n' "$digest"
 }
-prior="$(git -C "$root" show "$commit:deploy/aws/pilot-release" 2>/dev/null | tr -d '\n' || true)"
+prior="${FBX_PILOT_RELEASE:-}"
+if [ -n "$prior" ] && ! { [[ "$prior" =~ ^[0-9a-f]{40}$ ]] && git -C "$root" cat-file -e "$prior^{commit}" 2>/dev/null; }; then
+  echo "FBX_PILOT_RELEASE is '$prior', not a full commit this checkout holds" >&2
+  exit 1
+fi
+if [ -z "$prior" ]; then prior="$(git -C "$root" show "$commit:deploy/aws/pilot-release" 2>/dev/null | tr -d '\n' || true)"; fi
 if ! [[ "$prior" =~ ^[0-9a-f]{40}$ ]] || [ "$prior" = "$commit" ] || ! git -C "$root" cat-file -e "$prior^{commit}" 2>/dev/null; then
   if git -C "$root" rev-parse --verify -q "$commit^1" >/dev/null 2>&1; then
     prior="$(git -C "$root" rev-parse --verify "$commit^1")"
