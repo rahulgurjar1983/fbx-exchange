@@ -1873,7 +1873,7 @@
       "get": {
         "operationId": "getLeaderboard",
         "summary": "Public leaderboard of profit and loss on test money",
-        "description": "Profit and loss in USDT after deducting faucet claims, deposits and excluded two-party execution gains. Linked accounts share one score and only one ranked row. BTC holdings use the current reference price and credits use their recorded valuation. An account is ranked once it has the minimum fills on the minimum distinct UTC days; the main table sorts by return on the value claimed and `sort=risk` by profit over the worst drawdown. Others are listed apart with a reason; the operator's bot is shown and never ranked; accounts that hid are not listed. Names are chosen or `trader-` and six hex digits; no account id, key or address is shown. Refreshed at most every 30 seconds from the journal's public part. Test money only, no prizes. Only where the faucet exists (not production).",
+        "description": "Profit and loss in USDT after deducting faucet claims, deposits and excluded two-party execution gains. Linked accounts share one score and only one ranked row. BTC holdings use the current reference price and credits use their recorded valuation. An account is ranked once it has the minimum fills on the minimum distinct UTC days; the main table sorts by return on the value claimed and `sort=risk` by profit over the worst drawdown. Others are listed apart with a reason; the operator's bot is shown and never ranked; accounts that hid are not listed. Names are chosen or `trader-` and six hex digits; no account id, key or address is shown. Refreshed at most every 30 seconds from the journal's public part. Test money only, no prizes. Only where the faucet exists (not production). With period=week, the challenge gives the top five ranked challengers by return, the bot's scores and their comparison for this week and last week. The challenge does not use the requested limit or sort.",
         "tags": [
           "Market"
         ],
@@ -1884,7 +1884,7 @@
             "name": "period",
             "in": "query",
             "required": false,
-            "description": "The span: `all` (default) from the first claim, `day` or `week`.",
+            "description": "The span: `all` (default) from the first claim, `day` for the last day, or `week` from Monday at 00:00 UTC.",
             "schema": {
               "type": "string",
               "enum": [
@@ -1967,7 +1967,7 @@
             "name": "period",
             "in": "query",
             "required": false,
-            "description": "The span: `all` (default) from the first claim, `day` or `week`.",
+            "description": "The span: `all` (default) from the first claim, `day` for the last day, or `week` from Monday at 00:00 UTC.",
             "schema": {
               "type": "string",
               "enum": [
@@ -4032,6 +4032,14 @@
           },
           "generation": {
             "type": "string"
+          },
+          "challenge": {
+            "$ref": "#/components/schemas/Challenge",
+            "description": "Present for period=week. Scores can be empty while warming."
+          },
+          "warming": {
+            "type": "boolean",
+            "description": "True while journal scores are being refreshed or rebuilt."
           }
         },
         "required": [
@@ -4043,7 +4051,8 @@
           "operator",
           "reference",
           "watermark",
-          "generation"
+          "generation",
+          "warming"
         ]
       },
       "LeaderboardMe": {
@@ -4119,6 +4128,15 @@
           },
           "generation": {
             "type": "string"
+          },
+          "week_starts_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present for period=week, when the current week began."
+          },
+          "warming": {
+            "type": "boolean",
+            "description": "True while journal scores are being refreshed or rebuilt."
           }
         },
         "required": [
@@ -4135,7 +4153,8 @@
           "fills",
           "name_changeable_at",
           "watermark",
-          "generation"
+          "generation",
+          "warming"
         ]
       },
       "LeaderboardProfileRequest": {
@@ -4185,6 +4204,109 @@
           "name_changeable_at",
           "watermark",
           "generation"
+        ]
+      },
+      "Challenge": {
+        "type": "object",
+        "properties": {
+          "this_week": {
+            "$ref": "#/components/schemas/ChallengeWeek"
+          },
+          "last_week": {
+            "$ref": "#/components/schemas/ChallengeWeek"
+          },
+          "bot_all_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LeaderboardRow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "this_week",
+          "last_week",
+          "bot_all_time"
+        ]
+      },
+      "ChallengeWeek": {
+        "type": "object",
+        "properties": {
+          "starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LeaderboardRow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ahead": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Ranked challengers with greater return than the bot, or null if the bot has no score."
+          },
+          "behind": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Ranked challengers with lower return than the bot, or null if the bot has no score."
+          },
+          "tied": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Ranked challengers with the same return as the bot, or null if the bot has no score."
+          },
+          "top": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/LeaderboardRow"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "beat_bot": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "True for a strictly greater return, null if the bot has no score."
+                    }
+                  },
+                  "required": [
+                    "beat_bot"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "required": [
+          "starts_at",
+          "bot",
+          "ahead",
+          "behind",
+          "tied",
+          "top"
         ]
       }
     }

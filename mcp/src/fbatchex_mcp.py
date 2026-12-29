@@ -129,7 +129,7 @@ class Exchange:
                 raise ExchangeError("invalid_response", "The exchange returned credential material.", **details)
             return payload
 
-    async def call(self, method, target, *, signed=False, data=None):
+    async def call(self, method, target, *, signed=False, data=None, section=None):
         try:
             async with httpx2.AsyncClient(
                 base_url=self.origin, timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False,
@@ -138,6 +138,11 @@ class Exchange:
                     payload = await self.signed_request(client, method, target, data)
                 else:
                     payload = await request_json(client, method, target)
+                if section is not None:
+                    selected = payload.get(section)
+                    if not isinstance(selected, dict):
+                        raise ExchangeError("invalid_response", f"The exchange did not return {section} scores.")
+                    payload = {**selected, "warming": payload.get("warming", False)}
                 return tool_result(payload)
         except ExchangeError as refusal:
             return tool_result(refusal.payload, error=True)
@@ -160,11 +165,18 @@ def main():
         annotations=READ_ONLY,
     )
     async def get_leaderboard(
-        period: Annotated[Literal["all", "day", "week"], Field(description="The span the board counts.")] = "all",
+        period: Annotated[Literal["all", "day", "week"], Field(description="The span the board counts. A week starts Monday at 00:00 UTC.")] = "all",
         limit: Annotated[int, Field(strict=True, ge=1, le=200, description="The most rows in each list.")] = 50,
         sort: Annotated[Literal["return", "risk"], Field(description="Return on funds claimed, or profit over worst drawdown.")] = "return",
     ) -> CallToolResult:
         return await exchange.call("GET", f"/v1/leaderboard?period={period}&limit={limit}&sort={sort}")
+
+    @server.tool(
+        description="Read the bot's scores, the top five and last week's results. Test money only, no prizes.",
+        annotations=READ_ONLY,
+    )
+    async def get_challenge() -> CallToolResult:
+        return await exchange.call("GET", "/v1/leaderboard?period=week&limit=5", section="challenge")
 
     @server.tool(description="Place a limit order with a trade key. Keep the client ID when resolving a lost reply. Test money only.")
     async def place_order(

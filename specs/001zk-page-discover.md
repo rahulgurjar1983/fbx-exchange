@@ -10,6 +10,7 @@ One "Site" navigation, the same links in the same order in both page states:
 | --- | --- |
 | Trade | `/` |
 | Leaderboard | `/leaderboard/` |
+| Challenge | `/challenge/` (where the test-money leaderboard is offered) |
 | Market | `/market/` (recent trades, the top of the book and candles, from the public routes) |
 | History | `/#history` (own fills and orders; asks for sign-in when signed out) |
 | API and agents | `/docs/` |
@@ -18,7 +19,7 @@ One "Site" navigation, the same links in the same order in both page states:
 Where it sits, and why:
 
 - Signed out, 1024 px and wider: inline in the top bar, after the wordmark. The bar is empty there, so nothing moves.
-- Everywhere else, and always when signed in: a "Menu" button at the end of the top bar. It opens a panel with the six links and the API and agent links: Python quickstart, OpenAPI description, Summary for AI agents, API index (`/api-index.json`), MCP server (start it with `uvx fbatchex-mcp`).
+- Everywhere else, and always when signed in: a "Menu" button at the end of the top bar. It opens a panel with the site links and the API and agent links: Python quickstart, OpenAPI description, Summary for AI agents, API index (`/api-index.json`), MCP server (start it with `uvx fbatchex-mcp`).
 - Why not the bottom bar: the phone bar is the Views bar (Trade, Orders, History, Funds, Account) and its check allows at most five targets. The signed-in trade view fills one screen, so the Menu button adds no height to the top bar.
 - The current page is marked with `aria-current="page"`. On the signed-in page the History view marks History; Trade and Orders mark Trade.
 - The Menu is a `details` element: it opens with Enter or Space, Escape closes it and returns focus to the button, and it works without a script.
@@ -26,7 +27,7 @@ Where it sits, and why:
 
 ## Inventory
 
-Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/terms/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
+Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/challenge/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/terms/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
 
 | Feature | For | Reached from |
 | --- | --- | --- |
@@ -34,6 +35,7 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | History view | signed-in trader | the view bar; History in the Site navigation |
 | Sign in, sign up, feedback | visitor | the front page; Help |
 | Leaderboard (`/leaderboard/`) | visitor, signed-in trader | Leaderboard in the Site navigation |
+| Beat the bot (`/challenge/`) | visitor, signed-in trader, AI agent | Challenge in the Site navigation and on the signed-out front page |
 | Market (`/market/`): trades, book, candles | visitor, API user, AI agent | Market in the Site navigation; the API docs routes table |
 | API docs (`/docs/`) | API user, AI agent | API and agents |
 | Python quickstart (`/docs/quickstart/`) | API user | the Menu panel; the API docs |
