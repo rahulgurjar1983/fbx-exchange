@@ -389,7 +389,7 @@ fn names(value: &Value, list: &str) -> Vec<String> {
 
 #[test]
 fn ranking_needs_fills_and_days_and_sorts_by_return_or_by_risk() {
-    assert!(MIN_FILLS >= 2 && MIN_DAYS >= 2);
+    const { assert!(MIN_FILLS >= 2 && MIN_DAYS >= 2) };
     let board = ranking_fixture();
     let rows = board.rows(None, Period::All, now());
     let by_return = render(&rows, &profiles(), SALT, Period::All, Sort::Return, 50);
