@@ -1454,7 +1454,6 @@ def site_nav_at(page, size, state):
 
 
 def site_nav_keyboard(page):
-    page.set_viewport_size(PHONE)
     nav = page.get_by_role("navigation", name="Site menu", exact=True)
     summary = page.locator("details.sitemenu summary")
     summary.focus()
