@@ -1025,7 +1025,7 @@ def running_lines(tag):
     pin = re.search(r"(?m)^  net:\n(?:    [^\n]*\n)*?    image: (\S+)", (AWS / "compose.cert.yaml").read_text())[1]
     return "".join(f"FACT running {name} {ref} yes\n"
                    for name, ref in (("fbx-exchange-1", f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', tag)}"),
-                                     ("fbx-front-1", f"{REGISTRY}/fbx-front@{digest('fbx-front', tag)}"), ("fbx-net-1", pin),
+                                     ("fbx-front-1", f"{REGISTRY}/fbx-front@{digest('fbx-front', tag)}"), ("fbx-net-1", pin if tag != FROM_SHA else f"{REGISTRY}/fbx-front@{digest('fbx-front', tag)}"),
                                      ("fbx-postgres-1", f"{REGISTRY}/fbx-postgres@{digest('fbx-postgres', tag)}")))
 
 
