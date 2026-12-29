@@ -35,6 +35,8 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+mod batch_start;
+
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22).
 mod house_journey;
@@ -22163,7 +22165,7 @@ async fn restart_band_server(
 /// guard, and format 2 is the case the first build failed.
 async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     let (mut s, clock, feed) = band_server_every(format, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, format).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, format).await;
     let admin = connect(&s.parts.journal_admin).await;
     feed.set(Some(quote_at(10_000_000, clock.now_utc())));
     rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
@@ -23654,6 +23656,22 @@ async fn place_market_order(
     v
 }
 
+/// Opens the two band traders, then runs the clock to the next seal so the first order of a test
+/// can not meet a seal that falls between it and the second.
+async fn aligned_band_traders(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    feed: &FixedFeed,
+    format: RecordFormat,
+) -> Vec<Key> {
+    let keys = band_traders(s, clock, format).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let aligned = to_the_next_minute_seal(clock, feed);
+    until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
+    keys
+}
+
 struct MarketClock {
     s: Server,
     clock: Arc<ManualClock>,
@@ -23690,7 +23708,7 @@ where
 #[tokio::test]
 async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let (status, first) = s.call_unsigned("GET", "/v1/trades").await;
     assert_eq!(status, 200, "{first}");
     assert_eq!(first["trades"].as_array().map(Vec::len), Some(0), "{first}");
@@ -23774,7 +23792,7 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
 
 async fn trades_and_candles_wait_for_public(format: RecordFormat) {
     let MarketClock { s, clock, feed } = market_clock(format, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, format).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, format).await;
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
     assert_eq!(status, 200, "{v}");
@@ -23836,7 +23854,7 @@ async fn public_trades_and_candles_wait_for_a_public_outcome() {
 )]
 async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_one() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/candles?interval=5m").await;
     assert_eq!(status, 200, "{v}");
@@ -23972,7 +23990,7 @@ async fn candles_require_a_known_interval() {
 #[tokio::test]
 async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{v}");
@@ -24101,7 +24119,7 @@ async fn book_three_carries_no_account_or_order_id() {
 #[tokio::test]
 async fn book_is_as_of_the_last_public_outcome() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::Two, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::Two).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::Two).await;
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{v}");
@@ -24169,7 +24187,7 @@ async fn book_is_as_of_the_last_public_outcome() {
 #[tokio::test]
 async fn book_survives_a_restart() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 2).await;
     place_market_order(&s, &clock, &keys[1], 2, "buy", 10_100_000, 1).await;
@@ -24196,7 +24214,7 @@ async fn book_survives_a_restart() {
 #[tokio::test]
 async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
     assert_eq!(status, 200, "{v}");
@@ -24291,11 +24309,8 @@ async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
 #[tokio::test]
 async fn orders_history_lists_the_accounts_order_events_newest_first() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
-    let before = outcomes_and_clears(&admin).await.0;
-    let aligned = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
     let (status, v) = s
         .call(&keys[0], "GET", "/v1/orders/history", Value::Null)
         .await;
@@ -24379,7 +24394,7 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
 #[tokio::test]
 async fn private_history_refuses_unsigned_and_isolates_accounts() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     for target in ["/v1/fills", "/v1/orders/history"] {
         let (status, v) = s.call_unsigned("GET", target).await;
