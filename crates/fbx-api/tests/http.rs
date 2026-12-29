@@ -23146,3 +23146,670 @@ async fn an_account_at_its_open_max_is_answered_too_many_open_and_markets_shows_
     );
     assert_head(&s, head, "a refused order writes nothing").await;
 }
+
+async fn place_market_order(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    key: &Key,
+    client_id: u64,
+    side: &str,
+    price: u64,
+    lots: u64,
+) -> Value {
+    let (status, v) = ticking(
+        clock,
+        s.call(
+            key,
+            "POST",
+            "/v1/orders",
+            order(client_id, side, price, lots),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "place {side} {lots} @ {price}: {v}"
+    );
+    v
+}
+
+struct MarketClock {
+    s: Server,
+    clock: Arc<ManualClock>,
+    feed: Arc<FixedFeed>,
+}
+
+async fn market_clock(format: RecordFormat, interval: Duration) -> MarketClock {
+    let (s, clock, feed) = band_server_every(format, interval).await;
+    MarketClock { s, clock, feed }
+}
+
+async fn until_market_read<F, Fut>(s: &Server, clock: &Arc<ManualClock>, what: &str, mut f: F) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    ticking(
+        clock,
+        until(what, || async { f().await.map(|v| (200, v)) }),
+    )
+    .await
+    .1
+}
+
+#[tokio::test]
+async fn public_trades_are_clears_newest_first_paged_by_sequence() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let (status, first) = s.call_unsigned("GET", "/v1/trades").await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["trades"].as_array().map(Vec::len), Some(0), "{first}");
+    let admin = connect(&s.parts.journal_admin).await;
+    let mut before = outcomes_and_clears(&admin).await.0;
+
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal1 = to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 1 commits", before + 1, seal1).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+    let v = until_market_read(&s, &clock, "the first trade is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
+    })
+    .await;
+    let trade1 = v["trades"][0].clone();
+    assert_eq!(trade1["price"], json!(10_100_000), "{v}");
+    assert_eq!(trade1["volume"], json!("1"), "{v}");
+    assert_eq!(trade1["time"], json!(time_text(clears[0].1)), "{v}");
+    assert!(trade1.get("aggressor").is_none(), "spec 1 defines no batch aggressor: {v}");
+    assert_eq!(trade1["position"]["gen"], json!(s.generation), "{v}");
+    assert!(
+        trade1["batch"]["seq"].as_u64().expect("a batch seq")
+            < trade1["position"]["seq"].as_u64().expect("a position seq"),
+        "the batch is its seal, before the outcome: {v}"
+    );
+
+    let seal2 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "a no-trade commits", before + 1, seal2).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+    let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["trades"].as_array().map(Vec::len), Some(1), "a no-trade makes no trade: {v}");
+
+    place_market_order(&s, &clock, &keys[0], 5, "buy", 10_200_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 6, "sell", 10_200_000, 2).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal3 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "clear 2 commits", before + 1, seal3).await;
+    archived_to_the_head(&s, &clock).await;
+    let v = until_market_read(&s, &clock, "the second trade is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 2)).then_some(v)
+    })
+    .await;
+    assert_eq!(v["trades"][0]["price"], json!(10_200_000), "{v}");
+    assert_eq!(v["trades"][0]["volume"], json!("2"), "{v}");
+    assert_eq!(v["trades"][1]["price"], json!(10_100_000), "{v}");
+    assert!(v["next"].is_null() || v["next"].is_number(), "{v}");
+
+    let (status, page1) = s.call_unsigned("GET", "/v1/trades?limit=1").await;
+    assert_eq!(status, 200, "{page1}");
+    assert_eq!(page1["trades"].as_array().map(Vec::len), Some(1), "{page1}");
+    assert_eq!(page1["trades"][0]["price"], json!(10_200_000), "{page1}");
+    let next = page1["next"].as_u64().expect("an older trade is next");
+    assert_eq!(next, page1["trades"][0]["position"]["seq"].as_u64().expect("seq"));
+    let (status, page2) = s
+        .call_unsigned("GET", &format!("/v1/trades?limit=1&before={next}"))
+        .await;
+    assert_eq!(status, 200, "{page2}");
+    assert_eq!(page2["trades"].as_array().map(Vec::len), Some(1), "{page2}");
+    assert_eq!(page2["trades"][0]["price"], json!(10_100_000), "{page2}");
+    assert!(page2["next"].is_null(), "the oldest trade has no next: {page2}");
+}
+
+async fn trades_and_candles_wait_for_public(format: RecordFormat) {
+    let MarketClock { s, clock, feed } = market_clock(format, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, format).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = s.call_unsigned("GET", "/v1/candles?interval=1m").await;
+    assert_eq!(status, 200, "{v}");
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    s.parts.cut.cut();
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the clear commits under a cut archive", before + 1, seal).await;
+    after_a_published_turn(&s).await;
+    let (status, trades) = s.call_unsigned("GET", "/v1/trades").await;
+    assert_eq!(status, 200, "{trades}");
+    assert_eq!(trades["trades"].as_array().map(Vec::len), Some(0), "not public yet: {trades}");
+    let (status, candles) = s.call_unsigned("GET", "/v1/candles?interval=1m").await;
+    assert_eq!(status, 200, "{candles}");
+    assert_eq!(candles["candles"].as_array().map(Vec::len), Some(0), "not public yet: {candles}");
+    let (status, book) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{book}");
+    assert_eq!(book["bids"], json!([]), "not public yet: {book}");
+    s.parts.cut.mend();
+    let v = until_market_read(&s, &clock, "the trade is public after the archive mends", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(v["trades"][0]["price"], json!(10_100_000), "{v}");
+}
+
+#[tokio::test]
+async fn public_trades_and_candles_wait_for_a_public_outcome() {
+    trades_and_candles_wait_for_public(RecordFormat::Two).await;
+    trades_and_candles_wait_for_public(RecordFormat::One).await;
+}
+
+#[tokio::test]
+async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_one() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call_unsigned("GET", "/v1/candles?interval=5m").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["candles"].as_array().map(Vec::len), Some(0), "{v}");
+    let block = 300_000_000_u64;
+    let now = clock.now_utc().get();
+    let first_bucket = (now / block + 1) * block;
+    let mut before = outcomes_and_clears(&admin).await.0;
+
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(first_bucket))));
+    clock.advance(Duration::from_micros(first_bucket + 1_000 - now));
+    until_outcomes(&admin, "the older bucket's clear", before + 1, UtcMicros::new(first_bucket)).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+
+    let second_bucket = first_bucket + block;
+    let at = clock.now_utc().get();
+    place_market_order(&s, &clock, &keys[0], 5, "buy", 10_200_000, 1).await;
+    place_market_order(&s, &clock, &keys[1], 6, "sell", 10_200_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(second_bucket))));
+    clock.advance(Duration::from_micros(second_bucket + 1_000 - at));
+    until_outcomes(&admin, "the newer bucket's first clear", before + 1, UtcMicros::new(second_bucket)).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+
+    let at = clock.now_utc().get();
+    place_market_order(&s, &clock, &keys[0], 7, "buy", 10_100_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 8, "sell", 10_100_000, 2).await;
+    archived_to_the_head(&s, &clock).await;
+    let third = second_bucket + 60_000_000;
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(third))));
+    clock.advance(Duration::from_micros(third + 1_000 - at));
+    until_outcomes(&admin, "the newer bucket's second clear", before + 1, UtcMicros::new(third)).await;
+    archived_to_the_head(&s, &clock).await;
+
+    let v = until_market_read(&s, &clock, "two candles are public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/candles?interval=5m").await;
+        (status == 200 && v["candles"].as_array().is_some_and(|c| c.len() == 2)).then_some(v)
+    })
+    .await;
+    let newest = &v["candles"][0];
+    assert_eq!(newest["start"], json!(time_text(UtcMicros::new(second_bucket))), "{v}");
+    assert_eq!(newest["open"], json!(10_200_000), "{v}");
+    assert_eq!(newest["high"], json!(10_200_000), "{v}");
+    assert_eq!(newest["low"], json!(10_100_000), "{v}");
+    assert_eq!(newest["close"], json!(10_100_000), "{v}");
+    assert_eq!(newest["volume"], json!("3"), "{v}");
+    let older = &v["candles"][1];
+    assert_eq!(older["start"], json!(time_text(UtcMicros::new(first_bucket))), "{v}");
+    assert_eq!(older["open"], json!(10_100_000), "{v}");
+    assert_eq!(older["close"], json!(10_100_000), "{v}");
+    assert_eq!(older["volume"], json!("1"), "{v}");
+    assert!(v["next"].is_null(), "both buckets fit in one page: {v}");
+
+    let (status, page1) = s
+        .call_unsigned("GET", "/v1/candles?interval=5m&limit=1")
+        .await;
+    assert_eq!(status, 200, "{page1}");
+    assert_eq!(page1["candles"].as_array().map(Vec::len), Some(1), "{page1}");
+    assert_eq!(page1["candles"][0]["start"], json!(time_text(UtcMicros::new(second_bucket))), "{page1}");
+    let next = page1["next"].as_u64().expect("an older bucket is next");
+    let (status, page2) = s
+        .call_unsigned("GET", &format!("/v1/candles?interval=5m&limit=1&before={next}"))
+        .await;
+    assert_eq!(status, 200, "{page2}");
+    assert_eq!(page2["candles"].as_array().map(Vec::len), Some(1), "{page2}");
+    assert_eq!(page2["candles"][0]["start"], json!(time_text(UtcMicros::new(first_bucket))), "{page2}");
+    assert!(page2["next"].is_null(), "{page2}");
+}
+
+#[tokio::test]
+async fn candles_require_a_known_interval() {
+    let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    for target in ["/v1/candles", "/v1/candles?interval=2m", "/v1/candles?interval=10m"] {
+        let (status, v) = s.call_unsigned("GET", target).await;
+        assert_eq!(status, 400, "{target}: {v}");
+        assert_eq!(v["code"], json!("body"), "{target}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["bids"].clone(), v["asks"].clone()), (json!([]), json!([])), "{v}");
+
+    place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 2, "buy", 10_100_000, 1).await;
+    place_market_order(&s, &clock, &keys[0], 3, "buy", 9_900_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 4, "sell", 10_200_000, 2).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the clear leaves resting orders", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let v = until_market_read(&s, &clock, "the resting book is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+        (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(
+        v["bids"],
+        json!([{"price": 9_900_000, "size": "2"}]),
+        "{v}"
+    );
+    assert_eq!(
+        v["asks"],
+        json!([{"price": 10_100_000, "size": "1"}]),
+        "{v}"
+    );
+
+    let (status, two) = s.call_unsigned("GET", "/v1/book?depth=2").await;
+    assert_eq!(status, 200, "{two}");
+    assert_eq!(two["bids"], json!([{"price": 9_900_000, "size": "2"}]), "{two}");
+    assert_eq!(
+        two["asks"],
+        json!([
+            {"price": 10_100_000, "size": "1"},
+            {"price": 10_200_000, "size": "2"}
+        ]),
+        "{two}"
+    );
+
+    let (status, three) = s.call_unsigned("GET", "/v1/book?depth=3").await;
+    assert_eq!(status, 200, "{three}");
+    let bid = &three["bids"][0];
+    assert_eq!(bid["price"], json!(9_900_000), "{three}");
+    assert_eq!(bid["size"], json!("2"), "{three}");
+    let seal_seq = bid["batch"].as_u64().expect("the arrival batch");
+    assert_eq!(
+        three["asks"]
+            .as_array()
+            .expect("asks")
+            .iter()
+            .map(|a| a["batch"].as_u64().expect("a batch"))
+            .collect::<Vec<_>>(),
+        vec![seal_seq, seal_seq],
+        "each resting order carries the batch it joined: {three}"
+    );
+    for side in ["bids", "asks"] {
+        for order in three[side].as_array().expect("levels") {
+            let keys: Vec<&str> = order
+                .as_object()
+                .expect("a level")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, vec!["batch", "price", "size"], "{three}");
+        }
+    }
+
+    place_market_order(&s, &clock, &keys[0], 9, "buy", 9_950_000, 1).await;
+    after_a_published_turn(&s).await;
+    let (status, open) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(
+        open["bids"],
+        json!([{"price": 9_900_000, "size": "2"}]),
+        "an order of the open batch is not public: {open}"
+    );
+}
+
+#[tokio::test]
+async fn book_three_carries_no_account_or_order_id() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let placed = place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 1).await;
+    let order_id = placed["order"].as_u64().expect("an order id");
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the resting order stays", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let book = until_market_read(&s, &clock, "the resting order is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=3").await;
+        (status == 200 && !v["asks"].as_array().is_some_and(Vec::is_empty)).then_some(v)
+    })
+    .await;
+    assert!(!book["asks"].as_array().expect("asks").is_empty(), "{book}");
+    let text = serde_json::to_string(&book).expect("json");
+    assert!(!text.contains(&format!("{order_id}")), "no order id: {book}");
+    for account in [A, B] {
+        assert!(!text.contains(&format!("{:032x}", account.get())), "no account id: {book}");
+    }
+    for side in ["bids", "asks"] {
+        for order in book[side].as_array().expect("levels") {
+            let fields: Vec<&str> = order
+                .as_object()
+                .expect("a level")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(fields, vec!["batch", "price", "size"], "{book}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_is_as_of_the_last_public_outcome() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::Two, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::Two).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["bids"].clone(), v["asks"].clone()), (json!([]), json!([])), "{v}");
+
+    place_market_order(&s, &clock, &keys[0], 1, "buy", 10_100_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 2, "sell", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal1 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the first clear leaves a resting bid", before + 1, seal1).await;
+    archived_to_the_head(&s, &clock).await;
+    let first = until_market_read(&s, &clock, "the first resting book is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+        (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(first["bids"], json!([{"price": 10_100_000, "size": "1"}]), "{first}");
+
+    s.parts.cut.cut();
+    place_market_order(&s, &clock, &keys[0], 3, "buy", 10_050_000, 1).await;
+    place_market_order(&s, &clock, &keys[1], 4, "sell", 10_050_000, 1).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal2 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the second clear commits under a cut", before + 1, seal2).await;
+    after_a_published_turn(&s).await;
+    let (status, during) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{during}");
+    assert_eq!(
+        during["bids"],
+        json!([{"price": 10_100_000, "size": "1"}]),
+        "the previous public book is served while the new outcome waits: {during}"
+    );
+    s.parts.cut.mend();
+    let after = until_market_read(&s, &clock, "the new resting book is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+        (status == 200 && v["bids"][0]["price"] == 10_050_000).then_some(v)
+    })
+    .await;
+    assert_eq!(after["bids"][0]["price"], json!(10_050_000), "{after}");
+    assert_eq!(after["bids"][0]["size"], json!("1"), "{after}");
+}
+
+#[tokio::test]
+async fn book_survives_a_restart() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 2).await;
+    place_market_order(&s, &clock, &keys[1], 2, "buy", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the resting ask is public", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let first = until_market_read(&s, &clock, "the resting ask is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=2").await;
+        (status == 200 && v["asks"].as_array().is_some_and(|a| a.len() == 1)).then_some(v)
+    })
+    .await;
+    let s = restart_band_server(s, &clock, &feed, false).await;
+    let again = until_market_read(&s, &clock, "the same book after a restart", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/book?depth=2").await;
+        (status == 200 && v["asks"].as_array().is_some_and(|a| a.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(again["asks"], first["asks"], "{again}");
+    assert_eq!(again["bids"], first["bids"], "{again}");
+}
+
+#[tokio::test]
+async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["fills"].as_array().map(Vec::len), Some(0), "{v}");
+    let mut before = outcomes_and_clears(&admin).await.0;
+
+    place_market_order(&s, &clock, &keys[0], 1, "sell", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal1 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the resting sell stays", before + 1, seal1).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+
+    place_market_order(&s, &clock, &keys[1], 2, "buy", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal2 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the resting sell fills", before + 1, seal2).await;
+    before += 1;
+    archived_to_the_head(&s, &clock).await;
+    let fills_a = until_market_read(&s, &clock, "A sees one resting fill", || async {
+        let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
+    })
+    .await;
+    let fills_b = until_market_read(&s, &clock, "B sees one arriving fill", || async {
+        let (status, v) = s.call(&keys[1], "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(fills_a["fills"][0]["liquidity"], json!("resting"), "{fills_a}");
+    assert_eq!(fills_a["fills"][0]["fee"], json!(0), "{fills_a}");
+    assert_eq!(fills_b["fills"][0]["liquidity"], json!("arriving"), "{fills_b}");
+    assert_eq!(fills_b["fills"][0]["fee"], json!(4_000), "{fills_b}");
+    assert_eq!(fills_a["fills"][0]["price"], json!(10_100_000), "{fills_a}");
+    assert_eq!(fills_a["fills"][0]["lots"], json!(1), "{fills_a}");
+
+    place_market_order(&s, &clock, &keys[0], 3, "buy", 10_100_000, 1).await;
+    place_market_order(&s, &clock, &keys[1], 4, "sell", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal3 = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "A buys arriving", before + 1, seal3).await;
+    archived_to_the_head(&s, &clock).await;
+    let fills_a = until_market_read(&s, &clock, "A sees two fills", || async {
+        let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 2)).then_some(v)
+    })
+    .await;
+    assert_eq!(fills_a["fills"][0]["liquidity"], json!("arriving"), "{fills_a}");
+    assert_eq!(fills_a["fills"][0]["fee"], json!(4_000), "{fills_a}");
+    assert_eq!(fills_a["fills"][1]["liquidity"], json!("resting"), "{fills_a}");
+
+    let (status, page1) = s.call(&keys[0], "GET", "/v1/fills?limit=1", Value::Null).await;
+    assert_eq!(status, 200, "{page1}");
+    assert_eq!(page1["fills"].as_array().map(Vec::len), Some(1), "{page1}");
+    let next = page1["next"].as_u64().expect("an older fill is next");
+    assert_eq!(next, page1["fills"][0]["position"]["seq"].as_u64().expect("seq"));
+    let (status, page2) = s
+        .call(&keys[0], "GET", &format!("/v1/fills?limit=1&before={next}"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{page2}");
+    assert_eq!(page2["fills"].as_array().map(Vec::len), Some(1), "{page2}");
+    assert_eq!(page2["fills"][0]["liquidity"], json!("resting"), "{page2}");
+    assert!(page2["next"].is_null(), "{page2}");
+}
+
+#[tokio::test]
+async fn orders_history_lists_the_accounts_order_events_newest_first() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let (status, v) = s.call(&keys[0], "GET", "/v1/orders/history", Value::Null).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["entries"].as_array().map(Vec::len), Some(0), "{v}");
+
+    let placed = place_market_order(&s, &clock, &keys[0], 1, "buy", 9_900_000, 2).await;
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, m) = ticking(
+        &clock,
+        s.call(
+            &keys[0],
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"price": 9_900_000, "lots": 1, "expected": 2}),
+        ),
+    )
+    .await;
+    assert_eq!((status, m["reply"].clone()), (200, json!("modified")), "{m}");
+    let (status, c) = ticking(
+        &clock,
+        s.call(&keys[0], "DELETE", &format!("/v1/orders/{id}"), Value::Null),
+    )
+    .await;
+    assert_eq!((status, c["reply"].clone()), (200, json!("cancelled")), "{c}");
+    place_market_order(&s, &clock, &keys[0], 2, "buy", 10_100_000, 1).await;
+    place_market_order(&s, &clock, &keys[1], 3, "sell", 10_100_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "A's buy fills", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let entries = until_market_read(&s, &clock, "A's order history has its fill", || async {
+        let (status, v) = s.call(&keys[0], "GET", "/v1/orders/history", Value::Null).await;
+        (status == 200 && v["entries"].as_array().is_some_and(|e| e.len() >= 5)).then_some(v)
+    })
+    .await;
+    let kinds: Vec<String> = entries["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["kind"].as_str().expect("a kind").to_owned())
+        .collect();
+    assert_eq!(kinds.len(), 5, "{entries}");
+    assert_eq!(kinds[0], "fill", "newest first: {entries}");
+    assert_eq!(entries["entries"][0]["liquidity"], json!("arriving"), "{entries}");
+    assert_eq!(kinds[1], "order_accepted", "{entries}");
+    assert_eq!(kinds[2], "order_cancelled", "{entries}");
+    assert_eq!(kinds[3], "order_modified", "{entries}");
+    assert_eq!(kinds[4], "order_accepted", "{entries}");
+    let seqs: Vec<u64> = entries["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["position"]["seq"].as_u64().expect("seq"))
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "{seqs:?}");
+    let (status, page) = s
+        .call(&keys[0], "GET", "/v1/orders/history?limit=2", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["entries"].as_array().map(Vec::len), Some(2), "{page}");
+    assert_eq!(page["entries"][0]["kind"], json!("fill"), "{page}");
+    assert!(page["next"].is_number(), "older entries are next: {page}");
+}
+
+#[tokio::test]
+async fn private_history_refuses_unsigned_and_isolates_accounts() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    for target in ["/v1/fills", "/v1/orders/history"] {
+        let (status, v) = s.call_unsigned("GET", target).await;
+        assert_eq!(status, 401, "{target}: {v}");
+        assert_eq!(v["code"], json!("header"), "{target}: {v}");
+    }
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the trade fills", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let a = until_market_read(&s, &clock, "A sees its fill", || async {
+        let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
+    })
+    .await;
+    let b = until_market_read(&s, &clock, "B sees its fill", || async {
+        let (status, v) = s.call(&keys[1], "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_ne!(a["fills"][0]["position"], b["fills"][0]["position"], "{a} {b}");
+    assert_ne!(a["fills"][0]["order"], b["fills"][0]["order"], "{a} {b}");
+    assert_eq!(a["fills"][0]["liquidity"], json!("arriving"), "{a}");
+    assert_eq!(b["fills"][0]["liquidity"], json!("arriving"), "{b}");
+}
+
+#[tokio::test]
+async fn market_reads_share_the_network_limit() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        clock,
+        AppConfig {
+            peer_requests_per_second: 2,
+            ..config()
+        },
+    )
+    .await;
+    let ask = async |target: &str| {
+        let extra = [("x-forwarded-for", "198.51.100.7".to_owned())];
+        let (status, _, body) = s
+            .http
+            .send_with_headers(s.addr, "GET", target, &extra, Vec::new())
+            .await;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, v["code"].as_str() == Some("rate"))
+    };
+    assert_eq!(ask("/v1/trades").await, (200, false));
+    assert_eq!(ask("/v1/candles?interval=1m").await, (200, false));
+    assert_eq!(ask("/v1/book?depth=1").await, (429, true));
+}
+
+#[tokio::test]
+async fn public_market_reads_answer_no_store_without_credentials() {
+    let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    for target in ["/v1/trades", "/v1/candles?interval=1m", "/v1/book?depth=1"] {
+        let (status, headers, body) = s
+            .http
+            .send_with_headers(s.addr, "GET", target, &[], Vec::new())
+            .await;
+        assert_eq!(status, 200, "{target}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            cache_control(&headers),
+            vec!["no-store".to_owned()],
+            "{target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn book_depth_requires_a_known_depth() {
+    let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    for target in ["/v1/book", "/v1/book?depth=0", "/v1/book?depth=4"] {
+        let (status, v) = s.call_unsigned("GET", target).await;
+        assert_eq!(status, 400, "{target}: {v}");
+        assert_eq!(v["code"], json!("body"), "{target}: {v}");
+    }
+}
