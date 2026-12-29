@@ -22678,6 +22678,30 @@ async fn a_page_error_from_a_visitor_and_a_signed_in_one_are_stored_with_their_f
 }
 
 #[tokio::test]
+async fn page_error_answers_are_no_store_without_credentials() {
+    let s = server().await;
+    let report = json!({"message": "Request failed", "view": "trade", "status": 503, "code": null});
+    for (content_type, body, want) in [
+        ("application/json", &report, 200),
+        ("application/json", &Value::Null, 400),
+        ("text/plain", &report, 415),
+    ] {
+        let (status, headers, bytes) = s
+            .http
+            .send_with_headers(
+                s.addr,
+                "POST",
+                "/v1/page-error",
+                &[("content-type", content_type.to_owned())],
+                serde_json::to_vec(body).expect("json"),
+            )
+            .await;
+        assert_eq!(status, want, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(cache_control(&headers), ["no-store"], "status {status}");
+    }
+}
+
+#[tokio::test]
 async fn page_error_refuses_a_bad_body_status_code_or_view_and_stores_nothing() {
     let s = server().await;
     let refused = [
