@@ -201,7 +201,7 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   nothing to the journal, so U1's custody check always judged the input W8 plays. W8 without an input
   file keeps today's commit-only pin and plays invited.
 - `pilot-rollout.sh <id> probe` also prints `PROBE sign-up open` or `closed` from the host's facts.
-- The runbook says to set `sign_up` in the reviewed input file and lists what to watch in the first
+- The runbook says to set `sign_up` in `deploy/aws/pilot-settings.json` and lists what to watch in the first
   days: the sign-up, emailed-code, faucet and feedback day ceilings and SES sending statistics.
 
 ### 7.1 What testers do themselves during a rollout (issues #371 and #619)
@@ -231,14 +231,15 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   no text and no address. "Since" is when this box first saw a count above zero, or saw it fall
   (somebody read them): the host gives no age. A message that starts `rollout smoke` is not counted.
 
-### 7.2 An automatic release keeps sign-up as the host has it (issue #619)
+### 7.2 An automatic stack release applies the commit's sign-up setting (owner, 2026-12-29)
 
-`deploy/aws/pilot-settings.json` says `open`. `auto_input.py` sees two commits and no host, so it
-passes the setting on and marks the input `sign_up_kept`. U1 then compares it with the live host's
-`FACT open_registration` before anything changes, and refuses when they differ or the fact is
-missing: a deploy-halt, nothing ran. So the first automatic release after a hand opening goes
-through, though the live commit's own file still says `invited`. A hand input leaves the mark out,
-and may open or close. To close: a hand rollout with `invited` first, then the setting.
+`auto_input.py` takes `sign_up` from `deploy/aws/pilot-settings.json` at the commit being rolled
+out. Changing it to `open` or `invited` gives `AUTO stack` with one `NOTE sign-up` line. U1 and
+W8 refuse open sign-up on a host with custody listeners. W8 applies the input's mode, U7 proves
+the result and reports a change from the host's previous mode, and U9 runs the smoke in the
+input's mode. `python3 -I check/auto_input_selftest.py` checks both directions of the setting
+change. `python3 -I check/pilot_rollout_selftest.py` covers the play, proof, smoke and custody checks.
+
 `record.sh` follows an order its owner changed: a modify sets the size, a replace ends the order and
 opens one with the row's own number. Before, one such row stopped every later rollout at U2.
 
@@ -261,6 +262,11 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
 - **Main may move.** A commit once chosen is deployed. While main's head still runs its checks, the newest older
   commit whose evidence is green goes first.
 - **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.
+
+- **Images from GitHub.** A home build of a changed engine took 12 to 40 minutes, and the upload is slow. `pilot-images.yml`
+  builds the five images of each merge on a hosted runner and pushes them; a release pulls them. No key is stored: GitHub's
+  identity token gives an hour in the role `fbx-pilot-images`. Bought, not built: GitHub OIDC with an IAM role, and BuildKit's
+  S3 cache. Behind the variable `FBX_PILOT_IMAGES` until the role is applied.
 
 What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
 custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.

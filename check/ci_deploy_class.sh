@@ -23,6 +23,7 @@ set -e
 out="$(mktemp)"
 err="$(mktemp)"
 trap 'rm -f "$out" "$err"' EXIT
+reported=""
 
 classify() {
   local flag="${1:-}" rc said
@@ -33,9 +34,12 @@ classify() {
   set -e
   case "$rc" in
     0)
-      [ -z "$said" ] || printf '%s\n' "$said"
-      if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$said" ]; then
-        printf '%s\n' "$said" >> "$GITHUB_STEP_SUMMARY"
+      if [ -n "$said" ] && [ "$said" != "$reported" ]; then
+        printf '%s\n' "$said"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          printf '%s\n' "$said" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        reported="$said"
       fi
       ;;
     3)

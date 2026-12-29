@@ -11,8 +11,9 @@ PHONE = {"width": 390, "height": 844}
 NARROW = {"width": 320, "height": 800}
 DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
-OPERATOR_NOTE = ("No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. "
-                 "Liquidity is never guaranteed.")
+OPERATOR_NOTE = ("The exchange's operator runs a bot that places test orders on both sides, priced from Coinbase and checked against Kraken. "
+                 "It trades as an ordinary account on test funds, can set the batch price, and may trade with you. "
+                 "It can stop at any time; liquidity is never guaranteed.")
 WAITS = "Waits until someone takes the other side. A buyer who takes it may pay up to their full limit."
 LOGIN_START = re.compile(r".*/auth/self-service/login/browser(\?.*)?$")
 LOGIN_SUBMIT = re.compile(r".*/auth/self-service/login\?flow=.*")

@@ -786,10 +786,12 @@ stays inside the one screen with the ticket:
 
 **Operator note.** A card "Operator test liquidity" in the first column on Trade (wider screens,
 wholly in view at scroll 0) and on Orders (phones), built only while `/v1/markets` says
-`"mode": "certification"` and removed in any other mode, so its text is never in a mainnet page. Its text is one constant, worded for the state before any operator order runs: "No
-operator test liquidity is running now. The operator may add some in future, clearly labelled as
-the operator's. Liquidity is never guaranteed." It must not say an operator bot is running while
-none is (`codex-astra-ioc-answer.md` section 7). No setting, migration or deploy file controls it.
+`"mode": "certification"` and removed in any other mode, so its text is never in a mainnet page. Its text is one constant, changed on 2026-12-29 for the start of the operator's quoting bot: "The
+exchange's operator runs a bot that places test orders on both sides, priced from Coinbase and
+checked against Kraken. It trades as an ordinary account on test funds, can set the batch price,
+and may trade with you. It can stop at any time; liquidity is never guaranteed." It goes live with
+the bot's start and comes out if the bot is retired; a pause is covered by its last sentence
+(`codex-astra-ioc-answer.md` section 7). No setting, migration or deploy file controls it.
 
 **Checks.** Rust: `markets_outside_*` in `crates/fbx-api/tests/http.rs` (fresh, none, stale and
 beside a clear). Browser: OL1-OL4 in `check/page_e2e/layout_browser.py` and

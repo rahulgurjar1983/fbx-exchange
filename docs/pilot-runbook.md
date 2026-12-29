@@ -294,6 +294,22 @@ issue. Each day the same plan runs, and never applies. A plan that is not empty 
 one `infra-drift` issue; an empty plan closes it. The log and the issues show only counts, resource
 types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on the runner.
 
+### The GitHub release role
+
+`deploy/aws/terraform/release` makes what a GitHub-hosted job needs in the pilot account: GitHub's identity
+provider, the role `fbx-pilot-images` and the private bucket for the build cache. It has its own state, so the
+automatic applies above never touch it, and an IAM change is always a person's:
+
+```
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh plan
+AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
+gh variable set FBX_PILOT_IMAGES --body hosted
+```
+
+The plan adds 10 resources and changes none (9 when the account already holds the provider). From then on
+`pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
+FBX_PILOT_IMAGES`; the deploy runner builds them again.
+
 ### Activate the cost tag
 
 The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
@@ -986,7 +1002,9 @@ newest commit, so not every commit between them is deployed. The script:
   opens one `deploy-plan` issue, and the runs keep waiting. The head's own run alone judges it, so a
   later merge's check never stops a rollout under way. Then the stack needs the CI evidence gate;
 - pending CI prints `WAIT`; failed CI ends the run 1 with no halt, so a later green commit may deploy;
-- while a stack change waits, pushes its images to the registry once (`images-ahead-<commit>.log` beside
+- waits while `pilot-images.yml` still builds the commit's images on a GitHub-hosted runner, and takes them as
+  they are when it ended green;
+- without such a build, while a stack change waits, pushes its images to the registry once (`images-ahead-<commit>.log` beside
   the other logs), so W1 finds them and builds nothing;
 - runs `pilot-rollout.sh <id> all <commit> <input> --wait`, or `page-release.sh` for a page-only change;
 - records the deployment as in progress, then success, failure, or inactive for a decline (below).
@@ -1081,7 +1099,8 @@ REVIEWED stops are `stack-unit`, `sshd`, `chrony`, `resolver` and any `host-comm
 goes on with no person and prints a `NOTE <name>: <why>` line for each, in the run log and in the
 deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
 deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
-stops. Every other stop is BLOCKING (record-format and any
+stops. Changing `sign_up` between `open` and `invited` in `deploy/aws/pilot-settings.json` is an
+`AUTO stack` release with one `NOTE sign-up` line. All other stops are BLOCKING (record-format and any
 `record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
 protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers
@@ -1096,10 +1115,8 @@ the run ends non-zero with one line saying which call failed and launches nothin
 
 Pull request CI runs the same classifier on merge-base..head in both page states in the `docs` job:
 a BLOCKING stop fails the job and prints its `PLAN` and why lines; `AUTO` and `NOTE` lines go to
-the step summary. A blocked head is fixed by a pull request. An intended wipe, sign-up opening or
-other BLOCKING change still goes by the hand rollout with a declared input and the owner's yes, as
-today. Legacy `deploy-halt (plan):` issues are ignored and never closed, edited or relabelled by the
-runner; failure halts (`deploy-halt`, non-plan) are unchanged and block until a person closes them.
+the step summary. A pull request fixes a blocked head. The runner ignores legacy `deploy-halt (plan):`
+issues. A `deploy-halt` for a failure blocks releases until a person closes it.
 
 Two recorded gaps: a pull request that restores a BLOCKING change already on main fails the CI
 step on its own diff; a first page-only release with no stack record strands the baseline.
@@ -1546,21 +1563,22 @@ account: tell the tester a lost device on an open account means a new account an
 balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
 account is issue #187.
 
-Open registration (class B, 2026-12-04) is a key of the reviewed rollout input, never a hand step.
-An automatic release keeps sign-up as the host has it and halts at U1 when `pilot-settings.json` says
-other (plan 1zv 7.2). Set `"sign_up": "open"` in the input file of a hand rollout to open sign-up and `"sign_up": "invited"`, or leave the key
-out, to close it; the next `all` run passes `invites_enforced=false` to the play (which writes
-`FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env`) or the default, and U7 proves the result: the
-host's setting, and a probe that sends one registration of a `.invalid` address with a
+To open sign-up, merge `"sign_up": "open"` in `deploy/aws/pilot-settings.json`. To close it, merge
+`"sign_up": "invited"`. The automatic stack release uses the setting from the commit it rolls out
+(plan 1zv 7.2). W8 passes `invites_enforced=false` to the play to open sign-up, which writes
+`FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env`. Invited mode uses the play's default.
+U7 checks the host's setting and reports a transition such as `sign-up: closed -> open`. Its probe
+sends one registration of a `.invalid` address with a
 one-character password, which Kratos refuses, so no identity or mail is made. Open passes only on
 Kratos's 400 for the probe's own flow with an error on the password node; invited passes only on
 the proxy's 403 `invite`. With sign-up open the probe still uses limits: one of the 5 hourly
 registrations of the operator's network, one of its 15 hourly emailed codes and one of the
 address's 5; U9's smoke uses one more registration and two more emailed codes. Only the day counts
 are given back for the refused probe. Three U7 and U9 runs within an hour use 6 registrations, so
-the third U9 fails 429 `signup_rate`: wait an hour. `all` refuses `"open"` at U1 when the host runs
-custody listeners, and any other value of `sign_up` before the first step; W8 given an input other
-than the pinned one exits 42 before the play. `pilot-rollout.sh <id> probe` prints `PROBE sign-up open` or
+the third U9 fails 429 `signup_rate`. Wait an hour. U1 and W8 refuse `"open"` when the host runs
+custody listeners. Input validation refuses any other value of `sign_up` before the first step.
+W8 checks the input against the pinned one before the play and exits 42 on a mismatch.
+`pilot-rollout.sh <id> probe` prints `PROBE sign-up open` or
 `closed`. The invite list stays mounted and is not read while sign-up is open.
 
 What to watch in the first days (numbers in `crates/fbx-budget`, enforced in
