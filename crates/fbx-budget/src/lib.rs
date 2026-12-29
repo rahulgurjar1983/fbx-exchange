@@ -97,6 +97,16 @@ pub const REQUESTS_PER_TURN: usize = 1;
 pub const REQUEST_QUEUE: usize = 1_024;
 /// The most entries one history page holds (spec 1 rule 15).
 pub const HISTORY_PAGE_MAX: u64 = 1_000;
+/// The most price levels a side of the public depth view shows (`GET /v1/book?depth=2`).
+pub const BOOK_LEVELS_SHOWN: usize = 20;
+/// One minute in microseconds: the `1m` public candle interval (`GET /v1/candles`).
+pub const CANDLE_1M_MICROS: i64 = 60_000_000;
+/// Five minutes in microseconds: the `5m` public candle interval.
+pub const CANDLE_5M_MICROS: i64 = 300_000_000;
+/// One hour in microseconds: the `1h` public candle interval.
+pub const CANDLE_1H_MICROS: i64 = 3_600_000_000;
+/// One day in microseconds: the `1d` public candle interval.
+pub const CANDLE_1D_MICROS: i64 = 86_400_000_000;
 /// The window each address's request count covers (spec 1 rule 15 limits).
 pub const ADDRESS_WINDOW: Duration = ms(1_000);
 /// How often the address counts are swept once there are many (spec 1 rule 15 limits).

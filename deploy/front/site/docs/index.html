@@ -245,6 +245,11 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>GET /v1/status</code></td><td>anyone</td><td>Is this process serving?</td></tr>
 <tr><td><code>GET /v1/live</code></td><td>anyone</td><td>Does this process answer?</td></tr>
 <tr><td><code>GET /v1/markets</code></td><td>anyone</td><td>The market, its rules and the price band</td></tr>
+<tr><td><code>GET /v1/trades</code></td><td>anyone</td><td>Public clearing trades, newest first</td></tr>
+<tr><td><code>GET /v1/candles</code></td><td>anyone</td><td>Public clearing candles</td></tr>
+<tr><td><code>GET /v1/book</code></td><td>anyone</td><td>The resting book after the last public outcome</td></tr>
+<tr><td><code>GET /v1/fills</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s fills, newest first</td></tr>
+<tr><td><code>GET /v1/orders/history</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s order events, newest first</td></tr>
 <tr><td><code>GET /v1/backup-position</code></td><td>anyone</td><td>The newest verified backup position</td></tr>
 <tr><td><code>GET /v1/balance</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s balances</td></tr>
 <tr><td><code>GET /v1/orders/open</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s open orders</td></tr>

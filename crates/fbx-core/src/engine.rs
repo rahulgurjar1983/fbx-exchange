@@ -1160,6 +1160,12 @@ impl Engine {
         self.accounts.contains_key(&account)
     }
 
+    /// Every open order with its account, by order id.
+    #[must_use]
+    pub fn live_orders(&self) -> impl Iterator<Item = &Live> {
+        self.live.values()
+    }
+
     /// An account's balances; zero for an unknown account.
     #[must_use]
     pub fn funds(&self, account: AccountId) -> Funds {
