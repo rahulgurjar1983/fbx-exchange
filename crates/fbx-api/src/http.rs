@@ -8072,7 +8072,7 @@ async fn trades_answer(
         let time = record["time"]
             .as_str()
             .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
-        let gen = record["gen"]
+        let generation = record["gen"]
             .as_str()
             .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
         let batch_gen = body["batch_gen"]
@@ -8082,7 +8082,7 @@ async fn trades_answer(
             .as_u64()
             .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
         trades.push(json!({
-            "position": {"gen": gen, "seq": seq},
+            "position": {"gen": generation, "seq": seq},
             "batch": {"gen": batch_gen, "seq": batch_seq},
             "time": time,
             "price": price,
