@@ -58,3 +58,73 @@ A Leaderboard view reachable signed out: the periods, a table, the visitor's own
 | L7 | `an_api_without_the_faucet_has_no_leaderboard_route` |
 | L8 | `a_signed_account_names_itself_once_a_day_and_can_hide` |
 | L9 | `mcp: get_leaderboard reads the public route` |
+
+## 7. One ranked place per trader
+
+Status: plan, 2026-12-29. Class A. The score changes on the API's read side and the faucet
+adds admission checks before it asks the writer. The matching, record and replay rules stay
+as in spec 1. This section amends the score, eligibility and operator workflow above.
+
+### Ways to game it
+
+| Play | What holds today | What this adds or leaves |
+| --- | --- | --- |
+| Register aliases, use disposable mail, script sign-up or change networks | Kratos checks exact credentials and verifies mail. The proxy limits sign-ups and mailed codes per network and across the exchange. | Compare case and supported providers' aliases for the one-account rule, keep the delivery address, and refuse known disposable domains. Shared signals affect ranking. Separate real mailboxes and networks can still pass. A shared NAT can link different people. |
+| Claim from several accounts | The writer enforces the daily limit per account. Open registration also has network limits, and the API holds an exchange-wide daily count. | Persist daily limits across accounts on the requester network and on the normalised mailbox, on top of those limits. |
+| Pass test funds between accounts with a trade, or leave an off-market resting order for a friend | A single account cannot cross itself. Separate accounts can cross within the collar and the arriving order may pay its full limit against a lone resting order. Aggressive fills cost a fee. | Score linked holdings together. Remove concentrated positive execution profit from two-party batches. A third trading account or several distinct partners can hide cooperation. |
+| Walk the reference in small steps (issue 294) | The pilot uses outside-only references and holds when they are stale (spec 1zx sections 4 and 13). The local last-clear mode can still walk its own reference. | Leave reference selection to the market rules. Never use an attributed trading partner to reset a reference. |
+| Take a stale operator quote just after an outside move | The bot reprices and the market checks outside price freshness. A resting quote can still execute before its replacement arrives. | The board uses the sealed reference to mark execution. The same concentration rule applies to positive execution against the operator. Leave quote lifetime and cancellation policy to the bot. |
+| Spoof the visible book and cancel before the seal | Orders reserve funds, use capacity and can be bound by the seal. Cancels before the seal can still change visible depth. | Leave surveillance of unfilled orders and changes to available depth for a separate plan. |
+| Claim the BTC and USDT split when BTC is cheap, or when the last recorded reference is stale | Claim-time marking charges the value of the assets; later BTC moves count as result. | Limit repeat claims. Keep the existing valuation rule, including its lag between recorded references. A single well-timed claim is still a way to take BTC exposure. |
+| Insult another trader or impersonate the operator | ASCII names, case-insensitive uniqueness, reserved words and a change cooldown. | Keep those checks and reserve common digit substitutions for blocked names. Visual lookalikes and names of real people still need moderation. |
+| Deposit on a staging rail to jump the board | Available, reserved and held balances all count as holdings. | Count net deposit principal with claims. A deposit reversal removes its original cost basis. Withdrawal netting is left. |
+
+### Build or buy (searched 2026-12-29)
+
+[Alchemy faucets](https://www.alchemy.com/docs/faucets) use recipient quotas.
+[ar.io](https://docs.ar.io/build/testnet/funds-and-faucet/) adds an external account quota.
+[Bybit](https://www.bybit.com/en/wiki/article/trading-competition-leaderboards-asset-tiers/)
+nets transfers and disqualifies wash trades, matched trades and multi-account entries.
+[Google](https://support.google.com/mail/answer/7436150) documents dot aliases only for
+consumer Gmail. [Microsoft](https://learn.microsoft.com/en-us/exchange/recipients-in-exchange-online/plus-addressing-in-exchange-online)
+documents plus addressing and configurable domains. Use provider-specific alias rules and the
+[disposable-email-domains 0.0.264](https://pypi.org/project/disposable-email-domains/0.0.264/)
+wheel's blocklist and licence. Its entries were inspected with Python's `zipfile` and pinned
+with `sha256sum` to `b29ebeaf6673de7ef0e67fe74ba27f645bb2f0d3158e5a4d7642ce56404df3c2`.
+
+Import existing mailboxes through [Kratos's paginated identity API](https://www.ory.com/docs/network/kratos/reference/api/list-identities)
+before opening competition admission. Keep sign-up and completed second-factor sign-in
+observations in the identity store. Join shared mailbox and network signals and overlapping
+API-key ranges transitively. A restricted range supplies evidence only after an authorised
+request from inside it. For a broad range, the evidence is the part around that request.
+Older usage of restricted keys becomes visible when those keys are used again. Use the first account opened in the journal
+as the public representative, skipping marked operators. Hiding that row leaves the group
+without a public rank. The other rows say “shares a network with another account”. The
+`clear-link <account>` command exempts that account from automatic linking until restored
+with `restore-link <account>`. Neither command changes faucet quotas. Older sign-up and
+sign-in networks absent from records cannot be reconstructed. A registration or address
+change whose Kratos outcome is uncertain keeps its reservation for operator investigation.
+
+The board adds the group's holdings, claims and trading activity. Its period result uses the
+same group at both endpoints and its drawdown samples the group as a whole. For a sealed
+batch with exactly two filled accounts, one per side, measure positive execution profit
+against the seal's reference in USDT. If a partner contributes above the configured share of
+all positive execution profit in the selected period, show the excluded profit and deduct
+it from the board score. Keep losses, fees and the unadjusted drawdown. Configure the
+allowed share with `FBX_LEADERBOARD_PAIR_SHARE_BPS`. Use accepted and replacement order IDs for
+side, the outcome for batch boundaries, and the seal for reference. Skip attribution when
+side or seal reference is missing. A batch with more than two filled accounts has no unique
+partner in these records. Both scoring rules appear on the page.
+
+Leave stronger proof for a later pass. A proposed top-20 gate uses Kratos's social sign-in with
+GitHub OAuth, a unique provider user ID and its public account creation time, with the minimum
+age in operator settings. Existing verified-email and second-factor gates would still apply.
+This requires a provider app and a recovery and unlink flow. Account age raises the cost of
+entry without establishing one real person.
+
+### Checks
+
+Add red cases for mailbox aliases and disposable domains, persistent faucet quotas, transitive
+links and group scoring, two-party batches, deposit principal, and both operator commands.
+The browser check reads a ranked row, identifies the visitor's row on both sorts and opts out
+through the form. Run the API suite, workspace clippy and the browser check through server 2.
