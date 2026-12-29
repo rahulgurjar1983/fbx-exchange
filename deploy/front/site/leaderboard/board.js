@@ -52,7 +52,7 @@
   }
 
   function mine(row) {
-    return Boolean(me && ((Number.isInteger(me.rank) && me.rank === row.rank) || (!Number.isInteger(row.rank) && me.name === row.name)));
+    return Boolean(me && !me.hidden && me.name === row.name && me.rank === row.rank);
   }
 
   function table(id, columns, rows, cells) {
@@ -64,13 +64,13 @@
   }
 
   function show(board) {
-    const apart = (row) => [row.name, shorten(row.pnl), `${row.return_percent}%`, row.fills, REASONS[row.reason] || row.reason];
-    $("lb-how").textContent = `Your score is what your funds are worth now in USDT, with BTC at the current reference price, minus everything the faucet gave you, counting each claimed BTC at the price when you claimed it, so holding it through a price move is your trading result. You are ranked after ${board.rules.min_fills} fills on ${board.rules.min_days} different days; the main table is return on what you claimed, and the risk-adjusted one is profit over your worst drawdown.`;
+    const apart = (row) => [row.name, shorten(row.pnl), shorten(row.not_counted), `${row.return_percent}%`, row.fills, REASONS[row.reason] || row.reason];
+    $("lb-how").textContent = `Your score is what your funds are worth now in USDT, minus faucet claims and deposits valued when you received them. Linked accounts share one combined score and only one ranked place. When too much profit comes from two-party batches with the same trader, that profit is not counted. Execution profit uses the reference price at the seal. You are ranked after ${board.rules.min_fills} fills on ${board.rules.min_days} different days.`;
     const score = sort === "risk" ? ["Risk score", (row) => row.risk_score] : ["Return", (row) => `${row.return_percent}%`];
-    table("ranked", ["Rank", "Name", "Profit and loss (USDT)", score[0], "Fills", "Volume (USDT)", "Days"],
-      board.ranked, (row) => [row.rank, row.name, shorten(row.pnl), score[1](row), row.fills, shorten(row.volume), row.days]);
-    table("apart", ["Name", "Profit and loss (USDT)", "Return", "Fills", "Why"], board.unranked, apart);
-    table("operator", ["Name", "Profit and loss (USDT)", "Return", "Fills", "Why"], board.operator, apart);
+    table("ranked", ["Rank", "Name", "Profit and loss (USDT)", "Not counted (USDT)", score[0], "Fills", "Volume (USDT)", "Days"],
+      board.ranked, (row) => [row.rank, row.name, shorten(row.pnl), shorten(row.not_counted), score[1](row), row.fills, shorten(row.volume), row.days]);
+    table("apart", ["Name", "Profit and loss (USDT)", "Not counted (USDT)", "Return", "Fills", "Why"], board.unranked, apart);
+    table("operator", ["Name", "Profit and loss (USDT)", "Not counted (USDT)", "Return", "Fills", "Why"], board.operator, apart);
     $("lb-status").textContent = board.ranked.length || board.unranked.length || board.operator.length ? "" : "No one has claimed test money yet.";
   }
 
@@ -94,7 +94,7 @@
       $("lb-status").textContent = "The leaderboard is not available now; it will try again shortly.";
       return;
     }
-    const own = await get(`/v1/leaderboard/me?period=${period}`);
+    const own = await get(`/v1/leaderboard/me?period=${period}&sort=${sort}`);
     if (own.status === 200 && own.data) showMe(own.data);
     else me = null;
     show(board.data);

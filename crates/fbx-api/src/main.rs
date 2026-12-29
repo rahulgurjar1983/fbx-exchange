@@ -302,6 +302,7 @@ struct Settings {
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
     open_registration: bool,
+    leaderboard_rules: fbx_api::leaderboard::Rules,
     account_open_max: Option<AccountOpenMax>,
     book_open_max: Option<BookOpenMax>,
     account_order_max: usize,
@@ -750,6 +751,18 @@ impl Settings {
             }
             None => None,
         };
+        let mut leaderboard_rules = fbx_api::leaderboard::Rules::default();
+        if let Some(value) =
+            setting("FBX_LEADERBOARD_PAIR_SHARE_BPS")?.filter(|text| !text.is_empty())
+        {
+            leaderboard_rules.pair_share_bps = positive("FBX_LEADERBOARD_PAIR_SHARE_BPS", &value)?;
+            if leaderboard_rules.pair_share_bps >= 10_000 {
+                return Err("FBX_LEADERBOARD_PAIR_SHARE_BPS must be below 10000".to_owned());
+            }
+        }
+        if let Some(value) = setting("FBX_LEADERBOARD_MIN_DAYS")? {
+            leaderboard_rules.min_days = positive("FBX_LEADERBOARD_MIN_DAYS", &value)?;
+        }
         let settings = Self {
             journal_url,
             keys_url,
@@ -761,6 +774,7 @@ impl Settings {
             archive_expiry,
             beside,
             faucet: !production,
+            leaderboard_rules,
             make_keys: !production,
             listen: public,
             listeners,
@@ -2422,6 +2436,7 @@ async fn run() -> Result<ExitCode, String> {
         recovering,
     )
     .await?;
+    app.configure_leaderboard(s.leaderboard_rules).await;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     app.telemetry();
@@ -2527,6 +2542,7 @@ async fn serve(
     let mut public = app.router();
     if let Some((kratos, invites, open)) = kratos {
         let proxy = auth_proxy(kratos, &app, invites, open)?;
+        app.start_competition_import(proxy.clone());
         public = public.merge(proxy.router());
     }
     let guard = fbx_api::recovery::Guard::new(
