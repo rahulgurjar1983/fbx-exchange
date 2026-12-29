@@ -15,8 +15,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests upgrade-rehearsal"
-full_pr="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
+full_pr="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke mcp page-funds page-main quick selftests"
+all="$full_pr upgrade-rehearsal"
 core_pr="check docker-smoke page-main page-funds fuzz-smoke deploy-cert"
 
 g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
@@ -110,6 +110,9 @@ pr "(b) only specs/x.md: the docs class" ""
 
 fresh; put specs/001a-plan.md changed; put README.md changed; put docs/guide.md changed; head="$(commit docs-more)"
 pr "specs, README and docs: the docs class" ""
+
+fresh; put mcp/src/fbatchex_mcp.py; head="$(commit mcp)"
+pr "an MCP server change runs the MCP suite" "mcp"
 
 fresh; put crates/fbx-api/src/http.rs changed; head="$(commit api)"
 pr "(c) crates/fbx-api/src/http.rs, its deposit and withdrawal routes: the crate jobs and the cert suite" "$core_pr"
