@@ -46,8 +46,8 @@ rollouts_here() {
   done | sort | tail -n "$kept_rollouts"
 }
 keep_rollout() {
-  [ ! -d "$config/pilot-rollout-$1" ] || copy --recursive "$config/pilot-rollout-$1" "$store/state/config/pilot-rollout-$1" || return
-  [ ! -f "$config/rollout-$1.txt" ] || copy "$config/rollout-$1.txt" "$store/state/config/rollout-$1.txt" || return
+  [ ! -d "$config/pilot-rollout-$1" ] || copy --recursive "$config/pilot-rollout-$1" "$store/state/config/pilot-rollout-$1" || return "$?"
+  [ ! -f "$config/rollout-$1.txt" ] || copy "$config/rollout-$1.txt" "$store/state/config/rollout-$1.txt" || return "$?"
   copy "$config/pilot-rollout-$1.jsonl" "$store/state/config/pilot-rollout-$1.jsonl"
 }
 
