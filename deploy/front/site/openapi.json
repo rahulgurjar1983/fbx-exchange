@@ -111,6 +111,324 @@
         }
       }
     },
+    "/v1/trades": {
+      "get": {
+        "operationId": "getTrades",
+        "summary": "Public clearing trades, newest first",
+        "description": "Every public batch outcome that traded, newest first by outcome sequence. Each trade carries its outcome position, its seal position, the outcome time, the clearing price in ticks and the volume in lots as a decimal string. Only outcomes that are public under the confirmation gate are served, and spec 1 defines no single aggressor side for a batch. `before` is an exclusive outcome sequence; `next` is the oldest returned sequence when older trades exist.",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most trades to return (default 100, at most 1,000).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Return trades whose outcome sequence is below this number.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of clearing trades.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TradesPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/candles": {
+      "get": {
+        "operationId": "getCandles",
+        "summary": "Public clearing candles",
+        "description": "Open, high, low and close clearing prices and summed volume from public clears, grouped into UTC interval buckets. Buckets with no clear are absent. Newest first; `before` is an exclusive outcome sequence and `next` names the oldest returned bucket's earliest outcome sequence so a page never splits a bucket.",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "parameters": [
+          {
+            "name": "interval",
+            "in": "query",
+            "required": true,
+            "description": "The bucket size: 1m, 5m, 1h or 1d.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1m",
+                "5m",
+                "1h",
+                "1d"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most candles to return (default 100, at most 1,000).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Return clears whose outcome sequence is below this number.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of candles.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CandlesPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/book": {
+      "get": {
+        "operationId": "getBook",
+        "summary": "The resting book after the last public outcome",
+        "description": "The book left after the last public batch outcome, never an order of the open batch. `depth=1` gives the best bid and ask with their sizes; `depth=2` gives the top 20 levels a side with sizes summed per price; `depth=3` lists each resting order with its price, size and arrival batch and no account or order id. Sizes are decimal strings in lots. Empty before the first public outcome.",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "parameters": [
+          {
+            "name": "depth",
+            "in": "query",
+            "required": true,
+            "description": "The book view: 1, 2 or 3.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "2",
+                "3"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resting book view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/fills": {
+      "get": {
+        "operationId": "getFills",
+        "summary": "The account's fills, newest first",
+        "description": "The signed-in account's own fills, newest first by fill sequence, with the fee and whether the fill was `arriving` (the order joined the fill's batch) or `resting` (an earlier batch). `before` is an exclusive fill sequence; `next` is the oldest returned sequence when older fills exist.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most fills to return (default 100, at most 1,000).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Return fills whose sequence is below this number.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the account's fills.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FillsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/orders/history": {
+      "get": {
+        "operationId": "getOrdersHistory",
+        "summary": "The account's order events, newest first",
+        "description": "The signed-in account's order events newest first: accepted, rejected, modified, replaced, cancelled, expired, cancel-all, queued and refused requests, fee releases and fills. A fill entry carries the fill's fee in its body and its `liquidity` (`arriving` or `resting`). `before` is an exclusive sequence; `next` is the oldest returned sequence when older entries exist.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most entries to return (default 100, at most 1,000).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Return entries whose sequence is below this number.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the account's order events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderHistoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/v1/backup-position": {
       "get": {
         "operationId": "getBackupPosition",
@@ -651,6 +969,59 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FeedbackReceived"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "415": {
+            "description": "The body is not `application/json`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/page-error": {
+      "post": {
+        "operationId": "sendPageError",
+        "summary": "Report a page error",
+        "description": "Reports an uncaught page error or a failed request so the operator can see what breaks. Needs no key and no sign-in: send `Content-Type: application/json` and the body below. If the browser also sends a signed-in session's cookie, the row carries that identity; otherwise it is stored without one. The message is plain text of up to 2,000 characters with no `<`, `>` or control characters, the view is a page view, the status is 0 to 599 or null, and the code is a refusal code or null. The endpoint holds feedback's limits per account and per network in an hour, and for signed-out senders in a day; no address or request body is stored.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageErrorRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageErrorReceived"
                 }
               }
             }
@@ -1591,6 +1962,355 @@
       }
     },
     "schemas": {
+      "Trade": {
+        "type": "object",
+        "properties": {
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "batch": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 UTC time of the outcome record."
+          },
+          "price": {
+            "type": "integer",
+            "description": "Ticks."
+          },
+          "volume": {
+            "type": "string",
+            "description": "Lots, a decimal string."
+          }
+        },
+        "required": [
+          "position",
+          "batch",
+          "time",
+          "price",
+          "volume"
+        ]
+      },
+      "TradesPage": {
+        "type": "object",
+        "properties": {
+          "trades": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Trade"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sequence to pass as `before`, or null."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trades",
+          "next",
+          "watermark",
+          "generation"
+        ]
+      },
+      "Candle": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "string",
+            "description": "RFC 3339 UTC bucket start."
+          },
+          "open": {
+            "type": "integer"
+          },
+          "high": {
+            "type": "integer"
+          },
+          "low": {
+            "type": "integer"
+          },
+          "close": {
+            "type": "integer"
+          },
+          "volume": {
+            "type": "string",
+            "description": "Lots, a decimal string."
+          }
+        },
+        "required": [
+          "start",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume"
+        ]
+      },
+      "CandlesPage": {
+        "type": "object",
+        "properties": {
+          "interval": {
+            "type": "string"
+          },
+          "candles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Candle"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "interval",
+          "candles",
+          "next",
+          "watermark",
+          "generation"
+        ]
+      },
+      "BookLevel": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "string",
+            "description": "Lots summed at this price, a decimal string."
+          }
+        },
+        "required": [
+          "price",
+          "size"
+        ]
+      },
+      "BookOrder": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "string"
+          },
+          "batch": {
+            "type": "integer",
+            "description": "The arrival batch's seal sequence."
+          }
+        },
+        "required": [
+          "price",
+          "size",
+          "batch"
+        ]
+      },
+      "BookPage": {
+        "type": "object",
+        "properties": {
+          "bids": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BookLevel"
+                },
+                {
+                  "$ref": "#/components/schemas/BookOrder"
+                }
+              ]
+            }
+          },
+          "asks": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BookLevel"
+                },
+                {
+                  "$ref": "#/components/schemas/BookOrder"
+                }
+              ]
+            }
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bids",
+          "asks",
+          "watermark",
+          "generation"
+        ]
+      },
+      "Fill": {
+        "type": "object",
+        "properties": {
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "time": {
+            "type": "string"
+          },
+          "order": {
+            "type": "integer"
+          },
+          "price": {
+            "type": "integer"
+          },
+          "lots": {
+            "type": "integer"
+          },
+          "fee": {
+            "type": "integer",
+            "description": "Micro-USDT."
+          },
+          "liquidity": {
+            "type": "string",
+            "enum": [
+              "arriving",
+              "resting"
+            ]
+          }
+        },
+        "required": [
+          "position",
+          "time",
+          "order",
+          "price",
+          "lots",
+          "fee",
+          "liquidity"
+        ]
+      },
+      "FillsPage": {
+        "type": "object",
+        "properties": {
+          "fills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Fill"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fills",
+          "next",
+          "watermark",
+          "generation"
+        ]
+      },
+      "OrderHistoryEntry": {
+        "type": "object",
+        "properties": {
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "time": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "body": {
+            "type": "object"
+          },
+          "liquidity": {
+            "type": "string",
+            "enum": [
+              "arriving",
+              "resting"
+            ]
+          }
+        },
+        "required": [
+          "position",
+          "time",
+          "kind",
+          "body"
+        ]
+      },
+      "OrderHistoryPage": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrderHistoryEntry"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entries",
+          "next",
+          "watermark",
+          "generation"
+        ]
+      },
       "Position": {
         "type": "object",
         "properties": {
@@ -1663,6 +2383,9 @@
               "opening",
               "outcome_pending",
               "owner_wallet",
+              "page_error",
+              "page_error_paused",
+              "page_error_rate",
               "paused",
               "pending",
               "permissions",
@@ -2879,6 +3602,55 @@
         "required": [
           "received"
         ]
+      },
+      "PageErrorRequest": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What went wrong, up to 2,000 characters, with no `<`, `>` or control characters."
+          },
+          "view": {
+            "type": "string",
+            "description": "The page you were on: lower-case letters and hyphens, at most 20, such as `trade` or `sign-in`."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 599,
+            "description": "The HTTP status of a failed request, or null for a script error."
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The refusal code of a failed request: lower-case letters, digits and `_`, at most 64, or null."
+          }
+        },
+        "required": [
+          "message",
+          "view",
+          "status",
+          "code"
+        ],
+        "additionalProperties": false,
+        "description": "A page error or failed request reported by the page."
+      },
+      "PageErrorReceived": {
+        "type": "object",
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "description": "Always true."
+          }
+        },
+        "required": [
+          "received"
+        ]
       }
     }
   },
@@ -3162,7 +3934,26 @@
       "status": [
         409
       ],
-      "meaning": "The withdrawal address is not one the account may send to."
+      "meaning": "That address is not on the owner's wallet list, or was added less than 24 hours ago."
+    },
+    "page_error": {
+      "status": [
+        400,
+        415
+      ],
+      "meaning": "400: a page error message, view, status or code is not the one described, its message is empty, over 2,000 characters, or holds `<`, `>` or control characters. 415: the body is not JSON."
+    },
+    "page_error_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "Signed-out page errors are paused for today, with feedback. Try again tomorrow (UTC), or sign in."
+    },
+    "page_error_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "You have sent a lot of page errors in the last hour, with feedback. Try again later."
     },
     "paused": {
       "status": [

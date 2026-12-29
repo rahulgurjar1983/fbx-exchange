@@ -1592,6 +1592,7 @@ def evidence_pending_or_failed(tmp):
             ("running", lambda r: r.run("ci.yml", r.to, status="in_progress", conclusion=None), 0, "WAIT CI run 8000 on"),
             ("failed", lambda r: r.run("ci.yml", r.to, conclusion="failure"), 1, "ended failure"),
             ("green-but-no", lambda r: r.run("ci.yml", r.to), 1, "the evidence gate says no"),
+            ("nightly-running", lambda r: r.run("ci.yml", r.to, status="in_progress", conclusion=None, event="schedule"), 0, "WAIT no CI run on main has started"),
             ("pull-request-only", lambda r: r.run("ci.yml", r.to, conclusion="failure", event="pull_request"), 0, "WAIT no CI run on main has started")):
         n = Rig(tmp / f"evidence-{name}")
         n.touch("evidence", "no")
@@ -1601,6 +1602,23 @@ def evidence_pending_or_failed(tmp):
             problems.append(f"{name}: evidence not yes should end {want_rc} with '{want}', no deploy and no halt: {rc} {out[-300:]}")
         if [c for c in n.lines("evidence-calls.jsonl") if len(c) == 1] != [[n.to]]:
             problems.append(f"{name}: the evidence gate should be asked about main's head: {n.lines('evidence-calls.jsonl')}")
+    return problems + nightly_runs_do_not_choose_a_release(tmp)
+
+
+def nightly_runs_do_not_choose_a_release(tmp):
+    problems = []
+    for where in ("older", "head"):
+        r = Rig(tmp / f"nightly-{where}")
+        r.deployed(r.to)
+        ready = r.advance("crates/ready.rs")
+        other = r.advance("crates/other.rs")
+        head = r.advance("crates/head.rs")
+        r.run("ci.yml", ready, event="workflow_dispatch")
+        r.run("ci.yml", other if where == "older" else head, event="schedule")
+        rc, out = r.go()
+        calls = [c["argv"][2] for c in r.calls("pilot-rollout.sh")]
+        if rc != 0 or calls != [ready]:
+            problems.append(f"a green nightly on {where} must leave the newest green release run in charge: exit {rc}, deployed {calls}, want {[ready]} {out[-300:]}")
     return problems
 
 
@@ -1966,7 +1984,7 @@ def real_missing():
 def evidenced(r):
     r.deployed(r.release)
     classes = __import__("tomllib").loads((r.seed / "check" / "ci_classes.toml").read_text())["classes"]
-    r.run("ci.yml", r.to, event="schedule", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
+    r.run("ci.yml", r.to, event="push", jobs=sorted(set(classes["full"]) | {"changes", "docs", "ci-gate"}))
     r.run("upgrade-snapshots.yml", r.to, event="workflow_dispatch", jobs=["upgrade-snapshots"])
 
 
@@ -2136,7 +2154,7 @@ def workflow_reads_only_main(tmp):
     cond = str(j.get("if", ""))
     cases = [
         ("ci green on a push to main", workflow_run("push"), True),
-        ("ci's nightly full run green on main", workflow_run("schedule"), True),
+        ("ci's nightly run green on main", workflow_run("schedule"), False),
         ("upgrade-snapshots green after a dispatch on main", workflow_run("workflow_dispatch"), True),
         ("ci red on main", workflow_run("push", "failure"), False),
         ("ci cancelled on main", workflow_run("push", "cancelled"), False),

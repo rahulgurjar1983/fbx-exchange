@@ -35,6 +35,11 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 - The fee is `taker_fee_micros` (4000 is 0.004 test USDT), charged once to an order that fills in the batch it arrived in. An order that rested first pays nothing. A buy reserves the fee with its funds; a sell's fee comes out of its proceeds.
 - If an answer is lost, send the order again with the same `client_id`, a new timestamp and a new nonce. It is never placed twice. A 503 marked `not_applied` is safe to send again; after one marked `unknown`, read your open orders and history first.
 
+### Market data and private history
+
+- Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes, as of the last clear, never the orders of the open batch.
+- Signed-in reads: `GET /v1/fills` and `GET /v1/orders/history` show your own fills (with fee and `arriving` or `resting` liquidity) and order events, newest first and paged by sequence.
+
 ### Limits
 
 - 20 open orders for each account (`max_open_orders` in `GET /v1/markets`); one more is refused `too_many_open`.
@@ -46,7 +51,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 ### Not available
 
 - Deposits and withdrawals are not available to pilot testers. Balances may be reset at any time.
-- There are no market orders, no streaming feed, and no public order book or trade list. An account sees its own orders and fills only.
+- There are no market orders and no streaming feed: the exchange answers reads, and nothing is pushed. An account's own history is available through `GET /v1/fills`, `GET /v1/orders/history` and `GET /v1/history`.
 - The operator runs a bot that quotes both sides on test funds; liquidity is never guaranteed, so an order may rest with nobody on the other side.
 
 ### Feedback

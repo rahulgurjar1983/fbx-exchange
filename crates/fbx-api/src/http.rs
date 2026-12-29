@@ -1,13 +1,13 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,7 +19,7 @@ use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
     OperatorKey, Position, reject_name,
 };
-use fbx_server::{AccountOpenMax, Handled, Markets, Request, Writer};
+use fbx_server::{AccountOpenMax, BookView, Handled, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
@@ -37,6 +37,11 @@ use crate::unavailable::{State as Serving, Unavailable};
 const TICK: Duration = fbx_budget::TICK;
 const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
 const PAGE_MAX: u64 = fbx_budget::HISTORY_PAGE_MAX;
+const PAGE_DEFAULT: u64 = 100;
+const INTERVAL_1M: &str = concat!("1", "m");
+const INTERVAL_5M: &str = concat!("5", "m");
+const INTERVAL_1H: &str = concat!("1", "h");
+const INTERVAL_1D: &str = concat!("1", "d");
 const PENDING_PAGE: usize = 100;
 const BUCKETS_BEFORE_SWEEP: usize = fbx_budget::ADDRESS_BUCKETS_BEFORE_SWEEP;
 const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
@@ -51,6 +56,49 @@ pub const OPENED_SQL: &str = "SELECT seq, generation, kind FROM journal \
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
     AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
+/// The public trades page: clears at or before the public cap and an exclusive upper sequence.
+const TRADES_SQL: &str = "SELECT seq, line FROM journal WHERE kind = 'outcome' \
+    AND seq <= $1 AND (line::jsonb -> 'body' ->> 'result') = 'clear' \
+    ORDER BY seq DESC LIMIT $2";
+/// The public candles page: clear outcomes grouped into interval buckets, newest first.
+const CANDLES_SQL: &str = "WITH clears AS ( \
+    SELECT seq, (line::jsonb ->> 'time')::timestamptz AS t, \
+    (line::jsonb -> 'body' ->> 'price')::bigint AS price, \
+    (line::jsonb -> 'body' ->> 'volume')::numeric AS volume \
+    FROM journal WHERE kind = 'outcome' AND seq <= $1 \
+    AND (line::jsonb -> 'body' ->> 'result') = 'clear'), \
+    buckets AS (SELECT seq, price, volume, \
+    ((FLOOR(EXTRACT(EPOCH FROM t) * 1000000)::bigint / $2) * $2) AS start \
+    FROM clears) \
+    SELECT start, (ARRAY_AGG(price ORDER BY seq ASC))[1] AS open, \
+    MAX(price) AS high, MIN(price) AS low, \
+    (ARRAY_AGG(price ORDER BY seq DESC))[1] AS close, \
+    SUM(volume)::text AS volume, MIN(seq) AS first_seq \
+    FROM buckets GROUP BY start ORDER BY start DESC LIMIT $3";
+/// The signed-in account's fills page, with each fill's liquidity against its joining seal.
+const FILLS_SQL: &str = "WITH page AS (SELECT seq, line FROM journal \
+    WHERE kind = 'fill' AND (line::jsonb ->> 'account') = $1 AND seq <= $2 \
+    ORDER BY seq DESC LIMIT $3) \
+    SELECT p.seq, p.line, \
+    NOT EXISTS (SELECT 1 FROM journal s WHERE s.kind = 'seal' \
+    AND s.seq > (p.line::jsonb -> 'body' ->> 'order')::bigint \
+    AND s.seq < ((o.line::jsonb -> 'body') ->> 'batch_seq')::bigint) AS arriving \
+    FROM page p JOIN LATERAL (SELECT line FROM journal \
+    WHERE kind = 'outcome' AND seq < p.seq ORDER BY seq DESC LIMIT 1) o ON true \
+    ORDER BY p.seq DESC";
+/// The signed-in account's order-history page, newest first.
+const ORDERS_HISTORY_SQL: &str = "SELECT j.seq, j.line, \
+    CASE WHEN j.kind = 'fill' THEN COALESCE((\
+    SELECT NOT EXISTS (SELECT 1 FROM journal s WHERE s.kind = 'seal' \
+    AND s.seq > (j.line::jsonb -> 'body' ->> 'order')::bigint \
+    AND s.seq < ((o.line::jsonb -> 'body') ->> 'batch_seq')::bigint) \
+    FROM journal o WHERE o.kind = 'outcome' AND o.seq < j.seq \
+    ORDER BY o.seq DESC LIMIT 1), false) ELSE NULL END AS arriving \
+    FROM journal j WHERE (j.line::jsonb ->> 'account') = $1 AND j.seq <= $2 \
+    AND j.kind IN ('order_accepted','order_rejected','order_modified','order_replaced', \
+    'order_cancelled','order_expired','cancel_all','request_queued','request_refused', \
+    'fee_released','fill') \
+    ORDER BY j.seq DESC LIMIT $3";
 const WEDGED: Duration = fbx_budget::WEDGED;
 const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
 const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
@@ -1324,6 +1372,8 @@ struct AppState {
     ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
+    unconfirmed: watch::Receiver<Option<Position>>,
+    book: watch::Receiver<Option<BookView>>,
     markets: watch::Receiver<Markets>,
     band: BandWatch,
     gate: watch::Receiver<Gate>,
@@ -1345,6 +1395,7 @@ struct AppState {
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
     feedback: crate::sign_up::EndpointLimits,
+    answers: Arc<crate::otel::AnswerMetrics>,
 }
 
 struct Opening {
@@ -2151,6 +2202,10 @@ impl App {
     /// # Panics
     ///
     /// As [`Self::start`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds every part of the app state in one place"
+    )]
     pub async fn start_with_recovery<C, F>(
         writer: Writer,
         clock: Arc<C>,
@@ -2220,6 +2275,8 @@ impl App {
                 ended: watches.ended,
                 commands,
                 acknowledged: watches.acknowledged,
+                unconfirmed: watches.unconfirmed,
+                book: watches.book,
                 markets: watches.markets,
                 band: watches.band,
                 gate: watches.gate,
@@ -2251,6 +2308,7 @@ impl App {
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
+                answers: Arc::new(crate::otel::AnswerMetrics::new()),
             }),
         };
         tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
@@ -2579,6 +2637,18 @@ impl App {
         self.state.ended.borrow().is_some() || self.state.ended.has_changed().is_err()
     }
 
+    /// The answer metrics of this app: the counters and spans the OTLP exporter reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn answer_metrics_for_test(&self) -> Arc<crate::otel::AnswerMetrics> {
+        Arc::clone(&self.state.answers)
+    }
+
+    /// Starts the OTLP/HTTP JSON exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+    pub fn telemetry(&self) {
+        crate::otel::spawn_from_env(&self.state.answers);
+    }
+
     /// Ready once the service loop has beaten at or after `at` on the service's monotonic
     /// clock, so a request's gate judges the loop from a turn taken after a clock moved to `at`.
     #[cfg(feature = "test-util")]
@@ -2609,6 +2679,9 @@ impl App {
             .route("/v1/status", get(status))
             .route("/v1/live", get(live))
             .route("/v1/markets", get(markets))
+            .route("/v1/trades", get(trades))
+            .route("/v1/candles", get(candles))
+            .route("/v1/book", get(book))
             .route("/v1/backup-position", get(backup_position))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
@@ -2620,13 +2693,16 @@ impl App {
                 axum::routing::delete(cancel_withdrawal),
             )
             .route("/v1/orders/open", get(open_orders))
+            .route("/v1/orders/history", get(orders_history))
             .route("/v1/orders", post(place).delete(cancel_all))
             .route(
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
             )
+            .route("/v1/fills", get(fills))
             .route("/v1/history", get(history));
         let routes = routes.route("/v1/feedback", post(feedback));
+        let routes = routes.route("/v1/page-error", post(page_error));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
         } else {
@@ -2654,9 +2730,82 @@ impl App {
             routes
         };
         routes
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&self.state),
+                record_answer,
+            ))
             .layer(axum::middleware::from_fn(no_store))
             .with_state(Arc::clone(&self.state))
     }
+}
+
+const UNMATCHED_ROUTE: &str = "unmatched";
+
+#[derive(Clone)]
+struct AnswerCode(String);
+
+#[derive(Debug, Default)]
+struct AnswerContext {
+    account: Mutex<Option<AccountId>>,
+}
+
+tokio::task_local! {
+    static ANSWER: Arc<AnswerContext>;
+}
+
+fn note_account(account: AccountId) {
+    let _ = ANSWER.try_with(|ctx| {
+        *ctx.account.lock().unwrap_or_else(PoisonError::into_inner) = Some(account);
+    });
+}
+
+async fn note_signed_in_account(st: &Arc<AppState>, identity: Option<&str>) {
+    let Some(identity) = identity else {
+        return;
+    };
+    if let Ok(Some((account, _open))) = st.bounded(STORE, st.keys.account_of(identity)).await {
+        note_account(account);
+    }
+}
+
+async fn record_answer(
+    State(st): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let route = request.extensions().get::<MatchedPath>().map_or_else(
+        || UNMATCHED_ROUTE.to_owned(),
+        |path| path.as_str().to_owned(),
+    );
+    let method = request.method().as_str().to_owned();
+    let started_ns = crate::otel::unix_nanos();
+    let ctx = Arc::new(AnswerContext::default());
+    let response = ANSWER.scope(Arc::clone(&ctx), next.run(request)).await;
+    let ended_ns = crate::otel::unix_nanos();
+    let status = response.status().as_u16();
+    let code = response
+        .extensions()
+        .get::<AnswerCode>()
+        .map(|c| c.0.clone());
+    let account = ctx
+        .account
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|a| format!("{:032x}", a.get()));
+    let record = crate::otel::AnswerRecord {
+        route,
+        method,
+        status,
+        code,
+        account,
+        started_ns,
+        ended_ns,
+    };
+    if status >= StatusCode::BAD_REQUEST.as_u16() {
+        eprintln!("{}", record.log_line());
+    }
+    st.answers.record(record);
+    response
 }
 
 async fn no_store(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -2757,6 +2906,8 @@ enum Ended {
 /// for tests the turn of each request it takes.
 struct Outlets {
     acked: watch::Sender<Option<Position>>,
+    unconfirmed: watch::Sender<Option<Position>>,
+    book: watch::Sender<Option<BookView>>,
     gate: watch::Sender<Gate>,
     beat: watch::Sender<(Duration, Duration)>,
     resuming: watch::Sender<bool>,
@@ -2772,6 +2923,8 @@ struct Outlets {
 /// The API's ends of the service loop's watches.
 struct Watches {
     acknowledged: watch::Receiver<Option<Position>>,
+    unconfirmed: watch::Receiver<Option<Position>>,
+    book: watch::Receiver<Option<BookView>>,
     gate: watch::Receiver<Gate>,
     markets: watch::Receiver<Markets>,
     band: BandWatch,
@@ -2876,6 +3029,18 @@ fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outl
         *b = band;
         changed
     });
+    let unconfirmed = service.writer().confirmed().1;
+    out.unconfirmed.send_if_modified(|u| {
+        let changed = *u != unconfirmed;
+        *u = unconfirmed;
+        changed
+    });
+    let book = service.writer().public_book();
+    out.book.send_if_modified(|b| {
+        let changed = *b != book;
+        *b = book;
+        changed
+    });
 }
 
 fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
@@ -2891,6 +3056,8 @@ impl Outlets {
     fn new<C: Clock + 'static, F: Feed>(service: &Service<C, F>, mono: &Mono) -> (Self, Watches) {
         let (acked, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
+        let (unconfirmed, unconfirmed_rx) = watch::channel(service.writer().confirmed().1);
+        let (book, book_rx) = watch::channel(service.writer().public_book());
         let (gate, gate_rx) = watch::channel(gate_of(service));
         let (markets, markets_rx) = watch::channel(service.writer().markets());
         let (band, band_rx) = watch::channel(band_of(service));
@@ -2902,6 +3069,8 @@ impl Outlets {
         let (resuming, resuming_rx) = watch::channel(service.behind());
         let out = Self {
             acked,
+            unconfirmed,
+            book,
             gate,
             beat,
             resuming,
@@ -2915,6 +3084,8 @@ impl Outlets {
         };
         let watches = Watches {
             acknowledged,
+            unconfirmed: unconfirmed_rx,
+            book: book_rx,
             gate: gate_rx,
             markets: markets_rx,
             band: BandWatch {
@@ -5185,6 +5356,15 @@ impl AppState {
         *self.acknowledged.borrow()
     }
 
+    fn public_cap_seq(&self) -> u64 {
+        let acknowledged = self.acknowledged().map_or(0, Position::seq);
+        let waiting = self
+            .unconfirmed
+            .borrow()
+            .map_or(u64::MAX, |outcome| outcome.seq().saturating_sub(1));
+        acknowledged.min(waiting)
+    }
+
     /// The market limits as they stand at the acknowledged watermark, with that watermark: the
     /// watermark is read first, then the limits, which the service publishes before it moves
     /// the watermark; limits set by a record past the watermark wait, up to the answer wait,
@@ -5219,6 +5399,7 @@ impl AppState {
             extra,
             unavailable,
         } = e;
+        let answer_code = code.to_owned();
         let mut body = json!({
             "code": code,
             "message": message,
@@ -5235,6 +5416,7 @@ impl AppState {
         if let Some(why) = unavailable {
             why.mark(&mut response);
         }
+        response.extensions_mut().insert(AnswerCode(answer_code));
         response
     }
 
@@ -5278,6 +5460,11 @@ impl AppState {
 
     fn answer(&self, a: Answer) -> Response {
         let mut body = a.body;
+        let answer_code = if a.status.is_client_error() || a.status.is_server_error() {
+            body.get("code").and_then(Value::as_str).map(str::to_owned)
+        } else {
+            None
+        };
         if let Value::Object(map) = &mut body {
             map.insert(
                 "watermark".into(),
@@ -5291,6 +5478,9 @@ impl AppState {
         let mut response = (a.status, Json(body)).into_response();
         if let Some(why) = a.unavailable {
             why.mark(&mut response);
+        }
+        if let Some(code) = answer_code {
+            response.extensions_mut().insert(AnswerCode(code));
         }
         response
     }
@@ -5425,6 +5615,7 @@ impl AppState {
                 }
                 Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
             };
+        note_account(account);
         if !self.take_token(account) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -5599,6 +5790,7 @@ impl AppState {
             .bounded("the key store is unavailable", self.keys.find(id))
             .await?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
+        note_account(key.account);
         let signed = signing::verify(
             &h,
             &key.secret,
@@ -5952,7 +6144,15 @@ async fn backup_position(
             (StatusCode::from_u16(status).expect("a valid status"), body)
         }
     };
+    let answer_code = if status.is_client_error() || status.is_server_error() {
+        body.get("code").and_then(Value::as_str).map(str::to_owned)
+    } else {
+        None
+    };
     let mut response = (status, Json(body)).into_response();
+    if let Some(code) = answer_code {
+        response.extensions_mut().insert(AnswerCode(code));
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -7604,6 +7804,7 @@ async fn feedback(
         Err(e) => return st.error(e),
     };
     let identity = signed_in_identity(&st, &headers).await;
+    note_signed_in_account(&st, identity.as_deref()).await;
     if !st.feedback.take(client, identity.as_deref()) {
         return st.error(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -7643,6 +7844,163 @@ async fn feedback(
                 agent: &agent,
                 message: &message,
                 may_reply,
+            }),
+        )
+        .await;
+    match stored {
+        Ok(_) => Json(json!({"received": true})).into_response(),
+        Err(e) => {
+            if counted {
+                give_back_later(&st, Count::Feedback);
+            }
+            st.error(e)
+        }
+    }
+}
+
+fn page_error_refused(words: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "page_error", words)
+}
+
+fn page_error_sent(body: &[u8]) -> Result<(String, String, Option<i32>, Option<String>), ApiError> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let exact = ["message", "status", "code", "view"]
+        .iter()
+        .all(|name| v.get(name).is_some())
+        && v.as_object().is_some_and(|fields| fields.len() == 4);
+    let (true, Some(message), Some(view), Some(status), Some(code)) = (
+        exact,
+        v.get("message").and_then(Value::as_str),
+        v.get("view").and_then(Value::as_str),
+        v.get("status"),
+        v.get("code"),
+    ) else {
+        return Err(page_error_refused(
+            "send the message, the page you were on, the status and the code",
+        ));
+    };
+    let message = match crate::support::clean_message(message) {
+        Ok(message) => message.to_owned(),
+        Err(crate::support::Unfit::Empty) => return Err(page_error_refused("say what went wrong")),
+        Err(crate::support::Unfit::TooLong) => {
+            return Err(page_error_refused(
+                "a page error is 2,000 characters at most",
+            ));
+        }
+        Err(crate::support::Unfit::Markup) => {
+            return Err(page_error_refused(
+                "a page error cannot contain < or > or control characters",
+            ));
+        }
+    };
+    if !crate::support::view_ok(view) {
+        return Err(page_error_refused(
+            "the page you were on is not one we know",
+        ));
+    }
+    let status = if status.is_null() {
+        None
+    } else {
+        let n = status
+            .as_i64()
+            .filter(|n| (0..=599).contains(n))
+            .ok_or_else(|| {
+                page_error_refused("the status is a whole number from 0 to 599 or null")
+            })?;
+        Some(i32::try_from(n).map_err(|_e| {
+            page_error_refused("the status is a whole number from 0 to 599 or null")
+        })?)
+    };
+    let code = if code.is_null() {
+        None
+    } else {
+        Some(
+            code.as_str()
+                .filter(|c| crate::support::code_ok(c))
+                .ok_or_else(|| {
+                    page_error_refused("the code is lower-case letters, digits and _ or null")
+                })?
+                .to_owned(),
+        )
+    };
+    Ok((message, view.to_owned(), status, code))
+}
+
+async fn page_error(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = st.leased() {
+        return st.error(e);
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return st.error(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "page_error",
+            "page errors are sent as JSON",
+        ));
+    }
+    let client = match st.client(&headers, canonical(peer.ip())) {
+        Ok(client) => client,
+        Err(e) => return st.error(e),
+    };
+    if !st.take_peer(client) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            format!(
+                "over {} requests a second from one address",
+                st.config.peer_requests_per_second
+            ),
+        ));
+    }
+    let (message, view, status, code) = match page_error_sent(&body) {
+        Ok(sent) => sent,
+        Err(e) => return st.error(e),
+    };
+    let identity = signed_in_identity(&st, &headers).await;
+    note_signed_in_account(&st, identity.as_deref()).await;
+    if !st.feedback.take(client, identity.as_deref()) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "page_error_rate",
+            "you have sent a lot of page errors; try again in an hour",
+        ));
+    }
+    let day = st.config.daily.feedback;
+    let counted = identity.is_none();
+    if counted {
+        match st
+            .bounded(STORE, st.keys.take_daily(Count::Feedback, day))
+            .await
+        {
+            Ok(true) => (),
+            Ok(false) => {
+                return st.error(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "page_error_paused",
+                    "page errors are paused for today; try again tomorrow",
+                ));
+            }
+            Err(e) => return st.error(e),
+        }
+    }
+    let stored = st
+        .bounded(
+            STORE,
+            st.keys.add_page_error(&crate::support::NewPageError {
+                identity: identity.as_deref(),
+                view: &view,
+                status,
+                code: code.as_deref(),
+                message: &message,
             }),
         )
         .await;
@@ -7872,6 +8230,505 @@ async fn history_page(
         "entries": entries,
         "next": next,
         "watermark": watermark,
+        "generation": st.generation,
+    }))
+}
+
+fn public_no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn public_limit(st: &AppState, headers: &HeaderMap, ip: IpAddr) -> Result<(), ApiError> {
+    let client = st.client(headers, canonical(ip))?;
+    if st.take_peer(client) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            format!(
+                "over {} requests a second from one address",
+                st.config.peer_requests_per_second
+            ),
+        ))
+    }
+}
+
+fn page_params(q: &HashMap<String, String>) -> Result<(u64, Option<u64>), ApiError> {
+    let limit = query_number(q, "limit")?
+        .unwrap_or(PAGE_DEFAULT)
+        .clamp(1, PAGE_MAX);
+    let before = query_number(q, "before")?;
+    Ok((limit, before))
+}
+
+fn upper_bound(cap: u64, before: Option<u64>) -> Option<i64> {
+    let upper = match before {
+        Some(0) => return None,
+        Some(before) => cap.min(before.saturating_sub(1)),
+        None => cap,
+    };
+    (upper > 0).then(|| i64::try_from(upper).unwrap_or(i64::MAX))
+}
+
+fn page_next(more: bool, last: Option<u64>) -> Value {
+    if more {
+        last.map_or(Value::Null, |seq| json!(seq))
+    } else {
+        Value::Null
+    }
+}
+
+async fn trades(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match trades_answer(&st, &headers, peer.ip(), query).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn trades_answer(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    public_limit(st, headers, ip)?;
+    let Ok(Query(q)) = query else {
+        return Err(bad_body("invalid query"));
+    };
+    let (limit, before) = page_params(&q)?;
+    let Some(upper) = upper_bound(st.public_cap_seq(), before) else {
+        return Ok(json!({
+            "trades": [],
+            "next": Value::Null,
+            "watermark": position_json(st.acknowledged(), &st.generation),
+            "generation": st.generation,
+        }));
+    };
+    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let rows = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal.query(TRADES_SQL, &[&upper, &fetch]),
+        )
+        .await?;
+    let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > keep;
+    let mut trades = Vec::new();
+    let mut last = None;
+    for row in rows.iter().take(keep) {
+        let seq = u64::try_from(row.get::<_, i64>(0))
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let line: String = row.get(1);
+        let record: Value = serde_json::from_str(&line)
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let body = &record["body"];
+        let price = body["price"]
+            .as_u64()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        let volume = body["volume"]
+            .as_str()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        let time = record["time"]
+            .as_str()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        let generation = record["gen"]
+            .as_str()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        let batch_gen = body["batch_gen"]
+            .as_str()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        let batch_seq = body["batch_seq"]
+            .as_u64()
+            .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+        trades.push(json!({
+            "position": {"gen": generation, "seq": seq},
+            "batch": {"gen": batch_gen, "seq": batch_seq},
+            "time": time,
+            "price": price,
+            "volume": volume,
+        }));
+        last = Some(seq);
+    }
+    Ok(json!({
+        "trades": trades,
+        "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+async fn candles(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match candles_answer(&st, &headers, peer.ip(), query).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn candles_answer(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    public_limit(st, headers, ip)?;
+    let Ok(Query(q)) = query else {
+        return Err(bad_body("invalid query"));
+    };
+    let raw = q
+        .get("interval")
+        .cloned()
+        .ok_or_else(|| bad_body("interval is missing"))?;
+    let interval = if raw == INTERVAL_1M {
+        fbx_budget::CANDLE_1M_MICROS
+    } else if raw == INTERVAL_5M {
+        fbx_budget::CANDLE_5M_MICROS
+    } else if raw == INTERVAL_1H {
+        fbx_budget::CANDLE_1H_MICROS
+    } else if raw == INTERVAL_1D {
+        fbx_budget::CANDLE_1D_MICROS
+    } else {
+        return Err(bad_body("interval is 1m, 5m, 1h or 1d"));
+    };
+    let (limit, before) = page_params(&q)?;
+    let Some(upper) = upper_bound(st.public_cap_seq(), before) else {
+        return Ok(json!({
+            "interval": raw,
+            "candles": [],
+            "next": Value::Null,
+            "watermark": position_json(st.acknowledged(), &st.generation),
+            "generation": st.generation,
+        }));
+    };
+    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let rows = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal.query(CANDLES_SQL, &[&upper, &interval, &fetch]),
+        )
+        .await?;
+    let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > keep;
+    let mut candles = Vec::new();
+    let mut last = None;
+    for row in rows.iter().take(keep) {
+        let start = u64::try_from(row.get::<_, i64>(0))
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let open: i64 = row.get(1);
+        let high: i64 = row.get(2);
+        let low: i64 = row.get(3);
+        let close: i64 = row.get(4);
+        let volume: String = row.get(5);
+        let first = u64::try_from(row.get::<_, i64>(6))
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        candles.push(json!({
+            "start": crate::internal_protocol::time_text(fbx_journal::UtcMicros::new(start)),
+            "open": open,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+        }));
+        last = Some(first);
+    }
+    Ok(json!({
+        "interval": raw,
+        "candles": candles,
+        "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+async fn book(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match book_answer(&st, &headers, peer.ip(), query) {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+fn book_level(price: u64, size: u128) -> Value {
+    json!({"price": price, "size": size.to_string()})
+}
+
+fn resting_order_json(order: &fbx_server::RestingOrder) -> Value {
+    json!({
+        "price": order.price.ticks(),
+        "size": order.lots.get().to_string(),
+        "batch": order.batch,
+    })
+}
+
+fn book_answer(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    public_limit(st, headers, ip)?;
+    let Ok(Query(q)) = query else {
+        return Err(bad_body("invalid query"));
+    };
+    let depth = q
+        .get("depth")
+        .cloned()
+        .ok_or_else(|| bad_body("depth is missing"))?;
+    let depth: u8 = match depth.as_str() {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        _ => return Err(bad_body("depth is 1, 2 or 3")),
+    };
+    let view = st.book.borrow().clone();
+    let resting = view.map_or_else(Vec::new, |view| view.resting);
+    let (bids, asks) = if depth == 3 {
+        let mut bids: Vec<_> = resting
+            .iter()
+            .filter(|order| order.side == Side::Buy)
+            .collect();
+        let mut asks: Vec<_> = resting
+            .iter()
+            .filter(|order| order.side == Side::Sell)
+            .collect();
+        bids.sort_by_key(|order| {
+            (
+                std::cmp::Reverse(order.price.ticks()),
+                order.batch,
+                order.lots.get(),
+            )
+        });
+        asks.sort_by_key(|order| (order.price.ticks(), order.batch, order.lots.get()));
+        (
+            bids.into_iter().map(resting_order_json).collect::<Vec<_>>(),
+            asks.into_iter().map(resting_order_json).collect::<Vec<_>>(),
+        )
+    } else {
+        let mut bid_map: BTreeMap<u64, u128> = BTreeMap::new();
+        let mut ask_map: BTreeMap<u64, u128> = BTreeMap::new();
+        for order in &resting {
+            let map = match order.side {
+                Side::Buy => &mut bid_map,
+                Side::Sell => &mut ask_map,
+            };
+            let entry = map.entry(order.price.ticks()).or_default();
+            *entry = entry.saturating_add(u128::from(order.lots.get()));
+        }
+        let levels = if depth == 1 {
+            1
+        } else {
+            fbx_budget::BOOK_LEVELS_SHOWN
+        };
+        (
+            bid_map
+                .iter()
+                .rev()
+                .take(levels)
+                .map(|(price, size)| book_level(*price, *size))
+                .collect::<Vec<_>>(),
+            ask_map
+                .iter()
+                .take(levels)
+                .map(|(price, size)| book_level(*price, *size))
+                .collect::<Vec<_>>(),
+        )
+    };
+    Ok(json!({
+        "bids": bids,
+        "asks": asks,
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+async fn fills(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
+    };
+    match fills_answer(&st, account, &q).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => st.error(e),
+    }
+}
+
+async fn fills_answer(
+    st: &AppState,
+    account: AccountId,
+    q: &HashMap<String, String>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    let (limit, before) = page_params(q)?;
+    let cap = st.acknowledged().map_or(0, Position::seq);
+    let empty = || {
+        Ok(json!({
+            "fills": [],
+            "next": Value::Null,
+            "watermark": position_json(st.acknowledged(), &st.generation),
+            "generation": st.generation,
+        }))
+    };
+    let Some(upper) = upper_bound(cap, before) else {
+        return empty();
+    };
+    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let owner = format!("{:032x}", account.get());
+    let rows = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal.query(FILLS_SQL, &[&owner, &upper, &fetch]),
+        )
+        .await?;
+    let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > keep;
+    let mut fills = Vec::new();
+    let mut last = None;
+    for row in rows.iter().take(keep) {
+        let seq = u64::try_from(row.get::<_, i64>(0))
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let line: String = row.get(1);
+        let arriving: bool = row.get(2);
+        let record: Value = serde_json::from_str(&line)
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let body = &record["body"];
+        fills.push(json!({
+            "position": {"gen": record["gen"], "seq": seq},
+            "time": record["time"],
+            "order": body["order"],
+            "price": body["price"],
+            "lots": body["lots"],
+            "fee": body["fee"],
+            "liquidity": if arriving { "arriving" } else { "resting" },
+        }));
+        last = Some(seq);
+    }
+    Ok(json!({
+        "fills": fills,
+        "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+async fn orders_history(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
+    };
+    match orders_history_page(&st, account, &q).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => st.error(e),
+    }
+}
+
+async fn orders_history_page(
+    st: &AppState,
+    account: AccountId,
+    q: &HashMap<String, String>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    let (limit, before) = page_params(q)?;
+    let cap = st.acknowledged().map_or(0, Position::seq);
+    let empty = || {
+        Ok(json!({
+            "entries": [],
+            "next": Value::Null,
+            "watermark": position_json(st.acknowledged(), &st.generation),
+            "generation": st.generation,
+        }))
+    };
+    let Some(upper) = upper_bound(cap, before) else {
+        return empty();
+    };
+    let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let owner = format!("{:032x}", account.get());
+    let rows = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal
+                .query(ORDERS_HISTORY_SQL, &[&owner, &upper, &fetch]),
+        )
+        .await?;
+    let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > keep;
+    let mut entries = Vec::new();
+    let mut last = None;
+    for row in rows.iter().take(keep) {
+        let seq = u64::try_from(row.get::<_, i64>(0))
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let line: String = row.get(1);
+        let arriving: Option<bool> = row.get(2);
+        let record: Value = serde_json::from_str(&line)
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        let mut entry = json!({
+            "position": {"gen": record["gen"], "seq": seq},
+            "time": record["time"],
+            "kind": record["kind"],
+            "body": record["body"],
+        });
+        if record["kind"].as_str() == Some("fill") {
+            entry["liquidity"] = json!(if arriving.unwrap_or(false) {
+                "arriving"
+            } else {
+                "resting"
+            });
+        }
+        entries.push(entry);
+        last = Some(seq);
+    }
+    Ok(json!({
+        "entries": entries,
+        "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
         "generation": st.generation,
     }))
 }

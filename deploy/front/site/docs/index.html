@@ -246,6 +246,11 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>GET /v1/status</code></td><td>anyone</td><td>Is this process serving?</td></tr>
 <tr><td><code>GET /v1/live</code></td><td>anyone</td><td>Does this process answer?</td></tr>
 <tr><td><code>GET /v1/markets</code></td><td>anyone</td><td>The market, its rules and the price band</td></tr>
+<tr><td><code>GET /v1/trades</code></td><td>anyone</td><td>Public clearing trades, newest first</td></tr>
+<tr><td><code>GET /v1/candles</code></td><td>anyone</td><td>Public clearing candles</td></tr>
+<tr><td><code>GET /v1/book</code></td><td>anyone</td><td>The resting book after the last public outcome</td></tr>
+<tr><td><code>GET /v1/fills</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s fills, newest first</td></tr>
+<tr><td><code>GET /v1/orders/history</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s order events, newest first</td></tr>
 <tr><td><code>GET /v1/backup-position</code></td><td>anyone</td><td>The newest verified backup position</td></tr>
 <tr><td><code>GET /v1/balance</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s balances</td></tr>
 <tr><td><code>GET /v1/orders/open</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s open orders</td></tr>
@@ -256,6 +261,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>GET /v1/history</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s records, oldest first</td></tr>
 <tr><td><code>POST /v1/faucet</code></td><td>a trade key, or a session</td><td>Claim the day&#x27;s test money</td></tr>
 <tr><td><code>POST /v1/feedback</code></td><td>anyone</td><td>Send feedback</td></tr>
+<tr><td><code>POST /v1/page-error</code></td><td>anyone</td><td>Report a page error</td></tr>
 <tr><td><code>GET /v1/rails</code></td><td>a read or trade key, or a session</td><td>The deposit and withdrawal rails and their limits</td></tr>
 <tr><td><code>GET /v1/deposit-address</code></td><td>a read or trade key, or a session</td><td>Ask for a deposit address</td></tr>
 <tr><td><code>GET /v1/deposits</code></td><td>a read or trade key, or a session</td><td>List the account&#x27;s deposits</td></tr>
@@ -327,7 +333,10 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>off_chain</code></td><td>409</td><td>The position you read from is not on the active chain, because the exchange recovered. Read again from the position in recovery.</td></tr>
 <tr><td><code>opening</code></td><td>503</td><td>The account is being opened. Ask again after Retry-After; nothing was changed that you can rely on yet.</td></tr>
 <tr><td><code>outcome_pending</code></td><td>409</td><td>The last batch&#x27;s outcome is still being applied. Ask again in a moment.</td></tr>
-<tr><td><code>owner_wallet</code></td><td>409</td><td>The withdrawal address is not one the account may send to.</td></tr>
+<tr><td><code>owner_wallet</code></td><td>409</td><td>That address is not on the owner&#x27;s wallet list, or was added less than 24 hours ago.</td></tr>
+<tr><td><code>page_error</code></td><td>400, 415</td><td>400: a page error message, view, status or code is not the one described, its message is empty, over 2,000 characters, or holds `&lt;`, `&gt;` or control characters. 415: the body is not JSON.</td></tr>
+<tr><td><code>page_error_paused</code></td><td>429</td><td>Signed-out page errors are paused for today, with feedback. Try again tomorrow (UTC), or sign in.</td></tr>
+<tr><td><code>page_error_rate</code></td><td>429</td><td>You have sent a lot of page errors in the last hour, with feedback. Try again later.</td></tr>
 <tr><td><code>paused</code></td><td>503</td><td>Withdrawals of this asset are paused by the exchange. Nothing was written. Ask again after Retry-After.</td></tr>
 <tr><td><code>pending</code></td><td>409</td><td>A change to this key is already waiting to be recorded. Try again shortly.</td></tr>
 <tr><td><code>permissions</code></td><td>400</td><td>The key&#x27;s permissions or address ranges are not valid.</td></tr>

@@ -1,5 +1,6 @@
 //! What the identity database keeps beside the keys: the day's counts of what the whole
-//! exchange may do, and the feedback testers send. Neither is in the journal.
+//! exchange may do, the feedback testers send and the page errors the page reports. None is in
+//! the journal.
 
 use std::fmt;
 use std::time::Duration;
@@ -27,6 +28,21 @@ pub struct NewFeedback<'a> {
     pub message: &'a str,
     /// Whether the tester said the operator may reply to their account email.
     pub may_reply: bool,
+}
+
+/// A page error to store.
+#[derive(Debug, Clone, Copy)]
+pub struct NewPageError<'a> {
+    /// The Kratos identity of the signed-in tester, if they were signed in.
+    pub identity: Option<&'a str>,
+    /// The page view the error happened on.
+    pub view: &'a str,
+    /// The HTTP status of a failed request, if it had one.
+    pub status: Option<i32>,
+    /// The refusal code of a failed request, if it had one.
+    pub code: Option<&'a str>,
+    /// What went wrong.
+    pub message: &'a str,
 }
 
 /// A stored feedback message.
@@ -131,6 +147,16 @@ pub fn view_ok(view: &str) -> bool {
         && view.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
+/// Whether `code` names a refusal code: lower-case letters, digits and `_`, at most 64.
+#[must_use]
+pub fn code_ok(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 async fn take_daily(client: &Client, count: Count, ceiling: u32) -> Result<bool, KeyError> {
     let Ok(ceiling) = i32::try_from(ceiling) else {
         return Err(KeyError::Other("a daily ceiling above 2^31".into()));
@@ -201,6 +227,31 @@ impl Keys {
                     &feedback.agent,
                     &feedback.message,
                     &feedback.may_reply,
+                ],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Stores one page error and answers its number.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn add_page_error(&self, error: &NewPageError<'_>) -> Result<i64, KeyError> {
+        let row = self
+            .store()
+            .lock()
+            .await
+            .query_one(
+                "INSERT INTO page_error (identity, view, status, code, message) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                &[
+                    &error.identity,
+                    &error.view,
+                    &error.status,
+                    &error.code,
+                    &error.message,
                 ],
             )
             .await?;

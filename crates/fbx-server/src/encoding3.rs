@@ -742,6 +742,7 @@ impl BookWire {
             markets_at: None,
             sums: None,
             confirmed: crate::book::Confirmed::default(),
+            views: std::collections::VecDeque::new(),
         })
     }
 

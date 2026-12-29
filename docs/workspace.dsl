@@ -126,9 +126,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     "patterns" "Shared namespace: custody runs in the node container's network namespace, so its node is on 127.0.0.1 as the service requires"
                 }
             }
-            ci = container "CI" "On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash" "GitHub Actions" {
+            ci = container "CI" "Pull requests run the checks their change class needs. Pushes to main run the release checks and the snapshot upgrade. Nightly CI also runs the deeper suites and planted upgrade failures. The daily dependency audit and journal fuzzing file one issue per advisory or crash" "GitHub Actions" {
                 properties {
-                    "ci" "changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, mcp, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file, upgrade-snapshots, hosted-test, hosted-lint, actions-usage, deploy, hosted, images, apply, drift"
+                    "ci" "changes, docs, quick, check, lint-deep, selftests, journal-tools, selftests-tools, recovery, deploy-pipeline, docker-smoke, deploy-identity, page-walk, page-main, page-funds, deploy-records, deploy-production, deploy-rollout, deploy-host, deploy-play, deploy-node, deploy-cert, fuzz-smoke, mcp, upgrade-rehearsal, ci-gate, nightly-report, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file, upgrade-snapshots, hosted-test, hosted-lint, actions-usage, deploy, hosted, images, apply, drift"
                 }
                 testdb = component "fbx-test-db" "The tests' databases, each dropped when its test ends, so the test server's data fits in memory" "Rust" {
                     properties {
