@@ -1,4 +1,7 @@
+import contextlib
+import decimal
 import hashlib
+import io
 import json
 import re
 import os
@@ -5466,17 +5469,73 @@ def roll_testers_own_acts_are_reported(rig):
     check("R.58", "u7_reports_what_testers_did_themselves_and_stops_on_a_lost_table_a_mass_sign_out_or_an_order_no_row_explains", problems)
 
 
-SMOKE_AT_FAKES = """import json, sys, types
+SMOKE_AT_FAKES = """import json, os, sys, types
 here, mode, plan = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 sys.path.insert(0, here)
 import kratos_flows as k, pilot_smoke as ps, pilot_rollout_smoke as smoke
-ps.Pilot = lambda *a: types.SimpleNamespace(auth="auth", ssh=lambda *b, **kw: types.SimpleNamespace(returncode=0, stdout="0 0 0 0"),
-                                            code=lambda address, since, seen=(): ("key", b"", None if seen and "code" in plan else "123456"))
-ps.sign_in = lambda *a: (None, 200, {"authenticator_assurance_level": "aal2"})
-ps.session_write = lambda c, o, method, path, body=None: (200, {"received": True} if body else {"account": "a"})
-k.Client = lambda *a: types.SimpleNamespace(call=lambda *b: tuple(plan.get("feedback", [200, {"received": True}])))
+trace = os.environ.get("FBX_SMOKE_TRACE")
+def note(event):
+    if trace:
+        with open(trace, "a") as f:
+            f.write(event + "\\n")
+state = {"next": 0, "orders": {}}
+class C:
+    def __init__(self, base, jar=None):
+        self.base, self.jar = base, jar
+    def call(self, method, path, body=None, extra=None):
+        if path == "/v1/feedback":
+            note("feedback")
+            return tuple(plan.get("feedback", [200, {"received": True}]))
+        return (404, {"code": "not_found"})
+    def ready(self, method, path, body=None, extra=None, tries=None, wait=None):
+        if path == "/v1/markets":
+            note("markets")
+            return (200, plan.get("markets", {"reference": {"price": "105100.00"}, "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"}, "lot": "0.0001"}))
+        if path == "/v1/session":
+            return (200, {"account": self.jar or "a", "csrf": "csrf", "opened": {"gen": "g", "seq": 1}})
+        if path.startswith("/v1/history"):
+            note("history")
+            n = state["orders"].get(self.jar)
+            filled = n is not None and not plan.get("no_fill")
+            return (200, {"entries": [{"kind": "fill", "body": {"order": n}}] if filled else []})
+        return (404, {"code": "not_found"})
+def ssh(cmd, **kw):
+    note("ssh " + cmd)
+    return types.SimpleNamespace(returncode=0, stdout="0 0 0 0", stderr="")
+def code(address, since, seen=()):
+    return ("key", b"", None if seen and "code" in plan else "123456")
+ps.Pilot = lambda *a: types.SimpleNamespace(auth="auth", ssh=ssh, code=code)
+def sign_in(auth, address, *a):
+    note("sign_in " + address)
+    return types.SimpleNamespace(jar=address), 200, {"authenticator_assurance_level": "aal2"}
+ps.sign_in = sign_in
+def session_write(c, o, method, path, body=None):
+    if path == "/v1/session":
+        return (200, {"account": c.jar, "csrf": "csrf", "opened": {"gen": "g", "seq": 1}})
+    if path == "/v1/faucet":
+        note("faucet")
+        return tuple(plan.get("faucet", [200, {"reply": "done"}]))
+    if path == "/v1/orders" and method == "POST":
+        note("order " + body["side"])
+        if "orders" in plan:
+            return tuple(plan["orders"])
+        state["next"] += 1
+        state["orders"][c.jar] = state["next"]
+        return (200, {"reply": "accepted", "order": state["next"]})
+    if path == "/v1/orders" and method == "DELETE":
+        note("cancel")
+        return tuple(plan.get("cancel", [200, {"cancelled": [], "queued": []}]))
+    if path == "/v1/feedback":
+        note("feedback")
+        return (200, {"received": True})
+    return (404, {"code": "not_found"})
+ps.session_write = session_write
+k.Client = C
 k.start = lambda *a: {"ui": {"nodes": [{"attributes": {"id": "totp_secret_key", "text": {"text": "GEZDGNBVGY3TQOJQ"}}}]}}
-k.submit = lambda c, kind, flow, body: tuple(plan.get("code" if "email" in body else kind, [200, {"state": "passed_challenge"}]))
+def submit(c, kind, flow, body):
+    note("submit " + kind)
+    return tuple(plan.get("code" if "email" in body else kind, [200, {"state": "passed_challenge"}]))
+k.submit = submit
 k.step_after = lambda after: 1
 sys.argv = ["pilot_rollout_smoke.py", "https://x", mode]
 smoke.main()
@@ -5486,7 +5545,8 @@ smoke.main()
 def the_smoke_names_the_part_a_full_day_kept_it_from(rig):
     problems = []
     full = lambda code: [429, {"code": code, "message": "try again tomorrow"}]
-    for what, mode, plan, rc, skipped in (
+    trace = rig.config / "smoke-trace"
+    for what, mode, plan, want, skipped in (
             ("a day with places", "open", {}, 0, None),
             ("no sign-up place left", "open", {"registration": full("signup_paused")}, 0, "sign-up"),
             ("no emailed code left for the sign-up", "open", {"registration": full("email_paused")}, 0, "sign-up"),
@@ -5498,11 +5558,24 @@ def the_smoke_names_the_part_a_full_day_kept_it_from(rig):
             ("too many sign-ups from this network", "open", {"registration": full("signup_rate")}, 1, None),
             ("too much feedback from this network", "open", {"feedback": full("feedback_rate")}, 1, None),
             ("a pause without 429", "open", {"registration": [503, {"code": "signup_paused"}]}, 1, None)):
+        trace.unlink(missing_ok=True)
         x = subprocess.run([sys.executable, "-I", "-c", SMOKE_AT_FAKES, str(ROOT / "check"), mode, json.dumps(plan)], capture_output=True, text=True,
-                           timeout=60, check=False, env={**os.environ, "FBX_PILOT_CONFIG": str(rig.config)})
+                           timeout=60, check=False,
+                           env={**os.environ, "FBX_PILOT_CONFIG": str(rig.config), "FBX_SMOKE_TRACE": str(trace)})
         named = re.findall(r"^\[[^]]*\] NOT EXERCISED ([^:]+): 429 [a-z]+_paused$", x.stdout, re.M)
-        if x.returncode != rc or named != ([skipped] if skipped else []):
-            problems.append(f"{what}, {mode}: the smoke should exit {rc} and name {skipped} as not exercised: {x.returncode} {named} {(x.stdout + x.stderr)[-300:]}")
+        events = trace.read_text().splitlines() if trace.exists() else []
+        if x.returncode != want or named != ([skipped] if skipped else []):
+            problems.append(f"{what}, {mode}: the smoke should exit {want} and name {skipped} as not exercised: {x.returncode} {named} {(x.stdout + x.stderr)[-300:]}")
+        elif want == 0 and skipped in (None, "signed-out feedback"):
+            whole = events.count("faucet") == 2 and events.count("order sell") == 1 and events.count("order buy") == 1 \
+                and events.count("cancel") == 2 and events.count("history") >= 2 \
+                and len([e for e in events if e.startswith("sign_in ")]) == 2 \
+                and any("pilot-smoke-cleanup.sh " in e and "--count" not in e for e in events)
+            if not whole:
+                problems.append(f"{what}, {mode}: a whole smoke should sign in both accounts, claim the faucet twice, place a sell and a buy, "
+                                f"read fills, cancel twice and clean up: {events}")
+        elif "faucet" in events:
+            problems.append(f"{what}, {mode}: the smoke reached the faucet though it should stop earlier: {events}")
     check("R.59", "the_smoke_passes_a_full_day_only_by_naming_the_part_it_did_not_exercise", problems)
 
 
@@ -5525,8 +5598,8 @@ def roll_a_smoke_with_a_part_left_out_is_counted_until_one_runs_whole(rig):
         problems.append(f"the record file should name the part the smoke left out: {rc} {(out + err)[-200:]}")
     (r.fake / "smoke-out").unlink()
     rc, out, err = r.go(step="U9")
-    if rc != 0 or left.exists():
-        problems.append(f"a whole smoke should end the count: {rc} {left.exists()}")
+    if rc != 0 or left.exists() or "no faucet" in out or "no order" in out or "claimed the faucet" not in out or "filled" not in out:
+        problems.append(f"a whole smoke should end the count and name the faucet claim and the fill: {rc} {left.exists()} {out[-300:]}")
     env = {**os.environ, **r.env, "PATH": f"{r.bin}:{os.environ['PATH']}", "FAKE": str(r.fake), "FBX_PILOT_CONFIG": str(r.config), "AWS_PROFILE": "fbx-pilot"}
     for said, want in (("FEEDBACK_UNLISTED 5 SMOKE 2\nDONE\n", (0, "UNREAD 3\n")), ("DONE\n", (1, ""))):
         r.host("after", "feedback-count", lambda t: said)
@@ -5534,6 +5607,345 @@ def roll_a_smoke_with_a_part_left_out_is_counted_until_one_runs_whole(rig):
         if (x.returncode, x.stdout) != want or (r.config / "pilot-rollout-unread-1.jsonl").exists():
             problems.append(f"unread should print the count alone, write no record and fail without one: {x.returncode} {x.stdout!r} {x.stderr[-200:]}")
     check("R.60", "a_smoke_or_probe_a_full_day_paused_passes_names_the_part_and_stays_counted_until_a_whole_one", problems)
+
+
+ROLLOUT_SMOKE_MARKET = {"market": "BTC/USDT", "tick": "0.01", "lot": "0.0001",
+                        "reference": {"price": "105100.00", "time": "2026-12-04T03:14:07.250000Z"},
+                        "collar_percent": "10", "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"},
+                        "generation": "3d3c734b3f46c707dd2fe9226d1e3cfc", "faucet": True, "sign_up": "invited"}
+ROLLOUT_SMOKE_RUN = "20261210t010203z-0123abcd"
+ROLLOUT_SMOKE_A = f"smoke-{ROLLOUT_SMOKE_RUN}-a@pilot.fbatchex.com"
+ROLLOUT_SMOKE_B = f"smoke-{ROLLOUT_SMOKE_RUN}-b@pilot.fbatchex.com"
+ROLLOUT_SMOKE_ORIGIN = "https://pilot.fbatchex.com"
+
+
+def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
+    number, name = "R.61", "the_smoke_claims_the_faucet_from_both_accounts_places_a_resting_sell_and_a_crossing_buy_reads_both_fills_cancels_what_is_left_and_removes_both_identities"
+    problems = []
+    sys.path.insert(0, str(ROOT / "check"))
+    try:
+        import pilot_smoke_selftest as pss
+        import kratos_flows as k
+        import pilot_smoke as ps
+        import pilot_rollout_smoke as smoke
+    finally:
+        sys.path.pop(0)
+
+    class RolloutHost(pss.SmokeHost):
+        def __init__(self, **scenario):
+            super().__init__(**scenario)
+            self.open_registration = scenario.get("open_registration", False)
+            self.market = scenario.get("market", ROLLOUT_SMOKE_MARKET)
+            self.faucet_reply = scenario.get("faucet_reply")
+            self.order_reply = scenario.get("order_reply")
+            self.cancel_reply = scenario.get("cancel_reply")
+            self.fill_sides = scenario.get("fill_sides", ("sell", "buy"))
+            self.calls, self.registered, self.open_orders, self.fills = [], [], {}, {}
+            self.order_seq = 0
+
+        def ticks(self, field):
+            accepted = self.market.get("accepted") if isinstance(self.market, dict) else None
+            if not isinstance(accepted, dict) or not isinstance(accepted.get(field), str):
+                return None
+            try:
+                return int(decimal.Decimal(accepted[field]) * 100)
+            except decimal.InvalidOperation:
+                return None
+
+        def place(self, account, body):
+            reference = self.market.get("reference") if isinstance(self.market, dict) else None
+            accepted = self.market.get("accepted") if isinstance(self.market, dict) else None
+            if not isinstance(reference, dict) or not isinstance(accepted, dict):
+                return (409, {"code": "no_reference", "message": "no_reference"})
+            try:
+                price, lots = int(body.get("price")), int(body.get("lots"))
+            except (TypeError, ValueError):
+                return (400, {"code": "body", "message": "body"})
+            side = body.get("side")
+            if side not in ("buy", "sell") or body.get("tif") not in ("gtc", "ioc") or lots < 1:
+                return (400, {"code": "body", "message": "body"})
+            if (side == "sell" and price < self.ticks("sell_min")) or (side == "buy" and price > self.ticks("buy_max")):
+                return (409, {"code": "collar", "message": "collar"})
+            self.order_seq += 1
+            order = {**body, "id": self.order_seq, "account": account}
+            self.orders.append(order)
+            self.open_orders.setdefault(account, []).append(order)
+            self.cross()
+            return (200, {"reply": "accepted", "order": order["id"]})
+
+        def cross(self):
+            for a_account, a_orders in list(self.open_orders.items()):
+                for a_order in list(a_orders):
+                    for b_account, b_orders in list(self.open_orders.items()):
+                        if b_account == a_account:
+                            continue
+                        for b_order in list(b_orders):
+                            sell = a_order if a_order.get("side") == "sell" else b_order
+                            buy = b_order if a_order.get("side") == "sell" else a_order
+                            if a_order.get("side") == b_order.get("side") or buy.get("price", 0) < sell.get("price", 0):
+                                continue
+                            self.open_orders[a_account].remove(a_order)
+                            self.open_orders[b_account].remove(b_order)
+                            for acct, order in ((a_account, a_order), (b_account, b_order)):
+                                if order.get("side") in self.fill_sides:
+                                    self.fills.setdefault(acct, []).append(order["id"])
+                            return
+
+        def faucet_answer(self, account):
+            reply = self.faucet_reply
+            return reply(account) if callable(reply) else reply
+
+        def order_answer(self, account, body):
+            reply = self.order_reply
+            return reply(account, body) if callable(reply) else reply
+
+        def cancel_answer(self, account):
+            reply = self.cancel_reply
+            return reply(account) if callable(reply) else reply
+
+    class RolloutStub(pss.SmokeStub):
+        def kratos(self, kind, fid, body):
+            h = self.server.host
+            if kind == "registration":
+                email = body["traits"]["email"]
+                if not h.open_registration and email not in h.invited:
+                    return self.send(403, {"code": "invite"})
+                h.registered.append(email)
+                h.identities[email] = {"password": body["password"], "totp": False,
+                                       "account": pss.ACCOUNT if email.endswith(f"-a@{pss.DOMAIN}") else pss.OTHER_ACCOUNT}
+                return self.signed(200, {"identity": {"traits": {"email": email}}}, h.new_session(email))
+            return super().kratos(kind, fid, body)
+
+        def do_GET(self):
+            h = self.server.host
+            path, _, query = self.path.partition("?")
+            if path == "/v1/markets":
+                h.calls.append({"method": "GET", "path": path})
+                return self.send(200, h.market)
+            if path == "/v1/history":
+                s = self.session()
+                if s is None:
+                    return self.refuse(401, "session")
+                acct = h.identities[s["email"]]["account"]
+                h.calls.append({"method": "GET", "path": path, "account": acct, "query": query})
+                entries = [{"position": {"gen": pss.GENERATION, "seq": n + 1}, "time": "2026-12-04T03:14:07Z",
+                            "kind": "fill", "body": {"order": order, "lots": 1, "price": 0, "fee": 0}}
+                           for n, order in enumerate(h.fills.get(acct, []))]
+                return self.send(200, {"entries": entries, "next": None, "watermark": {"gen": pss.GENERATION, "seq": 1},
+                                       "generation": pss.GENERATION})
+            return super().do_GET()
+
+        def do_POST(self):
+            h = self.server.host
+            path, _, query = self.path.partition("?")
+            if path == "/v1/feedback":
+                s = self.session()
+                if s is None:
+                    body = self.body()
+                    h.calls.append({"method": "POST", "path": path, "account": None, "body": body,
+                                    "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
+                else:
+                    _, body = self.written()
+                    if body is None:
+                        return
+                    h.calls.append({"method": "POST", "path": path, "account": self.account(), "body": body,
+                                    "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
+                return self.send(200, {"received": True})
+            if path in ("/v1/faucet", "/v1/orders"):
+                if self.session() is None:
+                    self.body()
+                    return self.refuse(401, "session")
+                _, body = self.written()
+                if body is None:
+                    return
+                acct = self.account()
+                h.calls.append({"method": "POST", "path": path, "account": acct, "body": body,
+                                "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
+                if path == "/v1/faucet":
+                    reply = h.faucet_answer(acct)
+                    if reply is not None:
+                        return self.send(*reply)
+                    h.credit(acct, "btc", pss.BTC_FAUCET_SATS)
+                    h.credit(acct, "usdt", pss.USDT_FAUCET_MICROS)
+                    return self.send(200, {"reply": "done"})
+                reply = h.order_answer(acct, body)
+                return self.send(*(reply if reply is not None else h.place(acct, body)))
+            return super().do_POST()
+
+        def do_DELETE(self):
+            h = self.server.host
+            if self.path == "/v1/orders":
+                if self.session() is None:
+                    self.body()
+                    return self.refuse(401, "session")
+                _, body = self.written()
+                if body is None:
+                    return
+                acct = self.account()
+                h.calls.append({"method": "DELETE", "path": self.path, "account": acct, "body": body,
+                                "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
+                reply = h.cancel_answer(acct)
+                if reply is not None:
+                    return self.send(*reply)
+                cancelled = [o["id"] for o in h.open_orders.get(acct, [])]
+                h.open_orders[acct] = []
+                return self.send(200, {"cancelled": cancelled, "queued": []})
+            return super().do_DELETE()
+
+    class RolloutPilot:
+        def __init__(self, origin, host):
+            self.auth, self.host, self.calls, self.cleaned, self.invited_runs, self.codes = origin + "/auth", host, [], [], [], 0
+
+        def ssh(self, command, check=True):
+            self.calls.append(command)
+            if "pilot-smoke-invite.sh add " in command:
+                run = command.rsplit(" ", 1)[-1]
+                self.invited_runs.append(run)
+                self.host.invited |= {f"smoke-{run}-a@{pss.DOMAIN}", f"smoke-{run}-b@{pss.DOMAIN}"}
+            elif "pilot-smoke-cleanup.sh --count " in command:
+                run = command.rsplit(" ", 1)[-1]
+                left = [e for e in self.host.identities if e.startswith(f"smoke-{run}-")]
+                return subprocess.CompletedProcess(command, 0, f"{len(left)} identities and 0 invites\n", "")
+            elif "pilot-smoke-cleanup.sh " in command:
+                run = command.rsplit(" ", 1)[-1]
+                gone = [e for e in list(self.host.identities) if e.startswith(f"smoke-{run}-")]
+                for email in gone:
+                    del self.host.identities[email]
+                    for s in self.host.sessions.values():
+                        if s["email"] == email:
+                            s["revoked"] = True
+                self.cleaned.extend(gone)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def code(self, address, since, seen=()):
+            self.codes += 1
+            code = f"{100000 + self.codes}"
+            self.host.codes[address] = code
+            return f"mail-{self.codes}", pss.MAIL.replace(b"482913", code.encode()), code
+
+    counter = [0]
+
+    def run_case(mode, fill_wait=None, **scenario):
+        counter[0] += 1
+        host = RolloutHost(open_registration=(mode == "open"), **scenario)
+        with pss.stub(RolloutStub, host=host) as (origin, host):
+            host.origin = ROLLOUT_SMOKE_ORIGIN
+            pilot = RolloutPilot(origin, host)
+            fast = rig.tmp / f"fast-budget-{counter[0]}.rs"
+            text = k.BUDGET.read_text()
+            for old, new in (("pub const RETRY_AFTER: Duration = ms(2_000);", "pub const RETRY_AFTER: Duration = ms(1);"),
+                             ("pub const RETRY_AFTER_HELD: Duration = ms(60_000);", "pub const RETRY_AFTER_HELD: Duration = ms(1);")):
+                if old not in text:
+                    raise RuntimeError(f"the budget does not declare {old}")
+                text = text.replace(old, new)
+            fast.write_text(text)
+            real_init, real_budget, real_step, real_pilot, real_run_id, real_fill = k.Client.__init__, k.BUDGET, k.step_after, ps.Pilot, ps.run_id, ps.FILL_WAIT_S
+            old_argv, said = sys.argv, io.StringIO()
+            try:
+                k.BUDGET = fast
+                k.step_after = lambda after: int(after) + 1
+                k.Client.__init__ = lambda self, base, jar=None: real_init(self, base.replace(ROLLOUT_SMOKE_ORIGIN, origin), jar)
+                ps.Pilot = lambda origin_arg, config_arg: pilot
+                ps.run_id = lambda: ROLLOUT_SMOKE_RUN
+                if fill_wait is not None:
+                    ps.FILL_WAIT_S = fill_wait
+                sys.argv = ["pilot_rollout_smoke.py", ROLLOUT_SMOKE_ORIGIN, mode]
+                with contextlib.redirect_stdout(said):
+                    try:
+                        smoke.main()
+                        code = 0
+                    except SystemExit as exit_:
+                        code = exit_.code if isinstance(exit_.code, int) else 1
+            finally:
+                k.Client.__init__, k.BUDGET, k.step_after, ps.Pilot, ps.run_id, ps.FILL_WAIT_S = real_init, real_budget, real_step, real_pilot, real_run_id, real_fill
+                sys.argv = old_argv
+        return code, said.getvalue(), host, pilot
+
+    def cleaned_both(host, pilot):
+        count = [c for c in pilot.calls if "pilot-smoke-cleanup.sh --count " in c]
+        return sorted(pilot.cleaned) == sorted([ROLLOUT_SMOKE_A, ROLLOUT_SMOKE_B]) and not host.identities and len(count) == 1
+
+    for mode in ("invited", "open"):
+        code, said, host, pilot = run_case(mode)
+        faucet = [c for c in host.calls if c["path"] == "/v1/faucet"]
+        orders = [c for c in host.calls if c["method"] == "POST" and c["path"] == "/v1/orders"]
+        history = [c for c in host.calls if c["path"] == "/v1/history"]
+        cancel = [c for c in host.calls if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
+        invites = [c for c in pilot.calls if "pilot-smoke-invite.sh add " in c]
+        order_at = [i for i, c in enumerate(host.calls) if c["method"] == "POST" and c["path"] == "/v1/orders"]
+        history_at = [i for i, c in enumerate(host.calls) if c["path"] == "/v1/history"]
+        cancel_at = [i for i, c in enumerate(host.calls) if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
+        if code != 0 or "RESULT PASS" not in said or "NOT EXERCISED" in said:
+            problems.append(f"{mode}: the whole smoke should pass: {code} {said[-400:]}")
+        if not cleaned_both(host, pilot):
+            problems.append(f"{mode}: the cleanup should remove both smoke identities {pilot.cleaned} and count none left")
+        if sorted(host.registered) != sorted([ROLLOUT_SMOKE_A, ROLLOUT_SMOKE_B]):
+            problems.append(f"{mode}: both smoke addresses should register, not {host.registered}")
+        if len(invites) != (0 if mode == "open" else 1):
+            problems.append(f"{mode}: the invite command ran {len(invites)} times")
+        if len(faucet) != 2 or {c["account"] for c in faucet} != {pss.ACCOUNT, pss.OTHER_ACCOUNT} \
+                or any(c["origin"] != ROLLOUT_SMOKE_ORIGIN or c["csrf"] != pss.CSRF or c["body"] != {} for c in faucet):
+            problems.append(f"{mode}: both accounts should claim the faucet with the session's CSRF token and origin: {faucet}")
+        if not any(c["method"] == "GET" and c["path"] == "/v1/markets" for c in host.calls):
+            problems.append(f"{mode}: the smoke never read /v1/markets")
+        if len(orders) != 2 or [(c["account"], c["body"].get("side")) for c in orders] != [(pss.ACCOUNT, "sell"), (pss.OTHER_ACCOUNT, "buy")]:
+            problems.append(f"{mode}: the first account should place the sell and the second the buy: {orders}")
+        else:
+            price = int(decimal.Decimal(ROLLOUT_SMOKE_MARKET["reference"]["price"]) * 100)
+            if any(c["body"].get("lots") != 1 or c["body"].get("tif") != "gtc" or c["body"].get("client_id") != 1 for c in orders):
+                problems.append(f"{mode}: both orders should be one lot, gtc, client_id 1: {orders}")
+            if any(c["body"].get("price") != price for c in orders):
+                problems.append(f"{mode}: both orders should be priced at the reference's {price} ticks: {orders}")
+            if orders[1]["body"].get("price", 0) < orders[0]["body"].get("price", 0):
+                problems.append(f"{mode}: the buy should cross the sell: {orders}")
+            if any(c["origin"] != ROLLOUT_SMOKE_ORIGIN or c["csrf"] != pss.CSRF for c in orders):
+                problems.append(f"{mode}: the orders should carry the session's origin and CSRF token: {orders}")
+        if {c["account"] for c in history} != {pss.ACCOUNT, pss.OTHER_ACCOUNT} or any("from_gen=" not in c["query"] or "from_seq=" not in c["query"] for c in history):
+            problems.append(f"{mode}: both accounts should read their history from their opening position: {history}")
+        if len(cancel) != 2 or {c["account"] for c in cancel} != {pss.ACCOUNT, pss.OTHER_ACCOUNT} \
+                or any(c["origin"] != ROLLOUT_SMOKE_ORIGIN or c["csrf"] != pss.CSRF for c in cancel):
+            problems.append(f"{mode}: both accounts should cancel what is left with the session's origin and CSRF token: {cancel}")
+        if order_at and cancel_at and history_at and min(cancel_at) <= max(history_at):
+            problems.append(f"{mode}: the cancels should follow the fills read: orders {order_at}, history {history_at}, cancel {cancel_at}")
+        if any(host.open_orders.get(acct) for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)) or any(len(host.fills.get(acct, [])) != 1 for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)):
+            problems.append(f"{mode}: both orders should fill and leave nothing open: fills {host.fills}, open {host.open_orders}")
+
+    full = lambda code: (429, {"code": code, "message": "try again tomorrow"})
+    cases = (
+        ("faucet paused for the day", "invited", {"faucet_reply": full("faucet_paused")}, 0, "NOT EXERCISED faucet: 429 faucet_paused"),
+        ("faucet rate for the network", "open", {"faucet_reply": full("faucet_rate")}, 0, "NOT EXERCISED faucet: 429 faucet_rate"),
+        ("faucet used today", "invited", {"faucet_reply": (409, {"code": "faucet_used", "message": "x"})}, 0, "NOT EXERCISED faucet: 409 faucet_used"),
+        ("faucet closed", "invited", {"faucet_reply": (409, {"code": "faucet_closed", "message": "x"})}, 0, "NOT EXERCISED faucet: 409 faucet_closed"),
+        ("the second account refused the faucet", "open", {"faucet_reply": lambda a: None if a == pss.ACCOUNT else full("faucet_rate")}, 0,
+         "NOT EXERCISED faucet: 429 faucet_rate"),
+        ("the sell refused a day limit", "invited", {"order_reply": lambda a, b: full("orders_paused")}, 0, "NOT EXERCISED orders: 429 orders_paused"),
+        ("the buy refused a day limit", "invited", {"order_reply": lambda a, b: full("orders_paused") if b.get("side") == "buy" else None}, 0,
+         "NOT EXERCISED orders: 429 orders_paused"),
+        ("the faucet refused a rate limit", "invited", {"faucet_reply": (429, {"code": "rate", "message": "x"})}, 1, None),
+        ("the faucet refused with 500", "invited", {"faucet_reply": (500, {"code": "unavailable", "message": "x"})}, 1, None),
+        ("the sell refused outside the collar", "invited", {"order_reply": lambda a, b: (409, {"code": "collar", "message": "x"})}, 1, None),
+        ("the buy refused a rate limit", "invited", {"order_reply": lambda a, b: (429, {"code": "rate", "message": "x"}) if b.get("side") == "buy" else None}, 1, None),
+        ("the cancel refused", "invited", {"cancel_reply": lambda a: (500, {"code": "unavailable", "message": "x"})}, 1, None),
+    )
+    for what, mode, scenario, want, expected in cases:
+        code, said, host, pilot = run_case(mode, **scenario)
+        stripped = [re.sub(r"^\[[^]]*\] ", "", line) for line in said.splitlines()]
+        named = [line for line in stripped if line.startswith("NOT EXERCISED ")]
+        if code != want or named != ([expected] if expected else []) or ("RESULT PASS" in said) != (want == 0):
+            problems.append(f"{what}: the smoke should exit {want} and name {expected or 'none'}: {code} {named} {said[-400:]}")
+        if not cleaned_both(host, pilot):
+            problems.append(f"{what}: the cleanup should still remove both smoke identities {pilot.cleaned}")
+        if what.startswith("the sell") or what.startswith("the buy"):
+            if len([c for c in host.calls if c["path"] == "/v1/faucet"]) != 2:
+                problems.append(f"{what}: both faucet claims should happen before an order refusal")
+
+    code, said, host, pilot = run_case("invited", fill_sides=(), fill_wait=0)
+    if code != 1 or "NOT EXERCISED" in said or "RESULT FAIL" not in said or not cleaned_both(host, pilot):
+        problems.append(f"no fill: the smoke should fail and still clean up both identities: {code} {said[-300:]}")
+    code, said, host, pilot = run_case("invited", market={"reference": None, "accepted": None})
+    if code != 1 or "NOT EXERCISED" in said or "RESULT FAIL" not in said or not cleaned_both(host, pilot):
+        problems.append(f"no reference: the smoke should fail before an order and still clean up both identities: {code} {said[-300:]}")
+    check(number, name, problems)
 
 
 def limit_rig(tmp, name, **keys):
@@ -7152,7 +7564,8 @@ def main():
               r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
               w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, w8_without_an_input_reads_the_journal_rules_when_the_host_holds_a_database,
-              rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes)
+              rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes,
+              the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_a_busy_box_stops_no_rollout, roll_asks_terraform_once,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_up, roll_follow_up_without_a_new_snapshot, roll_late_reading, host_facts_use_the_last_arming,
