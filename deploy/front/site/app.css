@@ -1996,5 +1996,6 @@ p.line {
 #mk-candles thead {
   position: sticky;
   top: 0;
+  color: var(--color-text);
   background: var(--color-surface);
 }
