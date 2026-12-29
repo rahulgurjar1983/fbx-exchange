@@ -8150,8 +8150,7 @@ async fn candles_answer(
     let rows = st
         .bounded(
             "the journal is unavailable",
-            st.journal
-                .query(CANDLES_SQL, &[&upper, &interval, &fetch]),
+            st.journal.query(CANDLES_SQL, &[&upper, &interval, &fetch]),
         )
         .await?;
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -8251,8 +8250,12 @@ async fn book_answer(
             })
         };
         (
-            bids.into_iter().map(|order| order_json(order)).collect::<Vec<_>>(),
-            asks.into_iter().map(|order| order_json(order)).collect::<Vec<_>>(),
+            bids.into_iter()
+                .map(|order| order_json(order))
+                .collect::<Vec<_>>(),
+            asks.into_iter()
+                .map(|order| order_json(order))
+                .collect::<Vec<_>>(),
         )
     } else {
         let mut bid_map: BTreeMap<u64, u128> = BTreeMap::new();
