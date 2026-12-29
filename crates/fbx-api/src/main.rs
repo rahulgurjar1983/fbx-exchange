@@ -80,6 +80,9 @@
 //!   2 with them; a journal launched with equal terms replays; any other journal, a mainnet rail
 //!   outside Money v0, and a file that fails a check are refused with exit 2, before the lease
 //!   and again under it, before anything is written.
+//! - Optional: `OTEL_EXPORTER_OTLP_ENDPOINT`, an OpenTelemetry collector's OTLP/HTTP base URL;
+//!   with it set the exchange exports its answer metrics and request traces as OTLP/HTTP JSON
+//!   every `OTEL_EXPORT_EVERY` (60 s), and without it no export runs.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
@@ -2421,6 +2424,7 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
+    app.telemetry();
     watch_feedback_expiry(&s.keys_url, clock, &app, finish_schema, &mut watched);
     let kratos = s
         .kratos

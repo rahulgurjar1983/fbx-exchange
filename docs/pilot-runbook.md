@@ -1614,14 +1614,21 @@ the script sends itself over SSH. It prints account ids, never an address.
 | `deploy/aws/pilot-ops.sh start <account>` | lets the person sign in again. Revoked keys and cancelled orders do not come back |
 | `deploy/aws/pilot-ops.sh pause-sign-up` | refuses new sign-ups at once, with no restart, until `resume-sign-up`; it does not end at midnight |
 | `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
-| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx, disk, memory, load |
+| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx (front, Kratos and exchange), disk, memory, load |
+| `deploy/aws/pilot-ops.sh funnel [hours]` | per UTC hour of sign-up and in total: started sign-up, verified the email code, enrolled the authenticator, opened an account, claimed test money, placed a first order, got a first fill; where people stop; median time between steps. Reads only; counts only, never an address or email |
+| `deploy/aws/pilot-ops.sh errors [hours]` | the refusal codes the API answered by status, code and route template (429 by limit, 5xx), the page errors stored by view, status and code, and the front log's 5xx count. Reads only; counts only |
+
+`hours` is 1 to 720 (default 24). The exchange logs one JSON line for every refused or failed
+answer (route template, method, status, code, account id when signed in; never an address or a
+body); `errors` counts those lines and the page errors `POST /v1/page-error` stores. Set
+`OTEL_EXPORTER_OTLP_ENDPOINT` on the exchange to export the answer counts and recent request
+traces as OTLP/HTTP JSON to any collector; without it nothing is exported.
 
 `stop` does not stop the same person from making another account; for a wave, run `pause-sign-up`
 first. Run `resume-sign-up` before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused.
 The pause fills the `registrations` rows of `daily_count` for today and the next ten years, and the
 page then says "sign-up is paused for today". `stop` works only on the certification host: in
-production `fbx-exchange key` is refused, so it stops after the lock and says so. `health` counts 5xx
-from the front's and Kratos's logs only, because the exchange does not log its answers, and mail that
+production `fbx-exchange key` is refused, so it stops after the lock and says so. Mail that
 bounces after SES took it shows only in SES.
 
 ## Operator keys and signed records (plan 1zq)

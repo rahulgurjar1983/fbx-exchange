@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1345,6 +1345,7 @@ struct AppState {
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
     feedback: crate::sign_up::EndpointLimits,
+    answers: Arc<crate::otel::AnswerMetrics>,
 }
 
 struct Opening {
@@ -2251,6 +2252,7 @@ impl App {
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
+                answers: Arc::new(crate::otel::AnswerMetrics::new()),
             }),
         };
         tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
@@ -2579,6 +2581,18 @@ impl App {
         self.state.ended.borrow().is_some() || self.state.ended.has_changed().is_err()
     }
 
+    /// The answer metrics of this app: the counters and spans the OTLP exporter reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn answer_metrics_for_test(&self) -> Arc<crate::otel::AnswerMetrics> {
+        Arc::clone(&self.state.answers)
+    }
+
+    /// Starts the OTLP/HTTP JSON exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+    pub fn telemetry(&self) {
+        crate::otel::spawn_from_env(&self.state.answers);
+    }
+
     /// Ready once the service loop has beaten at or after `at` on the service's monotonic
     /// clock, so a request's gate judges the loop from a turn taken after a clock moved to `at`.
     #[cfg(feature = "test-util")]
@@ -2627,6 +2641,7 @@ impl App {
             )
             .route("/v1/history", get(history));
         let routes = routes.route("/v1/feedback", post(feedback));
+        let routes = routes.route("/v1/page-error", post(page_error));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
         } else {
@@ -2654,9 +2669,81 @@ impl App {
             routes
         };
         routes
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&self.state),
+                record_answer,
+            ))
             .layer(axum::middleware::from_fn(no_store))
             .with_state(Arc::clone(&self.state))
     }
+}
+
+const UNMATCHED_ROUTE: &str = "unmatched";
+
+struct AnswerCode(String);
+
+#[derive(Debug, Default)]
+struct AnswerContext {
+    account: Mutex<Option<AccountId>>,
+}
+
+tokio::task_local! {
+    static ANSWER: Arc<AnswerContext>;
+}
+
+fn note_account(account: AccountId) {
+    let _ = ANSWER.try_with(|ctx| {
+        *ctx.account.lock().unwrap_or_else(PoisonError::into_inner) = Some(account);
+    });
+}
+
+async fn note_signed_in_account(st: &Arc<AppState>, identity: Option<&str>) {
+    let Some(identity) = identity else {
+        return;
+    };
+    if let Ok(Some((account, _open))) = st.bounded(STORE, st.keys.account_of(identity)).await {
+        note_account(account);
+    }
+}
+
+async fn record_answer(
+    State(st): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let route = request.extensions().get::<MatchedPath>().map_or_else(
+        || UNMATCHED_ROUTE.to_owned(),
+        |path| path.as_str().to_owned(),
+    );
+    let method = request.method().as_str().to_owned();
+    let started_ns = crate::otel::unix_nanos();
+    let ctx = Arc::new(AnswerContext::default());
+    let response = ANSWER.scope(Arc::clone(&ctx), next.run(request)).await;
+    let ended_ns = crate::otel::unix_nanos();
+    let status = response.status().as_u16();
+    let code = response
+        .extensions()
+        .get::<AnswerCode>()
+        .map(|c| c.0.clone());
+    let account = ctx
+        .account
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|a| format!("{:032x}", a.get()));
+    let record = crate::otel::AnswerRecord {
+        route,
+        method,
+        status,
+        code,
+        account,
+        started_ns,
+        ended_ns,
+    };
+    if status >= StatusCode::BAD_REQUEST.as_u16() {
+        eprintln!("{}", record.log_line());
+    }
+    st.answers.record(record);
+    response
 }
 
 async fn no_store(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -5219,6 +5306,7 @@ impl AppState {
             extra,
             unavailable,
         } = e;
+        let answer_code = code.to_owned();
         let mut body = json!({
             "code": code,
             "message": message,
@@ -5235,6 +5323,7 @@ impl AppState {
         if let Some(why) = unavailable {
             why.mark(&mut response);
         }
+        response.extensions_mut().insert(AnswerCode(answer_code));
         response
     }
 
@@ -5278,6 +5367,11 @@ impl AppState {
 
     fn answer(&self, a: Answer) -> Response {
         let mut body = a.body;
+        let answer_code = if a.status.is_client_error() || a.status.is_server_error() {
+            body.get("code").and_then(Value::as_str).map(str::to_owned)
+        } else {
+            None
+        };
         if let Value::Object(map) = &mut body {
             map.insert(
                 "watermark".into(),
@@ -5291,6 +5385,9 @@ impl AppState {
         let mut response = (a.status, Json(body)).into_response();
         if let Some(why) = a.unavailable {
             why.mark(&mut response);
+        }
+        if let Some(code) = answer_code {
+            response.extensions_mut().insert(AnswerCode(code));
         }
         response
     }
@@ -5425,6 +5522,7 @@ impl AppState {
                 }
                 Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
             };
+        note_account(account);
         if !self.take_token(account) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -5599,6 +5697,7 @@ impl AppState {
             .bounded("the key store is unavailable", self.keys.find(id))
             .await?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
+        note_account(key.account);
         let signed = signing::verify(
             &h,
             &key.secret,
@@ -5952,7 +6051,15 @@ async fn backup_position(
             (StatusCode::from_u16(status).expect("a valid status"), body)
         }
     };
+    let answer_code = if status.is_client_error() || status.is_server_error() {
+        body.get("code").and_then(Value::as_str).map(str::to_owned)
+    } else {
+        None
+    };
     let mut response = (status, Json(body)).into_response();
+    if let Some(code) = answer_code {
+        response.extensions_mut().insert(AnswerCode(code));
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -7604,6 +7711,7 @@ async fn feedback(
         Err(e) => return st.error(e),
     };
     let identity = signed_in_identity(&st, &headers).await;
+    note_signed_in_account(&st, identity.as_deref()).await;
     if !st.feedback.take(client, identity.as_deref()) {
         return st.error(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -7643,6 +7751,163 @@ async fn feedback(
                 agent: &agent,
                 message: &message,
                 may_reply,
+            }),
+        )
+        .await;
+    match stored {
+        Ok(_) => Json(json!({"received": true})).into_response(),
+        Err(e) => {
+            if counted {
+                give_back_later(&st, Count::Feedback);
+            }
+            st.error(e)
+        }
+    }
+}
+
+fn page_error_refused(words: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "page_error", words)
+}
+
+fn page_error_sent(body: &[u8]) -> Result<(String, String, Option<i32>, Option<String>), ApiError> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let exact = ["message", "status", "code", "view"]
+        .iter()
+        .all(|name| v.get(name).is_some())
+        && v.as_object().is_some_and(|fields| fields.len() == 4);
+    let (true, Some(message), Some(view), Some(status), Some(code)) = (
+        exact,
+        v.get("message").and_then(Value::as_str),
+        v.get("view").and_then(Value::as_str),
+        v.get("status"),
+        v.get("code"),
+    ) else {
+        return Err(page_error_refused(
+            "send the message, the page you were on, the status and the code",
+        ));
+    };
+    let message = match crate::support::clean_message(message) {
+        Ok(message) => message.to_owned(),
+        Err(crate::support::Unfit::Empty) => return Err(page_error_refused("say what went wrong")),
+        Err(crate::support::Unfit::TooLong) => {
+            return Err(page_error_refused(
+                "a page error is 2,000 characters at most",
+            ));
+        }
+        Err(crate::support::Unfit::Markup) => {
+            return Err(page_error_refused(
+                "a page error cannot contain < or > or control characters",
+            ));
+        }
+    };
+    if !crate::support::view_ok(view) {
+        return Err(page_error_refused(
+            "the page you were on is not one we know",
+        ));
+    }
+    let status = if status.is_null() {
+        None
+    } else {
+        let n = status
+            .as_i64()
+            .filter(|n| (0..=599).contains(n))
+            .ok_or_else(|| {
+                page_error_refused("the status is a whole number from 0 to 599 or null")
+            })?;
+        Some(i32::try_from(n).map_err(|_e| {
+            page_error_refused("the status is a whole number from 0 to 599 or null")
+        })?)
+    };
+    let code = if code.is_null() {
+        None
+    } else {
+        Some(
+            code.as_str()
+                .filter(|c| crate::support::code_ok(c))
+                .ok_or_else(|| {
+                    page_error_refused("the code is lower-case letters, digits and _ or null")
+                })?
+                .to_owned(),
+        )
+    };
+    Ok((message, view.to_owned(), status, code))
+}
+
+async fn page_error(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = st.leased() {
+        return st.error(e);
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return st.error(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "page_error",
+            "page errors are sent as JSON",
+        ));
+    }
+    let client = match st.client(&headers, canonical(peer.ip())) {
+        Ok(client) => client,
+        Err(e) => return st.error(e),
+    };
+    if !st.take_peer(client) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            format!(
+                "over {} requests a second from one address",
+                st.config.peer_requests_per_second
+            ),
+        ));
+    }
+    let (message, view, status, code) = match page_error_sent(&body) {
+        Ok(sent) => sent,
+        Err(e) => return st.error(e),
+    };
+    let identity = signed_in_identity(&st, &headers).await;
+    note_signed_in_account(&st, identity.as_deref()).await;
+    if !st.feedback.take(client, identity.as_deref()) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "page_error_rate",
+            "you have sent a lot of page errors; try again in an hour",
+        ));
+    }
+    let day = st.config.daily.feedback;
+    let counted = identity.is_none();
+    if counted {
+        match st
+            .bounded(STORE, st.keys.take_daily(Count::Feedback, day))
+            .await
+        {
+            Ok(true) => (),
+            Ok(false) => {
+                return st.error(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "page_error_paused",
+                    "page errors are paused for today; try again tomorrow",
+                ));
+            }
+            Err(e) => return st.error(e),
+        }
+    }
+    let stored = st
+        .bounded(
+            STORE,
+            st.keys.add_page_error(&crate::support::NewPageError {
+                identity: identity.as_deref(),
+                view: &view,
+                status,
+                code: code.as_deref(),
+                message: &message,
             }),
         )
         .await;

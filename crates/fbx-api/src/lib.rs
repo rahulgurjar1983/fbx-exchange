@@ -12,6 +12,8 @@ pub mod internal;
 pub mod internal_protocol;
 pub mod keys;
 pub mod launch_terms;
+/// The OTLP/HTTP JSON export of answer metrics and request traces.
+pub mod otel;
 #[cfg(feature = "test-util")]
 pub mod recover_at;
 /// The recovery gate (plan 1zp sections 17 and 18).

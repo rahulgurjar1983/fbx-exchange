@@ -677,6 +677,59 @@
         }
       }
     },
+    "/v1/page-error": {
+      "post": {
+        "operationId": "sendPageError",
+        "summary": "Report a page error",
+        "description": "Reports an uncaught page error or a failed request so the operator can see what breaks. Needs no key and no sign-in: send `Content-Type: application/json` and the body below. If the browser also sends a signed-in session's cookie, the row carries that identity; otherwise it is stored without one. The message is plain text of up to 2,000 characters with no `<`, `>` or control characters, the view is a page view, the status is 0 to 599 or null, and the code is a refusal code or null. The endpoint holds feedback's limits per account and per network in an hour, and for signed-out senders in a day; no address or request body is stored.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageErrorRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageErrorReceived"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "415": {
+            "description": "The body is not `application/json`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/v1/rails": {
       "get": {
         "operationId": "getRails",
@@ -1663,6 +1716,9 @@
               "opening",
               "outcome_pending",
               "owner_wallet",
+              "page_error",
+              "page_error_paused",
+              "page_error_rate",
               "paused",
               "pending",
               "permissions",
@@ -2879,6 +2935,55 @@
         "required": [
           "received"
         ]
+      },
+      "PageErrorRequest": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What went wrong, up to 2,000 characters, with no `<`, `>` or control characters."
+          },
+          "view": {
+            "type": "string",
+            "description": "The page you were on: lower-case letters and hyphens, at most 20, such as `trade` or `sign-in`."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 599,
+            "description": "The HTTP status of a failed request, or null for a script error."
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The refusal code of a failed request: lower-case letters, digits and `_`, at most 64, or null."
+          }
+        },
+        "required": [
+          "message",
+          "view",
+          "status",
+          "code"
+        ],
+        "additionalProperties": false,
+        "description": "A page error or failed request reported by the page."
+      },
+      "PageErrorReceived": {
+        "type": "object",
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "description": "Always true."
+          }
+        },
+        "required": [
+          "received"
+        ]
       }
     }
   },
@@ -3162,7 +3267,26 @@
       "status": [
         409
       ],
-      "meaning": "The withdrawal address is not one the account may send to."
+      "meaning": "That address is not on the owner's wallet list, or was added less than 24 hours ago."
+    },
+    "page_error": {
+      "status": [
+        400,
+        415
+      ],
+      "meaning": "400: a page error message, view, status or code is not the one described, its message is empty, over 2,000 characters, or holds `<`, `>` or control characters. 415: the body is not JSON."
+    },
+    "page_error_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "Signed-out page errors are paused for today, with feedback. Try again tomorrow (UTC), or sign in."
+    },
+    "page_error_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "You have sent a lot of page errors in the last hour, with feedback. Try again later."
     },
     "paused": {
       "status": [

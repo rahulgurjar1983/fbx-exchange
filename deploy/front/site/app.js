@@ -658,6 +658,7 @@
     } catch (e) {
       if (!live()) return dropped();
       if (!own && flight.aborted) throw SUPERSEDED;
+      reportFailed(method, path, 0, null, e && e.name ? e.name : "Error");
       throw e;
     }
     if (!live()) return dropped();
@@ -668,7 +669,14 @@
       data = null;
     }
     const wait = r.headers.get("Retry-After");
+    if (r.status >= 400 && !own && path !== "/v1/page-error") reportFailed(method, path, r.status, data && typeof data.code === "string" ? data.code : null, null);
     return { status: r.status, data, retryAfter: /^\d+$/.test(wait || "") ? Number(wait) : null };
+  }
+
+  function reportFailed(method, path, status, code, name) {
+    if (window.fbxPageErrors && typeof window.fbxPageErrors.requestFailed === "function") {
+      window.fbxPageErrors.requestFailed(method, path, status, code, name);
+    }
   }
 
   function waitAfter(r, holder) {
@@ -1601,6 +1609,14 @@
     const v = location.hash.slice(1);
     return VIEWS.includes(v) ? v : "trade";
   }
+
+  function errorView() {
+    if (trading) return viewName();
+    const h = app.querySelector("h2");
+    const slug = String((h && h.textContent) || "page").toLowerCase().replace(/[^a-z]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
+    return slug || "page";
+  }
+  window.fbxCurrentView = errorView;
 
   function applyView() {
     if (!trading) return forgetView();

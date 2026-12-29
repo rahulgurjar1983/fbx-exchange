@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | pause-sign-up | resume-sign-up | health   (<account> is 32 lower-case hex digits, as who prints it)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -13,8 +13,9 @@ today="(now() AT TIME ZONE 'UTC')::date"
 
 known_command() {
   case "$#:${1-}" in
-    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health) ;;
+    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:funnel | 1:errors) ;;
     2:stop | 2:start) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
+    2:funnel | 2:errors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
     *) return 1 ;;
   esac
 }
@@ -267,6 +268,142 @@ SQL
   echo "sign-up is open again; used today: $(read_only identity "SELECT coalesce((SELECT n FROM daily_count WHERE day = $today AND kind = 'registrations'), 0)") of $sign_ups_a_day"
 }
 
+funnel() {
+  local hours="$1"
+  read_only kratos "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identities WHERE created_at >= now() - interval '$hours hours' ORDER BY created_at" > "$work/started"
+  read_only kratos "SELECT identity_id, to_char((min(verified_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_verifiable_addresses WHERE verified AND verified_at IS NOT NULL AND verified_at >= now() - interval '$hours hours' GROUP BY identity_id" > "$work/verified"
+  read_only kratos "SELECT ic.identity_id, to_char((min(ic.created_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_credentials ic JOIN identity_credential_types t ON t.id = ic.identity_credential_type_id WHERE t.name = 'totp' AND ic.created_at >= now() - interval '$hours hours' GROUP BY ic.identity_id" > "$work/totp"
+  read_only identity "SELECT encode(account, 'hex'), identity FROM account" > "$work/accounts"
+  read_only journal "SELECT kind, line::jsonb ->> 'account', to_char(((line::jsonb ->> 'time')::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM journal WHERE kind IN ('account_opened', 'faucet_credit', 'order_accepted', 'fill') AND (line::jsonb ->> 'time')::timestamptz >= now() - interval '$hours hours'" > "$work/journal"
+  python3 -I -c '
+import collections, datetime, statistics, sys
+work, hours = sys.argv[1], int(sys.argv[2])
+def rows(name):
+    with open(f"{work}/{name}") as f:
+        return [line.rstrip("\n").split("|") for line in f if line.strip()]
+def when(text):
+    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+started = {r[0]: when(r[1]) for r in rows("started")}
+verified = {r[0]: when(r[1]) for r in rows("verified")}
+totp = {r[0]: when(r[1]) for r in rows("totp")}
+account_of = {identity: account for account, identity in rows("accounts") if account and identity}
+stages = {}
+kinds = {"account_opened": 3, "faucet_credit": 4, "order_accepted": 5, "fill": 6}
+for kind, account, time in rows("journal"):
+    idx = kinds.get(kind)
+    if idx is None or not account or not time:
+        continue
+    t = when(time)
+    mine = stages.setdefault(account, {})
+    if idx not in mine or t < mine[idx]:
+        mine[idx] = t
+labels = ["sign-up", "email code", "authenticator", "account", "test money", "first order", "first fill"]
+columns = ["sign-up", "email", "totp", "open", "faucet", "order", "fill"]
+people = []
+for identity, first in sorted(started.items(), key=lambda kv: kv[1]):
+    acct = account_of.get(identity)
+    events = stages.get(acct, {}) if acct else {}
+    people.append([first, verified.get(identity), totp.get(identity), events.get(3), events.get(4), events.get(5), events.get(6)])
+def counts(group):
+    return [sum(1 for t in group if t[i] is not None) for i in range(7)]
+print(f"Sign-up to fill, last {hours} h (UTC), by the hour sign-up started")
+print("{:<16} {:>8} {:>6} {:>5} {:>5} {:>7} {:>6} {:>5}".format("hour", *columns))
+byhour = collections.defaultdict(list)
+for times in people:
+    byhour[times[0].strftime("%Y-%m-%dT%H")].append(times)
+for hour in sorted(byhour):
+    print("{:<16} {:>8} {:>6} {:>5} {:>5} {:>7} {:>6} {:>5}".format(hour + "Z", *counts(byhour[hour])))
+print("{:<16} {:>8} {:>6} {:>5} {:>5} {:>7} {:>6} {:>5}".format("total", *counts(people)))
+print()
+print("where people stop:")
+stops = collections.Counter()
+for times in people:
+    reached = [i for i, t in enumerate(times) if t is not None]
+    if max(reached) < 6:
+        stops[labels[max(reached)]] += 1
+for i in range(6):
+    print(f"  after {labels[i]} {stops.get(labels[i], 0)}")
+print()
+print("median time between steps:")
+for i in range(6):
+    deltas = [(t[i + 1] - t[i]).total_seconds() for t in people if t[i] is not None and t[i + 1] is not None and t[i + 1] >= t[i]]
+    if deltas:
+        print(f"  {labels[i]} -> {labels[i + 1]} {statistics.median(deltas):.1f} s")
+    else:
+        print(f"  {labels[i]} -> {labels[i + 1]} none")
+' "$work" "$hours"
+}
+
+errors() {
+  local hours="$1" front
+  front="$(container front)"
+  docker logs --since "${hours}h" "$exchange" > "$work/exchange" 2>&1
+  docker logs --since "${hours}h" "$front" > "$work/front" 2>&1
+  read_only identity "SELECT view, coalesce(status::text, '-'), coalesce(code, '-'), count(*) FROM page_error WHERE received_at >= now() - interval '$hours hours' GROUP BY view, status, code ORDER BY 4 DESC, view, status, code" > "$work/page_errors"
+  python3 -I -c '
+import collections, json, sys
+work, hours = sys.argv[1], int(sys.argv[2])
+refusals, limits, fives = collections.Counter(), collections.Counter(), collections.Counter()
+for line in open(f"{work}/exchange", errors="replace"):
+    try:
+        j = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(j, dict) or j.get("kind") != "answer":
+        continue
+    status, route, code = j.get("status"), j.get("route"), j.get("code")
+    if not isinstance(status, int) or not 400 <= status <= 599 or not isinstance(route, str):
+        continue
+    code = code if isinstance(code, str) and code else "-"
+    if status == 429:
+        limits[(code, route)] += 1
+    elif status >= 500:
+        fives[(status, code, route)] += 1
+    else:
+        refusals[(status, code, route)] += 1
+front = 0
+for line in open(f"{work}/front", errors="replace"):
+    try:
+        j = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(j, dict) and isinstance(j.get("status"), int) and 500 <= j["status"] <= 599:
+        front += 1
+print(f"API answers, last {hours} h (UTC)")
+print("4xx:")
+if refusals:
+    for (status, code, route), n in sorted(refusals.items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {status} {code} {route} {n}")
+else:
+    print("  none")
+print("429 limits:")
+if limits:
+    for (code, route), n in sorted(limits.items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {code} {route} {n}")
+else:
+    print("  none")
+print("5xx:")
+if fives:
+    for (status, code, route), n in sorted(fives.items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {status} {code} {route} {n}")
+else:
+    print("  none")
+page = []
+for line in open(f"{work}/page_errors"):
+    parts = line.rstrip("\n").split("|")
+    if len(parts) == 4:
+        page.append(parts)
+total = sum(int(r[3]) for r in page if r[3].isdigit())
+print(f"page errors: {total}")
+if page:
+    for view, status, code, n in sorted(page, key=lambda r: (-int(r[3]), r[0], r[1], r[2])):
+        print(f"  {view} {status} {code} {n}")
+else:
+    print("  none")
+print(f"front 5xx: {front}")
+' "$work" "$hours"
+}
+
 health() {
   local kratos front
   kratos="$(container kratos)"
@@ -302,8 +439,8 @@ def fives(path, find):
 work = sys.argv[1]
 front = fives(f"{work}/front", lambda j: j.get("status"))
 kratos = fives(f"{work}/kratos", lambda j: (j.get("http_response") or {}).get("status"))
-said = sum("failed" in line for line in open(f"{work}/exchange", errors="replace"))
-print(f"5xx last hour  front {front}, Kratos {kratos}; the exchange does not log its own answers; its log says \"failed\" {said} times")
+exchange = fives(f"{work}/exchange", lambda j: j.get("status") if j.get("kind") == "answer" else None)
+print(f"5xx last hour  front {front}, Kratos {kratos}, exchange {exchange}")
 ' "$work"
   docker inspect -f 'exchange       up since {{.State.StartedAt}}, {{.RestartCount}} restarts' "$exchange"
   df -Ph / | awk 'NR == 2 {print "disk           " $5 " used, " $4 " free of " $2}'
@@ -337,6 +474,8 @@ here_on_host() {
     pause-sign-up) pause_sign_up ;;
     resume-sign-up) resume_sign_up ;;
     health) health ;;
+    funnel) funnel "${2:-24}" ;;
+    errors) errors "${2:-24}" ;;
   esac
 }
 
