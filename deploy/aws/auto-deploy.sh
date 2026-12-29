@@ -9,6 +9,7 @@ root="$(cd "$here/../.." && pwd)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
 if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"; else run_url="no GitHub Actions run"; fi
+runs_url="${run_url%/actions/runs/*}/actions/runs"
 shown_logs="${FBX_SHOWN_LOGS:-${logs/#$HOME/\~}}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
@@ -102,14 +103,31 @@ images_run() {
   api "$repo/actions/workflows/pilot-images.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("head_branch") == "main" and r.get("event") == "push" and r.get("conclusion") != "skipped":
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch") and r.get("conclusion") != "skipped":
         print(r["status"], r.get("conclusion") or "none", r["id"])
         break' 2>/dev/null || stop "the pilot-images runs answer has no workflow_runs list"
 }
+images_fallback() {
+  local state conclusion run_id url
+  read -r state conclusion run_id <<<"$1"
+  [ "$state" = completed ] && [ "$conclusion" != success ] || return 0
+  url="$runs_url/$run_id"
+  say "pilot-images ended $conclusion for $to ($url). Falling back to $2 on the deploy runner to build any missing images. This can delay the release."
+  deploy_plan "${to:0:12}" "deploy-plan: ${to:0:12} hosted image build failed" "reason: pilot-images ended $conclusion
+commit: $to
+hosted image build: $url
+
+$2 on the deploy runner builds any missing images before the release can continue."
+}
 images_ahead() {
-  local log="$logs/images-ahead-$to.log"
+  local log="$logs/images-ahead-$to.log" building
   if [ "$kind" != stack ] || [ -e "$log" ]; then return 0; fi
-  case "$(images_run)" in "" | "completed failure "* | "completed cancelled "* | "completed timed_out "*) ;; *) return 0 ;; esac
+  building="$(images_run)"
+  case "$building" in
+    "") ;;
+    "completed failure "* | "completed cancelled "* | "completed timed_out "*) images_fallback "$building" images-ahead ;;
+    *) return 0 ;;
+  esac
   if (cd "$root" && env -u SSH_AUTH_SOCK bash deploy/aws/push-images.sh "$to" pilot) > "$log" 2>&1; then
     say "the images of $to are in the registry before its checks end"
   else
@@ -120,6 +138,15 @@ waiting() {
   echo "WAIT $1"
   images_ahead
   exit 0
+}
+stack_images() {
+  local building
+  building="$(images_run)"
+  case "$building" in
+    "") ;;
+    "completed "*) images_fallback "$building" W1 ;;
+    *) waiting "the images of $to are still being built by run ${building##* }; its end starts this workflow again" ;;
+  esac
 }
 late_note() {
   python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("rollout", "step", "event", "time", "reason", "said"), sys.argv[1:])), separators=(",", ":")))' \
@@ -515,7 +542,6 @@ $red
 
 The way on is a pull request that removes the cause. If the runs show a fault of the runner or the network, start one more by hand on this head: gh workflow run upgrade-snapshots.yml --ref main. A green one lets the head deploy."
 }
-runs_url="${run_url%/actions/runs/*}/actions/runs"
 requests="$logs/upgrade-check-requests"
 stack_evidence() {
   local unstarted asked listed line
@@ -578,13 +604,12 @@ for r in json.load(sys.stdin)["workflow_runs"]:
     *) stop "check/ci_release_evidence.sh exited $rc" ;;
   esac
 }
-[ "$kind" != stack ] || stack_evidence
 if [ "$kind" = stack ]; then
+  stack_evidence
+  stack_images
+else
   building="$(images_run)"
-  case "$building" in
-    "" | "completed "*) ;;
-    *) waiting "the images of $to are still being built by run ${building##* }; its end starts this workflow again" ;;
-  esac
+  images_fallback "$building" page-release.sh
 fi
 
 mkdir -p "$work/driver/deploy" || stop "could not make the runner's own deploy tools directory"
@@ -655,8 +680,9 @@ if [ "$kind" = page ]; then
   if [ "$rc" = 3 ] && [ "$log_failed" = no ]; then
     status inactive "declined $id: page-release.sh asks for the full rollout"
     say "page-release.sh exited 3: $to goes through the stack path's evidence before any stack rollout"
-    stack_evidence
     kind=stack
+    stack_evidence
+    stack_images
     late_reading now
     rc=0
     record
