@@ -19,5 +19,8 @@ async fn two_orders_enter_the_first_batch_even_two_seconds_apart() {
     clock.advance(Duration::from_secs(2));
     place_market_order(&s, &clock, &keys[1], 2, "sell", 10_100_000, 1).await;
     let after = sealed(&journal_records(&admin).await);
-    assert_eq!(after, before, "both orders are accepted before the next seal");
+    assert_eq!(
+        after, before,
+        "both orders are accepted before the next seal"
+    );
 }
