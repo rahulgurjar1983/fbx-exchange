@@ -1804,6 +1804,17 @@ async fn history_refuses_a_generation_that_is_not_32_hex_and_the_recovery_lookup
 }
 
 #[tokio::test]
+async fn the_candles_read_walks_fills_newest_first_and_stops_at_its_limit() {
+    let s = server().await;
+    trader(&s, A).await;
+    let shown = plan(&s, fbx_api::http::CANDLES_SQL, &[&1_000_i64, &500_i64]).await;
+    assert!(shown.contains("journal_kind_seq"), "{shown}");
+    assert!(shown.contains("Index Scan Backward"), "{shown}");
+    assert!(shown.contains("Limit"), "{shown}");
+    assert!(!shown.contains("Seq Scan"), "{shown}");
+}
+
+#[tokio::test]
 async fn a_chunked_body_is_refused_as_ambiguous_framing() {
     let s = server().await;
     let a = trader(&s, A).await;
