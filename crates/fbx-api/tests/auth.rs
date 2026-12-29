@@ -2645,3 +2645,17 @@ fn the_words_of_a_limit_name_the_window_and_the_budgets_numbers() {
         "the refusal for a long message names the budget's number"
     );
 }
+
+#[tokio::test]
+async fn known_disposable_domains_are_refused_before_kratos() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    let address = ["stranger", "mailinator.com"].join("@");
+    let (status, answer) = open.register("203.0.113.7", &address).await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (StatusCode::BAD_REQUEST, &json!("disposable_email"))
+    );
+    assert_eq!(posts(&public), 0);
+}
