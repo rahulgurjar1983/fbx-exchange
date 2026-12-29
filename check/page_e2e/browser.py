@@ -2740,6 +2740,28 @@ def receipt_of_a_filled_order_by_keyboard(page, opened):
            f"order {order}, {len(lines)} rows, {len(fills)} fill(s), {size(lots)} BTC, {usdt(value)} USDT, fee {usdt(fee)} USDT")
 
 
+def market_my_fills(page):
+    tab = page.context.new_page()
+    try:
+        tab.goto("/market/")
+        fills = tab.request.get("/v1/fills?limit=1000").json()["fills"]
+        if not fills:
+            fail("Market needs the signed-in account's fill from the Trade journey")
+        expect(tab.locator("#mk-status")).to_contain_text("Updated")
+        tab.get_by_text("Candle data", exact=True).click()
+        table = tab.get_by_role("table", name="Candle data")
+        expect(table.get_by_role("cell", name=re.compile(r"\d+ \(\d+\.\d{4} BTC\)")).first).to_be_visible()
+        chart = tab.get_by_role("region", name="Interactive price chart")
+        chart.press("Shift+ArrowLeft")
+        expect(tab.locator("#mk-crosshair")).to_contain_text("Close")
+        chart.press("Equal")
+        chart.press("ArrowRight")
+        expect(chart.locator("canvas").first).to_be_visible()
+    finally:
+        tab.close()
+    passed("Market renders the signed-in account's real fills in candle data and reads price and volume by keyboard")
+
+
 def receipt_of_an_order_with_no_fills(page, opened):
     entries = history(page, opened)
     filled = {e["body"]["order"] for e in entries if e["kind"] == "fill"}
@@ -3993,6 +4015,7 @@ def main():
             return
         history_download(run, page, opened)
         receipt_of_a_filled_order_by_keyboard(page, opened)
+        market_my_fills(page)
         receipt_of_an_order_with_no_fills(page, opened)
         receipt_of_a_partly_filled_then_cancelled_order(run, page, opened)
         receipt_at_phone_width(page, opened)
