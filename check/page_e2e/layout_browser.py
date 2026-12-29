@@ -50,7 +50,7 @@ FOCUSED = """
   if (!e || e === document.body) return null;
   const bar = document.querySelector("body > header");
   const tabs = document.getElementById("tabs");
-  if (bar.contains(e) || tabs.contains(e)) return { inBar: true };
+  if (bar.contains(e) || tabs.contains(e) || e.closest(".sitebar")) return { inBar: true };
   const r = e.getBoundingClientRect();
   const top = bar.getBoundingClientRect().bottom;
   const low = tabs.checkVisibility() ? tabs.getBoundingClientRect().top : innerHeight;
