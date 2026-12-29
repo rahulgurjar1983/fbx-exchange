@@ -1097,11 +1097,11 @@ u9() {
   skipped="$(sed -nE 's/^\[[^]]*\] NOT EXERCISED (.*)$/\1/p' "$rolldir/smoke.txt" | paste -sd';' -)"
   if [ -n "$skipped" ]; then
     echo "$(date +%s) $id $skipped" >> "$left"
-    pass "the smoke left out $skipped; every other part passed and the temporary identity is gone"
+    pass "the smoke left out $skipped; every other part passed and the temporary identities are gone"
     return
   fi
   rm -f "$left"
-  pass "the temporary identity registered, verified, signed in at aal2 and was removed; no faucet, no order"
+  pass "the temporary identities registered, verified, signed in at aal2, claimed the faucet, placed a sell and a crossing buy that both filled, and were removed"
 }
 unread_rows() {
   local out unlisted
