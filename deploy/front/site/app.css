@@ -1400,6 +1400,10 @@ details.how p,
 }
 
 @media (max-width: 39.999rem) {
+  .sitebar {
+    height: var(--size-bar-phone);
+  }
+
   html {
     scroll-padding: calc(var(--size-bar-phone) + var(--space-2)) 0 calc(var(--size-tabs) + var(--space-2));
   }
@@ -1593,8 +1597,22 @@ body:has(.trading) > .site-links {
   gap: var(--space-1);
 }
 
+.sitebar {
+  position: fixed;
+  top: 0;
+  right: var(--space-4);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  height: var(--size-bar);
+}
+
+body:has(.sitebar) > header {
+  padding-right: calc(var(--space-4) + 6rem);
+}
+
 .sitemenu {
-  margin-left: auto;
+  margin: 0;
 }
 
 .sitemenu summary {
@@ -1615,13 +1633,13 @@ body:has(.trading) > .site-links {
 .sitemenu nav {
   position: absolute;
   top: 100%;
-  right: var(--space-4);
+  right: 0;
   z-index: 3;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   width: 16rem;
-  max-width: calc(100% - 2 * var(--space-4));
+  max-width: calc(100vw - 2 * var(--space-4));
   max-height: calc(100dvh - var(--size-bar));
   overflow-y: auto;
   padding: var(--space-2);
@@ -1643,6 +1661,10 @@ body:has(.trading) > .site-links {
 }
 
 @media (min-width: 64rem) {
+  body:not(:has(.trading)) > header {
+    padding-right: var(--space-4);
+  }
+
   body:not(:has(.trading)) .sitenav {
     display: flex;
   }
