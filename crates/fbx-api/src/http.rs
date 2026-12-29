@@ -8595,7 +8595,7 @@ async fn ticker_answer(st: &AppState, headers: &HeaderMap, ip: IpAddr) -> Result
             .map_err(|_e| unavailable())?;
         high = Some(high.map_or(price, |p: u64| p.max(price)));
         low = Some(low.map_or(price, |p: u64| p.min(price)));
-        batches += 1;
+        batches = batches.saturating_add(1);
         volume_lots = volume_lots.saturating_add(lots);
         volume_microusdt = volume_microusdt.saturating_add(lots.saturating_mul(u128::from(price)));
     }
