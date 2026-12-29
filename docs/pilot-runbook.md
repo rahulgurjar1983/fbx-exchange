@@ -1319,9 +1319,11 @@ last row; then run U2 and U3 again by hand and the same `all` command. C2 also p
 every resume until W8 has ended; U6 stops any earlier watcher before it arms a new one, and a refused
 U6, C2 or W8, or an `all` run that stops before W8 ends, stops the watcher on the host.
 
-W8 polls `GET /v1/live` from this box through the play and writes the outage (first answer that is
-not 200 to the last 200) to `w8-outage.txt` and the record file; no bound is enforced, because no
-budget names one. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
+W8 polls `GET /v1/live` from this box through the play and writes the outage to `w8-outage.txt` and
+the record file: the downtime (the sum of the gaps between an answer that is not 200 and the next 200),
+the number of gaps, and the span (first failed answer to last 200). No bound is enforced, because no
+budget names one. U7 expects the exchange to start once if its image or settings changed, and not at
+all otherwise; Postgres and Kratos start only if their image or files changed. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
 127.0.0.1:8080`, the install container says `migrations applied`, and neither holds SQLSTATE 25P04.
 A destructive migration is not checked here: `check/migrations_additive.py` in the `quick` job and the
 rollback in `upgrade-snapshots`, which the CI evidence needs, refuse one on the same commit.

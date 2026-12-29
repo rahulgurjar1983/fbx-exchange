@@ -107,8 +107,12 @@ pub const CANDLE_5M_MICROS: i64 = 300_000_000;
 pub const CANDLE_1H_MICROS: i64 = 3_600_000_000;
 /// One day in microseconds: the `1d` public candle interval.
 pub const CANDLE_1D_MICROS: i64 = 86_400_000_000;
-/// How long the leaderboard's folded board is served before the journal is read again (plan 1zzj).
+/// How often a caught-up leaderboard refreshes (plan 1zzj).
 pub const LEADERBOARD_REFRESH: Duration = ms(30_000);
+/// The interval between leaderboard journal pages during catch-up (plan 1zzj).
+pub const LEADERBOARD_PAGE_EVERY: Duration = ms(100);
+/// The server timeout for a leaderboard database statement (plan 1zzj).
+pub const LEADERBOARD_STATEMENT_BOUND: Duration = ms(750);
 /// The window each address's request count covers (spec 1 rule 15 limits).
 pub const ADDRESS_WINDOW: Duration = ms(1_000);
 /// How often the address counts are swept once there are many (spec 1 rule 15 limits).

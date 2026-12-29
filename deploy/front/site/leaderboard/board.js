@@ -71,7 +71,8 @@
       board.ranked, (row) => [row.rank, row.name, shorten(row.pnl), shorten(row.not_counted), score[1](row), row.fills, shorten(row.volume), row.days]);
     table("apart", ["Name", "Profit and loss (USDT)", "Not counted (USDT)", "Return", "Fills", "Why"], board.unranked, apart);
     table("operator", ["Name", "Profit and loss (USDT)", "Not counted (USDT)", "Return", "Fills", "Why"], board.operator, apart);
-    $("lb-status").textContent = board.ranked.length || board.unranked.length || board.operator.length ? "" : "No one has claimed test money yet.";
+    $("lb-status").textContent = board.warming ? "The leaderboard is warming up." :
+      board.ranked.length || board.unranked.length || board.operator.length ? "" : "No one has claimed test money yet.";
   }
 
   function showMe(data) {
@@ -95,7 +96,7 @@
       return;
     }
     const own = await get(`/v1/leaderboard/me?period=${period}&sort=${sort}`);
-    if (own.status === 200 && own.data) showMe(own.data);
+    if (own.status === 200 && typeof own.data?.name === "string") showMe(own.data);
     else me = null;
     show(board.data);
     if (!me) $("lb-me").hidden = true;

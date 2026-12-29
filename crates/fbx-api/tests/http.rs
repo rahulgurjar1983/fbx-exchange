@@ -1911,6 +1911,56 @@ async fn the_trades_read_skips_empty_batches_between_clears() {
 }
 
 #[tokio::test]
+async fn the_leaderboard_reads_only_one_sequence_window_across_many_batches() {
+    let (_db, client) = sparse_trade_journal().await;
+    client
+        .batch_execute("DROP INDEX journal_kind_seq; SET enable_seqscan = off")
+        .await
+        .expect("exercise the journal's sequence index");
+    let query = market_read_sql("LEADERBOARD_SQL");
+    let kinds = vec!["fill".to_owned()];
+    let upper = 40_008_i64;
+    let width = 64_i64;
+    for (cursor, expected) in [
+        (0_i64, vec![3_i64, 4]),
+        (4, vec![]),
+        (40_006, vec![40_007, 40_008]),
+    ] {
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+            &[&kinds, &cursor, &upper, &width];
+        let plan = client
+            .query(
+                &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {query}"),
+                params,
+            )
+            .await
+            .expect("execute the page")
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let seen: Vec<i64> = client
+            .query(&query, params)
+            .await
+            .expect("one page")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(plan.contains("Index Scan using journal_pkey"), "{plan}");
+        let filtered: i64 = plan
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("Rows Removed by Filter: "))
+            .map_or(0, |count| count.parse().expect("a row count"));
+        let examined = i64::try_from(seen.len()).expect("rows returned") + filtered;
+        assert!(
+            examined <= width,
+            "the page examined {examined} rows, bound {width}: {plan}"
+        );
+        assert_eq!(seen, expected, "fills within {width} sequences of {cursor}");
+    }
+}
+
+#[tokio::test]
 async fn private_market_reads_seek_the_outcome_of_a_late_fill() {
     let (_db, client) = sparse_trade_journal().await;
     let owner = format!("{:032x}", A.get());
@@ -24468,6 +24518,33 @@ async fn the_leaderboard_is_public_answers_no_store_and_refuses_a_bad_query() {
 }
 
 #[tokio::test]
+async fn the_leaderboard_answers_warming_while_the_competition_read_is_unavailable() {
+    let p = parts().await;
+    let admin = connect(&p.identity_admin).await;
+    admin
+        .batch_execute("ALTER TABLE competition_mail RENAME TO competition_mail_unavailable")
+        .await
+        .expect("disable competition reads");
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+    assert_eq!(status, 200, "the board answers during backfill: {board}");
+    assert_eq!(board["warming"], json!(true), "{board}");
+    assert_eq!(board["ranked"], json!([]), "{board}");
+}
+
+async fn leaderboard_at_the_head(s: &Server, clock: &Arc<ManualClock>) -> Value {
+    let head = journal_head(s).await.seq();
+    clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+    until_market_read(clock, "the board has folded the head", || async {
+        let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+        assert_eq!(status, 200, "{board}");
+        let warming = board["warming"].as_bool().expect("warming status");
+        (!warming && board["watermark"]["seq"].as_u64() >= Some(head)).then_some(board)
+    })
+    .await
+}
+
+#[tokio::test]
 async fn the_leaderboard_route_leaks_no_account_key_or_address() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
@@ -24483,8 +24560,7 @@ async fn the_leaderboard_route_leaks_no_account_key_or_address() {
         (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
     })
     .await;
-    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
-    assert_eq!(status, 200, "{board}");
+    let board = leaderboard_at_the_head(&s, &clock).await;
     let unranked = board["unranked"].as_array().expect("a list");
     assert_eq!(unranked.len(), 2, "both accounts traded once: {board}");
     for row in unranked {
@@ -24519,6 +24595,8 @@ async fn a_signed_account_names_itself_once_a_day_and_can_hide() {
     let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
     archived_to_the_head(&s, &clock).await;
+    let before = leaderboard_at_the_head(&s, &clock).await;
+    assert_eq!(before["unranked"].as_array().map(Vec::len), Some(2));
     let (status, v) = set_name(&s, &keys[0], "Alpha-1").await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["name"], json!("Alpha-1"), "{v}");
@@ -24698,8 +24776,7 @@ async fn normalised_mail_and_used_key_ranges_link_accounts_transitively() {
         assert_eq!(status, 200, "{answer}");
     }
     archived_to_the_head(&s, &clock).await;
-    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
-    assert_eq!(status, 200, "{board}");
+    let board = leaderboard_at_the_head(&s, &clock).await;
     let rows = board["unranked"].as_array().expect("rows");
     assert_eq!(rows.len(), 3, "{board}");
     assert_eq!(
