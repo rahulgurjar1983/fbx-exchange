@@ -230,6 +230,15 @@ if tool == "pilot-rollout.sh" and args[1:] == ["page-state"]:
     said = fake / "page-state-out"
     print(said.read_text() if said.exists() else "PAGE none", flush=True)
     sys.exit(int((fake / "page-state-rc").read_text()) if (fake / "page-state-rc").exists() else 0)
+if tool == "pilot-rollout.sh" and args[1:] == ["close"]:
+    seen["tool"] = "pilot-rollout.sh close"
+    with open(fake / "calls.jsonl", "a") as f:
+        f.write(json.dumps(seen) + "\\n")
+    if (fake / "close-drops").exists():
+        record = Path(os.environ["FBX_PILOT_CONFIG"]) / f"pilot-rollout-{args[0]}.jsonl"
+        with open(record, "a") as f:
+            f.write(json.dumps({"rollout": args[0], "step": "all", "event": "live-closed"}, separators=(",", ":")) + "\\n")
+    sys.exit(int((fake / "close-rc").read_text()) if (fake / "close-rc").exists() else 0)
 if tool == "pilot-rollout.sh" and args[1:] in (["late"], ["late", "now"]):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]):
         sys.exit("the rollout id is lower-case letters, digits and dashes, at most 40")
@@ -1014,6 +1023,34 @@ def a_live_stack_with_a_failed_smoke_is_the_next_releases_base(tmp):
     if rc != 1 or len(deps) != 2 or deps[-1][:2] != (held.to, ["in_progress", "success"]) or len(issues) != 1 \
             or issues[0]["labels"] != ["deploy-halt"] or "host lock" not in issues[0]["body"]:
         problems.append(f"without a confirmed lock drop, record the live stack and halt on the host lock: exit {rc}, states {[d[1] for d in deps]}")
+    return problems
+
+
+def a_rollout_script_older_than_the_close_is_closed_by_the_runner_after_w8(tmp):
+    problems = []
+    r = Rig(tmp / "old-rollout-script")
+    r.deployed(r.release)
+    r.touch("pilot-rollout-out", "PASS W8: serving\nSTOP U7: exit 32; the journal shows where\n")
+    r.touch("pilot-rollout-rc", "32")
+    r.touch("rollout-journal", json.dumps([{"step": "W8", "event": "end", "exit": 0}, {"step": "U7", "event": "end", "exit": 32}]))
+    r.touch("close-drops", "")
+    rc, out = r.go()
+    issues = r.open_issues()
+    deps = deployment_states(r)
+    if len(r.calls("pilot-rollout.sh close")) != 1:
+        problems.append(f"after W8 passed and no close was recorded, the runner should ask its own copy of the rollout script to close once: {len(r.calls('pilot-rollout.sh close'))}")
+    if rc != 1 or len(deps) != 2 or deps[-1][:2] != (r.to, ["in_progress", "success"]) or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"a U7 failure after W8 with the lock dropped by the runner should record the live stack and open a notice that halts nothing: exit {rc}, states {[d[1] for d in deps]}, {[i['labels'] for i in issues]}")
+    held = Rig(tmp / "old-rollout-script-held")
+    held.deployed(held.release)
+    held.touch("pilot-rollout-out", "PASS W8: serving\nSTOP U7: exit 32; the journal shows where\n")
+    held.touch("pilot-rollout-rc", "32")
+    held.touch("rollout-journal", json.dumps([{"step": "W8", "event": "end", "exit": 0}, {"step": "U7", "event": "end", "exit": 32}]))
+    held.touch("close-rc", "1")
+    rc, out = held.go()
+    issues = held.open_issues()
+    if len(held.calls("pilot-rollout.sh close")) != 1 or len(issues) != 1 or issues[0]["labels"] != ["deploy-halt"] or "host lock" not in issues[0]["body"]:
+        problems.append(f"a close the runner could not confirm should still halt on the host lock: {[i['labels'] for i in issues]}")
     return problems
 
 
@@ -2246,7 +2283,7 @@ CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_i
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
-         a_failure_after_the_play_still_opens_a_blocking_halt, a_live_stack_with_a_failed_smoke_is_the_next_releases_base,
+         a_failure_after_the_play_still_opens_a_blocking_halt, a_live_stack_with_a_failed_smoke_is_the_next_releases_base, a_rollout_script_older_than_the_close_is_closed_by_the_runner_after_w8,
          a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_w1_is_retried_by_the_next_run,
          the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,

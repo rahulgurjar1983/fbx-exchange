@@ -285,16 +285,18 @@ def main():
               auto(repo, base, tmp, "page", lambda r: append(r, "deploy/front/site/app.js", "\n"), "page", {}))
         check("a_compose_change_lists_the_stack_files_task_and_the_changed_file",
               auto(repo, base, tmp, "compose", lambda r: append(r, "deploy/aws/compose.pilot.yaml", "\n"), "stack",
-                   {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
+                   {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot.yaml"]}))
+        check("a_release_that_changes_only_the_smoke_script_still_expects_the_settings_and_the_restart_because_every_release_has_new_images",
+              auto(repo, base, tmp, "smoke-only", lambda r: append(r, "check/pilot_rollout_smoke.py", "\n"), "stack", {}))
         check("a_site_template_change_lists_the_site_task_and_the_front_restart_and_the_caddyfile",
               auto(repo, base, tmp, "site", lambda r: append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), "stack",
-                   {"expected_changed_tasks": ["The pilot's site file", "Restart the front"], "expected_changed_files": ["Caddyfile.pilot"]}))
+                   {"expected_changed_tasks": [*ALWAYS, "The pilot's site file", "Restart the front"], "expected_changed_files": ["Caddyfile.pilot"]}))
         check("a_wipe_script_copied_to_the_host_answers_auto_with_a_host_commands_note",
               auto_notes(repo, base, tmp, "wipe-copy", lambda r: append(r, "deploy/aws/pilot-wipe.sh", "true\n"),
                          ["host-commands:the-script-that-wipes-the-host-s-state"]))
         check("a_recovery_script_merely_copied_to_the_host_deploys_alone",
               auto(repo, base, tmp, "recovery-copy", lambda r: append(r, "deploy/recovery/recover.sh", "true\n"), "stack",
-                   {"expected_changed_tasks": ["The recovery scripts (docs/pilot-runbook.md, Recovery)"]}))
+                   {"expected_changed_tasks": [*ALWAYS, "The recovery scripts (docs/pilot-runbook.md, Recovery)"]}))
         check("additive_journal_and_identity_migrations_deploy_alone_and_are_listed",
               auto(repo, base, tmp, "additive", lambda r: (
                   (r / "crates/fbx-io/migrations/V25__auto_input_probe.sql").write_text("CREATE TABLE auto_input_probe (id bigint);\n"),
@@ -303,16 +305,16 @@ def main():
         check("a_new_placed_setting_deploys_alone_and_is_listed",
               auto(repo, base, tmp, "placed", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_LISTEN: 127.0.0.1:8080\n",
                                                             "      FBX_LISTEN: 127.0.0.1:8080\n      FBX_LEASE_MS: \"5000\"\n"),
-                   "stack", {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"],
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot.yaml"],
                              "expected_new_settings": ["FBX_LEASE_MS"]}))
         check("a_setting_the_pilot_overlay_overrides_is_not_new",
               auto(repo, base, tmp, "overridden", lambda r: edit(r, "deploy/compose.yaml", "      FBX_LISTEN: 127.0.0.1:8080\n",
                                                                 "      FBX_LISTEN: 127.0.0.1:8080\n      FBX_LEASE_MS: \"5000\"\n"),
-                   "stack", {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.yaml"]}))
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.yaml"]}))
         check("a_pass_through_setting_host_env_does_not_set_is_not_new",
               auto(repo, base, tmp, "pass-through", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_LISTEN: 127.0.0.1:8080\n",
                                                                   "      FBX_LISTEN: 127.0.0.1:8080\n      FBX_LEASE_MS:\n"),
-                   "stack", {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot.yaml"]}))
         check("a_setting_under_a_condition_the_standing_settings_do_not_meet_is_not_new",
               auto_notes(repo, base, tmp, "conditional", lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", HOST_ENV_ANCHOR,
                                                                          HOST_ENV_ANCHOR + "      {% if order_cap is defined %}FBX_ORDER_CAP={{ order_cap }}\n      {% endif %}\n"),
@@ -342,7 +344,7 @@ def main():
                    ["edited-migration:crates/fbx-io/migrations/V23__archive_breach_latch.sql"], exact=True))
         check("a_stack_unit_change_answers_auto_with_a_note",
               auto(repo, base, tmp, "unit", stack_unit, "stack",
-                   {"expected_changed_tasks": [UNIT_TASK, "Restart the stack"], "expected_changed_files": ["fbx-pilot.service"]}, notes=("stack-unit",)))
+                   {"expected_changed_tasks": [*ALWAYS, UNIT_TASK], "expected_changed_files": ["fbx-pilot.service"]}, notes=("stack-unit",)))
         check("an_sshd_change_answers_auto_with_a_note",
               auto_notes(repo, base, tmp, "sshd", lambda r: edit(r, "deploy/aws/ansible/pilot-common.yml", "      PermitRootLogin no\n",
                                                                  "      PermitRootLogin no\n      MaxAuthTries 3\n"), ["sshd"]))
@@ -411,14 +413,14 @@ def main():
                    ["sign-up", "protected-line:sign-up"], exact=True))
         check("a_neighbouring_key_added_beside_protected_ones_is_not_a_stop",
               auto(repo, base, tmp, "neighbour", lambda r: edit(r, "deploy/aws/pilot-play.sh", "session_lifespan, account_open_max", "session_lifespan, auto_probe, account_open_max"),
-                   "stack", {"expected_changed_tasks": []}))
+                   "stack", {}))
         check("a_kratos_template_change_lists_the_kratos_task_and_its_restart",
               auto(repo, base, tmp, "kratos-template", lambda r: append(r, "deploy/kratos/identity.schema.json", "\n"), "stack",
-                   {"expected_changed_tasks": ["Kratos's identity schema and mail templates", "Restart Kratos"]}))
+                   {"expected_changed_tasks": [*ALWAYS, "Kratos's identity schema and mail templates", "Restart Kratos"]}))
         check("whitespace_around_a_protected_value_is_not_a_stop",
               auto(repo, base, tmp, "whitespace", lambda r: edit(r, "deploy/aws/compose.pilot-identity.yaml", "FBX_OPEN_REGISTRATION: ${FBX_OPEN_REGISTRATION:-false}",
                                                                 "FBX_OPEN_REGISTRATION:   ${FBX_OPEN_REGISTRATION:-false}"),
-                   "stack", {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot-identity.yaml"]}))
+                   "stack", {"expected_changed_tasks": [*ALWAYS, "The stack's files"], "expected_changed_files": ["compose.pilot-identity.yaml"]}))
         check("a_backup_unit_change_answers_auto_with_a_host_commands_note",
               auto_notes(repo, base, tmp, "seal-unit", lambda r: edit(r, "deploy/aws/fbx-seal-secrets.service", "Description=The fbx pilot's sealed secrets copy",
                                                                       "Description=The fbx pilot's sealed secrets copy, renamed"),
@@ -460,7 +462,7 @@ def main():
               auto(repo, base, tmp, "page-live", crates, "stack", {"expected_changed_tasks": [*ALWAYS, PAGE_TASK]}, "--page-live"))
         check("a_live_page_release_and_a_reviewed_stop_go_together",
               auto(repo, base, tmp, "page-live-unit", stack_unit, "stack",
-                   {"expected_changed_tasks": [UNIT_TASK, PAGE_TASK, "Restart the stack"], "expected_changed_files": ["fbx-pilot.service"]},
+                   {"expected_changed_tasks": [*ALWAYS, UNIT_TASK, PAGE_TASK], "expected_changed_files": ["fbx-pilot.service"]},
                    "--page-live", notes=("stack-unit",)))
         check("reviewed_stops_are_noted_below_the_auto_line",
               auto_notes(repo, base, tmp, "reviewed-pair", unit_and_chrony, ["stack-unit", "chrony"]))
