@@ -60,7 +60,9 @@ pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
 const TRADES_SQL: &str = "SELECT seq, line FROM journal WHERE kind = 'outcome' \
     AND seq <= $1 AND (line::jsonb -> 'body' ->> 'result') = 'clear' \
     ORDER BY seq DESC LIMIT $2";
-/// One chunk of the public candles read: the newest fills at or before an upper sequence, each
+/// One chunk of the public candles read.
+///
+/// It takes the newest fills at or before an upper sequence, each
 /// fill's own outcome, and for each distinct clear that outcome's time, price and volume, with
 /// the chunk's fill count and lowest fill. Fills exist only where a batch traded, so the read
 /// walks `journal_kind_seq` over fills and never over the many outcomes that cleared nothing.
@@ -8529,7 +8531,7 @@ async fn candle_buckets(
         let Some(low) = low.filter(|_| fills >= CANDLE_CHUNK_FILLS) else {
             return Ok((buckets, false));
         };
-        if chunk + 1 == CANDLE_CHUNKS_MAX {
+        if chunk.saturating_add(1) == CANDLE_CHUNKS_MAX {
             buckets.pop();
             return Ok((buckets, true));
         }
