@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use fbx_core::engine::{
     Answer, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest, Reject, Reply,
 };
-use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
+use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Custody, CustodyBalance,
     CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, Position, ProofAttempt,
