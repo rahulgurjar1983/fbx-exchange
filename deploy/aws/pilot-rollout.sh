@@ -730,6 +730,7 @@ stop_watcher() {
 }
 pin() {
   local commit="$1" input_sha="$2" line pinned_commit pinned_sha other
+  if has all live-closing; then refuse "rollout $id closed after W8 passed; start a new rollout id"; fi
   line="$(grep -m1 -F '"event":"pinned"' "$record" || true)"
   if [ -z "$line" ]; then
     [ -n "$input_sha" ] || return 0
@@ -1373,10 +1374,21 @@ w1_with_retry() {
   rm -f "$out"
   return "$rc"
 }
+close_live() {
+  local answer
+  note all live-closing || return 1
+  if answer="$(on_host sudo -n bash -s -- drop "rollout-$id" < "$here/rollout/host/lock.sh")"; then
+    case "$answer" in
+      "LOCK dropped rollout-$id"$'\n'DONE | 'LOCK none'$'\n'DONE) note all live-closed; return ;;
+    esac
+  fi
+  echo "all: could not confirm that the host lock was dropped as rollout-$id" >&2
+}
 all_stopped() {
   local rc=$?
   if [ -n "${beside:-}" ]; then kill "$beside" 2>/dev/null || true; fi
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8 && ! done_ok W8R; then stop_watcher; fi
+  if [ "$rc" != 0 ] && [ -n "${FBX_PILOT_RELEASE:-}" ] && done_ok W8 && ! done_ok U12; then close_live || true; fi
 }
 before_play=" U1 U2 U3 W1 U4 U6 C2 "
 not_declined() {
@@ -1480,7 +1492,13 @@ all() {
       continue
     fi
     if [ "$rc" != 0 ]; then
-      if [ -n "$said" ]; then declined "$s" "$rc" "$said"; else echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2; fi
+      if [ -n "$said" ]; then
+        declined "$s" "$rc" "$said"
+      elif [ -n "${FBX_PILOT_RELEASE:-}" ] && done_ok W8; then
+        echo "STOP $s: exit $rc; the journal $record shows where; closing the live rollout" >&2
+      else
+        echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
+      fi
       exit "$rc"
     fi
   done
