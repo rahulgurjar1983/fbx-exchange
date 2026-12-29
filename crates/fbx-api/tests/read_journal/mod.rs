@@ -270,6 +270,15 @@ async fn every_read_stays_bounded_on_a_large_journal() {
     let journal = connect(&parts.journal_admin).await;
     let s = start(parts, &journal).await;
     let key = s.key(A, Scope::Read, &[]).await;
+    let paired: i64 = journal
+        .query_one(
+            "SELECT count(*) FROM journal WHERE kind = 'fill' AND (line::jsonb ->> 'account') = $1",
+            &[&format!("{:032x}", A.get())],
+        )
+        .await
+        .expect("count the fixture's paired fills")
+        .get(0);
+    let not_counted = format!("0.{paired:06}");
     let mut problems = Vec::new();
     let mut seen: Vec<Value> = Vec::new();
 
@@ -320,7 +329,7 @@ async fn every_read_stays_bounded_on_a_large_journal() {
                 if nonempty != "-" && body[nonempty].as_array().is_none_or(Vec::is_empty) {
                     problems.push(format!("GET {target} returned no {nonempty}: {body}"));
                 }
-                if path == "/v1/leaderboard/me" && body["not_counted"] != "0.000100" {
+                if path == "/v1/leaderboard/me" && body["not_counted"] != not_counted.as_str() {
                     problems.push(format!(
                         "GET {target} did not exclude the paired fills: {body}"
                     ));
