@@ -276,6 +276,10 @@ real = fake / "real-rollout.json"
 if name == "pilot-rollout" and real.exists():
     j = json.loads(real.read_text())
     sys.exit(subprocess.run(["bash", j["script"], args[0], "all", j["commit"], j["input"], *args[4:]], env=j["env"], cwd=j["root"], check=False).returncode)
+if name == "pilot-rollout" and (fake / "rollout-journal").exists():
+    record = Path(os.environ["FBX_PILOT_CONFIG"]) / f"pilot-rollout-{args[0]}.jsonl"
+    record.write_text("".join(json.dumps({"rollout": args[0], **row}, separators=(",", ":")) + "\\n"
+                              for row in json.loads((fake / "rollout-journal").read_text())))
 if name == "pilot-rollout" and (fake / "pilot-rollout-kill-tee").exists():
     log = os.path.join(os.environ["FBX_DEPLOY_LOGS"], args[0] + ".log")
     for d in os.listdir("/proc"):
@@ -968,6 +972,48 @@ def a_failure_after_the_play_still_opens_a_blocking_halt(tmp):
         issues = f.open_issues()
         if rc != 1 or len(issues) != 1 or not issues[0]["title"].startswith("deploy-halt (failed)") or [d[1] for d in deployment_states(f)] != [["in_progress", "failure"]]:
             problems.append(f"{label}: a DECLINED line that is not the last word of a stop before the play should be a failure with a blocking halt: {rc} {issues} {deployment_states(f)} {out[-300:]}")
+    return problems
+
+
+def a_live_stack_with_a_failed_smoke_is_the_next_releases_base(tmp):
+    problems = []
+    r = Rig(tmp / "failed-smoke")
+    r.deployed(r.release)
+    live = r.to
+    r.touch("pilot-rollout-out", "PASS W8: serving\nSTOP U9: exit 1; the journal shows where\n")
+    r.touch("pilot-rollout-rc", "1")
+    journal = [
+        {"step": "W8", "event": "end", "exit": 0},
+        {"step": "U9", "event": "end", "exit": 1},
+    ]
+    r.touch("rollout-journal", json.dumps(journal + [{"step": "all", "event": "live-closed"}]))
+    rc, out = r.go()
+    deps = deployment_states(r)
+    issues = r.open_issues()
+    if rc != 1 or len(deps) != 2 or deps[-1][:2] != (live, ["in_progress", "success"]) or not deps[-1][2][-1].startswith("stack "):
+        problems.append(f"failed U9 should fail the run and still record that the new stack is live: exit {rc}, deployment states {[d[1] for d in deps]}")
+    if len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"] or any(
+            part not in issues[0]["body"] for part in (f"commit: {live}", "failing step: U9", "(exit 1)")):
+        problems.append(f"failed U9 should open one deploy-plan notice with the live commit, failing step and exit: {[i['labels'] for i in issues]}")
+    goes_on(r)
+    (r.fake / "rollout-journal").unlink()
+    later = r.advance()
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    if rc != 0 or len(calls) != 2 or calls[-1]["input"]["from"] != live or calls[-1]["argv"][2] != later:
+        problems.append(f"the next head should deploy from the live commit with the smoke issue still open: exit {rc}, {len(calls)} rollout calls")
+
+    held = Rig(tmp / "failed-smoke-lock-unconfirmed")
+    held.deployed(held.release)
+    held.touch("pilot-rollout-out", "PASS W8: serving\nSTOP U9: exit 1; the journal shows where\n")
+    held.touch("pilot-rollout-rc", "1")
+    held.touch("rollout-journal", json.dumps(journal))
+    rc, out = held.go()
+    issues = held.open_issues()
+    deps = deployment_states(held)
+    if rc != 1 or len(deps) != 2 or deps[-1][:2] != (held.to, ["in_progress", "success"]) or len(issues) != 1 \
+            or issues[0]["labels"] != ["deploy-halt"] or "host lock" not in issues[0]["body"]:
+        problems.append(f"without a confirmed lock drop, record the live stack and halt on the host lock: exit {rc}, states {[d[1] for d in deps]}")
     return problems
 
 
@@ -2218,7 +2264,8 @@ CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_i
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
-         a_failure_after_the_play_still_opens_a_blocking_halt, a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
+         a_failure_after_the_play_still_opens_a_blocking_halt, a_live_stack_with_a_failed_smoke_is_the_next_releases_base,
+         a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_w1_is_retried_by_the_next_run,
          the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, refusals_fail_hard, bootstrap_needs_the_host,
@@ -2249,7 +2296,8 @@ def main():
           f"halts on a newest deployment left failed, errored or in progress with no halt issue for its rollout, and goes on once a person closed it; asks once for the late reading of the last stack rollout and notes a restart, a failed snapshot or the third unread answer in a row in one issue that is no halt, never holding a release for it; finds the stack release across pages and never falls back once deployments exist; "
           f"refuses a release main never held; deploys the newest green commit when main's head is not ready, prints WAIT for pending evidence and a running or newly started snapshot run while it sends the images ahead, ends 1 with no halt on failed CI evidence, starts one second upgrade check after a red one and names a second red one in a deploy-plan issue, never deploying, notes a red then green one in the payload, names a check not started in an hour, and is not stopped at W8 by a later merge's check; "
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
-          f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "
+          f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head; a failed W8 still halts; "
+          f"after W8 passes and the lock drops, records the live stack for the next release and opens a non-blocking notice while the failed smoke still fails its run; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
           f"deploy-pilot.yml runs only for main with no accept input; and unit, chrony and sign-up setting changes deploy with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 

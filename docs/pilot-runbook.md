@@ -1060,10 +1060,17 @@ The Actions log shows no text from any tool: only `<step> PASS`, `<step> FAIL`, 
 The full log stays on the deploy runner in `~/.local/state/fbx-deploy/<id>.log`, mode 600 in a
 directory of mode 700.
 
-Any failure records the deployment as failed. It also opens a
-`deploy-halt` issue. That issue carries the rollout id, the failing step, a reason code, the run link
-and the log path, and no output of any tool. Nothing retries or rolls back. The issue blocks every
-later deploy until a person closes it.
+If W8 passed and a later check fails, the automatic rollout closes its id and drops its own host
+lock. The deployment gets a `success` status with description `stack <rollout id>` to record the
+commit the pilot runs. The workflow fails and opens a `deploy-plan` issue with the failing step and
+exit. Later releases use that commit as their starting point while the issue is open. If the lock
+drop cannot be confirmed, the deployment still records the live commit and a `deploy-halt` issue
+asks a person to check the lock.
+
+Other failures record a failed deployment and open a `deploy-halt` issue, which blocks later
+deploys until a person closes it. Both kinds of issue carry the rollout id, the failing step, a
+reason code, the run link and the log path. The runner leaves tool output in the log and performs
+no automatic rollback.
 
 A decline is not a failure. The steps before the play are the ones `all` runs before W8: U1, U2,
 U3, W1, U4, U6 and C2. W8 runs the play. When `all` stops at one of them, it drops its own
@@ -1085,8 +1092,8 @@ the commit or the input. Some of those U1 refusals no retry can fix, such as a r
 without the readers or a capability marker it needs, or an input whose tasks do not match the diff.
 They are retried under the back-off below with only the non-blocking notice, by design: the fix is a
 new head, and a new head starts with no back-off.
-A stop at or after W8 keeps the lock, as before, and so does a stop at U6 or C2 once W8
-has begun in that rollout's record, as when a resume follows a failed W8. When the rollout's last step line is that
+A failed W8 keeps the lock, as does a stop at U6 or C2 when resuming a rollout whose W8 failed.
+When the rollout's last step line is that
 `DECLINED` line, right after the `STOP` of the same step, `auto-deploy.sh` records the deployment
 `inactive`. The description is `declined <id> at <step>: <code>`, where the code is
 `stale-before-record` or `refused`; no tool text
@@ -1138,7 +1145,8 @@ issues. A `deploy-halt` for a failure blocks releases until a person closes it.
 Two recorded gaps: a pull request that restores a BLOCKING change already on main fails the CI
 step on its own diff; a first page-only release with no stack record strands the baseline.
 
-After a person recovers the host by hand, record what it runs, then close the issue:
+After a person recovers the host by hand, record what it runs if the deployment has no status for
+the live release, then close the issue:
 
 ```
 gh api -X POST "repos/{owner}/{repo}/deployments/<id>/statuses" -f state=success -f environment=pilot -f description="stack <rollout id>"
@@ -1185,9 +1193,10 @@ It takes the host lock `/opt/fbx/release.lock` first. A full rollout takes the s
 `rollout-<rollout id>` at U1, holds it again at each step that changes the host (U3, U4, U6, W8,
 U9) and drops it at U12. `W8 <commit>` without an input file takes it before the play and drops it
 when it passes. So a page release refuses while a rollout is open, a second rollout refuses while
-the first is open, and a rollout refuses while a page release runs. A failed step keeps the lock,
-and so does a page release whose rollback did not prove (exit 2). U1 takes the lock only after its
-own checks pass. When a W8 failed and the stack was recovered by hand, the later rollout cannot pass
+the first is open, and a rollout refuses while a page release runs. A failed W8, a manual rollout
+that stops after W8, and a page release whose rollback did not prove (exit 2) keep the lock.
+An automatic rollout that fails after W8 passed drops its lock and requires a new rollout id.
+U1 takes the lock only after its own checks pass. When a W8 failed and the stack was recovered by hand, the later rollout cannot pass
 U1 while the failed rollout's lock is held: drop that lock first, then run the later rollout, and
 close the failed one as superseded after it. Drop a lock only when no rollout or page release is
 running. Read the owner first, then drop exactly that owner:

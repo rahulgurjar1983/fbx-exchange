@@ -1,5 +1,7 @@
 # fbx-exchange
 
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the copyright notice.
+
 ## Purpose
 
 A frequent batch auction exchange. Orders collect in a batch and clear together at one price on a

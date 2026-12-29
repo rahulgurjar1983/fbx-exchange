@@ -259,6 +259,12 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
   U3, W1 and U4, and must have passed before U6.
 - **After the release.** `late` reads the host 70 minutes or more after the restart: no restart, the new process's own
   snapshot, no failed one. A finding opens or updates one `deploy-plan` issue. Nothing waits for it.
+- **A failed check after W8.** Once W8 records a pass, that commit is the running release. If a later step fails,
+  the automatic rollout closes its id and drops its own host lock. The deployment records the running stack
+  commit, while the run fails and opens a `deploy-plan` issue with the step and exit. The next release uses that
+  commit as its starting point. If the lock drop cannot be confirmed, a `deploy-halt` issue names the lock.
+  A failed W8 still halts. `python3 -I check/pilot_rollout_selftest.py` checks the lock and
+  `python3 -I check/auto_deploy_selftest.py` checks the record, notice and next release.
 - **Main may move.** A commit once chosen is deployed. While main's head still runs its checks, the newest older
   commit whose evidence is green goes first.
 - **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.

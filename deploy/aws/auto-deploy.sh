@@ -694,15 +694,31 @@ case "$log_failed:$kind:$rc" in
   *:page:*) reason="page-failed" ;;
   *) reason="rollout-failed" ;;
 esac
-status failure "failed $id ($reason)" || say "could not record the failure status of deployment $dep"
-title="deploy-halt (failed): $kind rollout exited $rc at $failed_step [rollout $id]"
-[ "$reason" != page-lock-held ] || title="deploy-halt (failed, a person now): page rollout left the host lock held [rollout $id]"
-halt "$title" "rollout: $id ($kind)
+rollout_record="$config/pilot-rollout-$id.jsonl"
+failure="rollout: $id ($kind)
 commit: $to (from $from)
 failing step: $failed_step
 reason: $reason (exit $rc)
 run: $run_url
-log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)
+log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)"
+if [ "$kind" = stack ] && grep -qsE '"step":"W8","event":"end",.*"exit":0\}' "$rollout_record"; then
+  if grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
+    status success "stack $id"
+    decline_notice "deploy-plan: stack rollout $id is live with a health finding" "$failure
+
+W8 passed, the pilot runs $to, and the rollout released its host lock. The run failed at $failed_step. Nothing waits on this issue."
+  else
+    halt "deploy-halt (lock unconfirmed): stack rollout $id is live [rollout $id]" "$failure
+
+W8 passed and the pilot runs $to. The rollout could not confirm that it released its host lock. Check the host lock before closing this issue."
+    status success "stack $id"
+  fi
+  stop "stack rollout $id is live but exited $rc at $failed_step ($reason)"
+fi
+status failure "failed $id ($reason)" || say "could not record the failure status of deployment $dep"
+title="deploy-halt (failed): $kind rollout exited $rc at $failed_step [rollout $id]"
+[ "$reason" != page-lock-held ] || title="deploy-halt (failed, a person now): page rollout left the host lock held [rollout $id]"
+halt "$title" "$failure
 
 Nothing was rolled back; the host is as the step left it. Every automatic deploy waits until a person closes this issue."
 stop "$kind rollout $id exited $rc at $failed_step ($reason)"

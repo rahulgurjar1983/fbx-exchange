@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 AWS = ROOT / "deploy" / "aws"
@@ -5522,22 +5523,22 @@ state = {"next": 0, "orders": {}}
 class C:
     def __init__(self, base, jar=None):
         self.base, self.jar = base, jar
-    def call(self, method, path, body=None, extra=None):
+    def call(self, method, path, body=None, extra=None, *, timeout=30):
         if path == "/v1/feedback":
             note("feedback")
             return tuple(plan.get("feedback", [200, {"received": True}]))
-        return (404, {"code": "not_found"})
+        return self.ready(method, path, body, extra)
     def ready(self, method, path, body=None, extra=None, tries=None, wait=None):
         if path == "/v1/markets":
             note("markets")
-            return (200, plan.get("markets", {"reference": {"price": "105100.00"}, "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"}, "lot": "0.0001"}))
+            return (200, plan.get("markets", {"reference": {"price": "105100.00"}, "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"}, "lot": "0.0001", "seal_interval_ms": 500}))
         if path == "/v1/session":
             return (200, {"account": self.jar or "a", "csrf": "csrf", "opened": {"gen": "g", "seq": 1}})
         if path.startswith("/v1/history"):
             note("history")
             n = state["orders"].get(self.jar)
             filled = n is not None and not plan.get("no_fill")
-            return (200, {"entries": [{"kind": "fill", "body": {"order": n}}] if filled else []})
+            return (200, {"entries": [{"kind": "fill", "body": {"order": n, "lots": 1, "price": 10510000}}] if filled else []})
         return (404, {"code": "not_found"})
 def ssh(cmd, **kw):
     note("ssh " + cmd)
@@ -5652,7 +5653,7 @@ def roll_a_smoke_with_a_part_left_out_is_counted_until_one_runs_whole(rig):
 ROLLOUT_SMOKE_MARKET = {"market": "BTC/USDT", "tick": "0.01", "lot": "0.0001",
                         "reference": {"price": "105100.00", "time": "2026-12-04T03:14:07.250000Z"},
                         "collar_percent": "10", "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"},
-                        "generation": "3d3c734b3f46c707dd2fe9226d1e3cfc", "faucet": True, "sign_up": "invited"}
+                        "generation": "3d3c734b3f46c707dd2fe9226d1e3cfc", "faucet": True, "sign_up": "invited", "seal_interval_ms": 500}
 ROLLOUT_SMOKE_RUN = "20261210t010203z-0123abcd"
 ROLLOUT_SMOKE_A = f"smoke-{ROLLOUT_SMOKE_RUN}-a@pilot.fbatchex.com"
 ROLLOUT_SMOKE_B = f"smoke-{ROLLOUT_SMOKE_RUN}-b@pilot.fbatchex.com"
@@ -5660,7 +5661,7 @@ ROLLOUT_SMOKE_ORIGIN = "https://pilot.fbatchex.com"
 
 
 def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
-    number, name = "R.61", "the_smoke_claims_the_faucet_from_both_accounts_places_a_resting_sell_and_a_crossing_buy_reads_both_fills_cancels_what_is_left_and_removes_both_identities"
+    number, name = "R.61", "both_smoke_accounts_prove_their_own_fill_even_when_resting_orders_take_one_side"
     problems = []
     sys.path.insert(0, str(ROOT / "check"))
     try:
@@ -5680,8 +5681,28 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             self.order_reply = scenario.get("order_reply")
             self.cancel_reply = scenario.get("cancel_reply")
             self.fill_sides = scenario.get("fill_sides", ("sell", "buy"))
+            self.liquid_side = scenario.get("liquid_side")
+            self.fill_price = scenario.get("fill_price", 10510000)
             self.calls, self.registered, self.open_orders, self.fills = [], [], {}, {}
+            self.cancelling = set()
+            self.elapsed, self.sleeps = 0, []
             self.order_seq = 0
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.elapsed += seconds
+            if seconds >= self.market["seal_interval_ms"] / 1000:
+                for acct in self.cancelling:
+                    self.open_orders[acct] = []
+                self.cancelling.clear()
+                if self.liquid_side is None:
+                    self.cross()
+                else:
+                    for acct, orders in self.open_orders.items():
+                        for order in orders[:]:
+                            if order["side"] == self.liquid_side:
+                                orders.remove(order)
+                                self.fills.setdefault(acct, []).append(order["id"])
 
         def ticks(self, field):
             accepted = self.market.get("accepted") if isinstance(self.market, dict) else None
@@ -5706,11 +5727,12 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                 return (400, {"code": "body", "message": "body"})
             if (side == "sell" and price < self.ticks("sell_min")) or (side == "buy" and price > self.ticks("buy_max")):
                 return (409, {"code": "collar", "message": "collar"})
+            if account in self.cancelling:
+                return (409, {"code": "self_trade"})
             self.order_seq += 1
             order = {**body, "id": self.order_seq, "account": account}
             self.orders.append(order)
             self.open_orders.setdefault(account, []).append(order)
-            self.cross()
             return (200, {"reply": "accepted", "order": order["id"]})
 
         def cross(self):
@@ -5762,6 +5784,9 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             if path == "/v1/markets":
                 h.calls.append({"method": "GET", "path": path})
                 return self.send(200, h.market)
+            if path == "/v1/orders/open":
+                acct = self.account()
+                return self.send(200, {"orders": h.open_orders.get(acct, [])}) if acct else self.refuse(401, "session")
             if path == "/v1/history":
                 s = self.session()
                 if s is None:
@@ -5769,7 +5794,7 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                 acct = h.identities[s["email"]]["account"]
                 h.calls.append({"method": "GET", "path": path, "account": acct, "query": query})
                 entries = [{"position": {"gen": pss.GENERATION, "seq": n + 1}, "time": "2026-12-04T03:14:07Z",
-                            "kind": "fill", "body": {"order": order, "lots": 1, "price": 0, "fee": 0}}
+                            "kind": "fill", "body": {"order": order, "lots": 1, "price": h.fill_price, "fee": 0}}
                            for n, order in enumerate(h.fills.get(acct, []))]
                 return self.send(200, {"entries": entries, "next": None, "watermark": {"gen": pss.GENERATION, "seq": 1},
                                        "generation": pss.GENERATION})
@@ -5828,6 +5853,9 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                 if reply is not None:
                     return self.send(*reply)
                 cancelled = [o["id"] for o in h.open_orders.get(acct, [])]
+                if h.liquid_side and cancelled:
+                    h.cancelling.add(acct)
+                    return self.send(200, {"cancelled": [], "queued": cancelled})
                 h.open_orders[acct] = []
                 return self.send(200, {"cancelled": cancelled, "queued": []})
             return super().do_DELETE()
@@ -5880,15 +5908,15 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                 text = text.replace(old, new)
             fast.write_text(text)
             real_init, real_budget, real_step, real_pilot, real_run_id, real_fill = k.Client.__init__, k.BUDGET, k.step_after, ps.Pilot, ps.run_id, ps.FILL_WAIT_S
-            old_argv, said = sys.argv, io.StringIO()
+            old_argv, real_time, said = sys.argv, smoke.time, io.StringIO()
             try:
                 k.BUDGET = fast
                 k.step_after = lambda after: int(after) + 1
                 k.Client.__init__ = lambda self, base, jar=None: real_init(self, base.replace(ROLLOUT_SMOKE_ORIGIN, origin), jar)
                 ps.Pilot = lambda origin_arg, config_arg: pilot
                 ps.run_id = lambda: ROLLOUT_SMOKE_RUN
-                if fill_wait is not None:
-                    ps.FILL_WAIT_S = fill_wait
+                smoke.time = SimpleNamespace(monotonic=lambda: host.elapsed, sleep=host.sleep, strftime=time.strftime, gmtime=time.gmtime)
+                ps.FILL_WAIT_S = fill_wait if fill_wait is not None else 6
                 sys.argv = ["pilot_rollout_smoke.py", ROLLOUT_SMOKE_ORIGIN, mode]
                 with contextlib.redirect_stdout(said):
                     try:
@@ -5898,6 +5926,7 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                         code = exit_.code if isinstance(exit_.code, int) else 1
             finally:
                 k.Client.__init__, k.BUDGET, k.step_after, ps.Pilot, ps.run_id, ps.FILL_WAIT_S = real_init, real_budget, real_step, real_pilot, real_run_id, real_fill
+                smoke.time = real_time
                 sys.argv = old_argv
         return code, said.getvalue(), host, pilot
 
@@ -5950,6 +5979,19 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
         if any(host.open_orders.get(acct) for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)) or any(len(host.fills.get(acct, [])) != 1 for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)):
             problems.append(f"{mode}: both orders should fill and leave nothing open: fills {host.fills}, open {host.open_orders}")
 
+    for liquid_side, interval in (("sell", 500), ("buy", 750)):
+        code, said, host, pilot = run_case("open", liquid_side=liquid_side, market={**ROLLOUT_SMOKE_MARKET, "seal_interval_ms": interval})
+        if code != 0 or "PASS both accounts read their fills (2 of 2)" not in said or not cleaned_both(host, pilot):
+            summary = [line.split("] ", 1)[-1] for line in said.splitlines() if "accounts read their fills" in line or "RESULT" in line]
+            problems.append(f"resting liquidity fills only the {liquid_side}: expected both accounts to pass, got exit {code} {summary}")
+        if not host.sleeps or any(wait > interval / 1000 for wait in host.sleeps):
+            problems.append(f"{liquid_side} liquidity: the fill wait exceeded the {interval} ms batch clock: {host.sleeps}")
+        if any(host.open_orders.values()):
+            problems.append(f"{liquid_side} liquidity: the smoke left open orders")
+    code, said, host, pilot = run_case("open", fill_price=11561001)
+    if code != 1 or "RESULT FAIL" not in said or not cleaned_both(host, pilot):
+        problems.append("a fill above the collar must fail the smoke and still clean up")
+
     full = lambda code: (429, {"code": code, "message": "try again tomorrow"})
     cases = (
         ("faucet paused for the day", "invited", {"faucet_reply": full("faucet_paused")}, 0, "NOT EXERCISED faucet: 429 faucet_paused"),
@@ -5979,9 +6021,11 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             if len([c for c in host.calls if c["path"] == "/v1/faucet"]) != 2:
                 problems.append(f"{what}: both faucet claims should happen before an order refusal")
 
-    code, said, host, pilot = run_case("invited", fill_sides=(), fill_wait=0)
+    code, said, host, pilot = run_case("invited", fill_sides=(), fill_wait=0.75)
     if code != 1 or "NOT EXERCISED" in said or "RESULT FAIL" not in said or not cleaned_both(host, pilot):
         problems.append(f"no fill: the smoke should fail and still clean up both identities: {code} {said[-300:]}")
+    if host.elapsed > 0.75 or any(host.open_orders.values()):
+        problems.append(f"no fill: the wait ran for {host.elapsed} s or the smoke left open orders")
     code, said, host, pilot = run_case("invited", market={"reference": None, "accepted": None})
     if code != 1 or "NOT EXERCISED" in said or "RESULT FAIL" not in said or not cleaned_both(host, pilot):
         problems.append(f"no reference: the smoke should fail before an order and still clean up both identities: {code} {said[-300:]}")
@@ -7181,6 +7225,24 @@ def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     check("G.20", "a_stop_at_or_after_the_play_keeps_the_lock", problems)
 
 
+def a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock(rig):
+    problems = []
+    r = lock_rig(rig, "failed-automatic-smoke")
+    r.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    (r.fake / "smoke-rc").write_text("1\n")
+    rc, out, err = r.go()
+    events = r.steps()
+    if rc != 1 or ("W8", "end", 0) not in events or ("U9", "end", 1) not in events or r.began("r", "U10"):
+        problems.append(f"the automatic rollout should pass W8 and stop at the failing smoke: exit {rc}, steps {events[-4:]} {(out + err)[-300:]}")
+    if held_by(r) is not None or r.hostscript_args("lock")[-1:] != ["drop rollout-r"] or ("all", "live-closed", None) not in events:
+        problems.append(f"failed U9 should close the rollout and drop its own lock after W8 passed: lock owner {held_by(r)}, steps {events[-3:]}")
+    for step in ("all", "U9", "U12"):
+        rc, out, err = r.go(step=step)
+        if rc == 0 or "start a new rollout id" not in err or r.ssh_names():
+            problems.append(f"{step} should refuse the closed rollout id before calling the host: exit {rc}, host calls {r.ssh_names()}")
+    check("G.24", "a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock", problems)
+
+
 def older_page_on_host(r):
     r.git("checkout", "-q", "-b", "side")
     (r.root / "side").write_text("x\n")
@@ -7641,7 +7703,8 @@ def main():
                 roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
                 roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted,
                 a_stop_before_the_play_releases_the_rollouts_own_lock, a_stop_before_the_play_never_releases_another_rollouts_lock,
-                a_stop_at_or_after_the_play_keeps_the_lock, a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
+                a_stop_at_or_after_the_play_keeps_the_lock, a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock,
+                a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
                 a_kill_during_the_decline_leaves_an_id_that_cannot_resume, a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id)
     for test in serial:
         run_one(test)

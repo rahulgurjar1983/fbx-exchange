@@ -4,6 +4,7 @@ description = "The FBX operator's command line: builds a signed pilot record, sh
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

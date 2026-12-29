@@ -28,6 +28,8 @@
 <p>Deposits and withdrawals are not available to pilot testers. Feedback: use Send feedback in the page&#x27;s Account view, or <code>POST /v1/feedback</code>.</p>
 
 <h2 id="start">Start here</h2>
+<h3>Cross-origin requests (CORS)</h3>
+<p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
 <h3>Get an API key</h3>
 <ol>
 <li>Open the exchange page and sign up with an email, a password and the code we email you.</li>

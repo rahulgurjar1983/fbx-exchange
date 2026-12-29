@@ -108,9 +108,9 @@ def claim_faucet(origin, users):
         need(status == 200 and isinstance(answer, dict) and answer.get("reply") == "done", f"the faucet claim is done ({status})")
 
 
-def place(origin, signed, side, price):
+def place(origin, signed, side, price, client_id):
     status, answer = ps.session_write(signed, origin, "POST", "/v1/orders",
-                                      {"client_id": 1, "side": side, "price": price, "lots": 1, "tif": "gtc"})
+                                      {"client_id": client_id, "side": side, "price": price, "lots": 1, "tif": "gtc"})
     code = limited(status, answer)
     if code:
         say(f"NOT EXERCISED orders: {status} {code}")
@@ -120,17 +120,31 @@ def place(origin, signed, side, price):
     return answer["order"]
 
 
-def filled(origin, signed, order):
+def read_before(client, path, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {}
+    status, answer = client.call("GET", path, timeout=remaining)
+    return answer if status == 200 and isinstance(answer, dict) else {}
+
+
+def filled(origin, signed, order, sell_min, buy_max, deadline):
     v1 = k.Client(origin, signed.jar)
-    status, session = v1.ready("GET", "/v1/session")
-    opened = session.get("opened", {}) if status == 200 and isinstance(session, dict) else {}
-    status, history = v1.ready("GET", f"/v1/history?from_gen={opened.get('gen')}&from_seq={opened.get('seq')}")
-    entries = history.get("entries", []) if status == 200 and isinstance(history, dict) else []
-    return any(isinstance(e, dict) and e.get("kind") == "fill" and isinstance(e.get("body"), dict) and e["body"].get("order") == order
-               for e in entries)
+    opened = read_before(v1, "/v1/session", deadline).get("opened")
+    if not isinstance(opened, dict):
+        return False
+    history = read_before(v1, f"/v1/history?from_gen={opened.get('gen')}&from_seq={opened.get('seq')}", deadline)
+    for entry in history.get("entries", []):
+        body = entry.get("body") if isinstance(entry, dict) and entry.get("kind") == "fill" else None
+        if isinstance(body, dict) and body.get("order") == order:
+            price = body.get("price")
+            need(type(price) is int and sell_min <= price <= buy_max and body.get("lots") == 1,
+                 "the order filled one lot inside the accepted band")
+            return True
+    return False
 
 
-def trade(origin, users, seller, buyer):
+def trade_market(origin):
     status, market = k.Client(origin).ready("GET", "/v1/markets")
     need(status == 200 and isinstance(market, dict), f"/v1/markets answers ({status})")
     reference = market.get("reference")
@@ -140,19 +154,57 @@ def trade(origin, users, seller, buyer):
     buy_max = ticks_of(accepted.get("buy_max") if isinstance(accepted, dict) else None)
     need(price is not None and sell_min is not None and buy_max is not None and sell_min <= price <= buy_max,
          "the reference price is inside the accepted band")
-    orders = {seller: place(origin, users[seller], "sell", price), buyer: place(origin, users[buyer], "buy", price)}
-    deadline, seen = time.monotonic() + ps.FILL_WAIT_S, set()
-    while time.monotonic() < deadline and seen != set(orders):
-        for address, order in orders.items():
-            if address not in seen and filled(origin, users[address], order):
-                seen.add(address)
-        if seen != set(orders):
-            time.sleep(2)
-    need(seen == set(orders), f"both accounts read their fills ({len(seen)} of {len(orders)})")
-    for address in (seller, buyer):
-        status, answer = ps.session_write(users[address], origin, "DELETE", "/v1/orders")
-        need(status == 200 and isinstance(answer, dict) and isinstance(answer.get("cancelled"), list) and isinstance(answer.get("queued"), list),
-             f"the account cancels what is left ({status})")
+    interval = market.get("seal_interval_ms")
+    need(type(interval) is int and interval > 0, "the market reports its batch interval")
+    return price, sell_min, buy_max, interval / 1000
+
+
+def cancel_orders(origin, signed):
+    status, answer = ps.session_write(signed, origin, "DELETE", "/v1/orders")
+    need(status == 200 and isinstance(answer, dict) and isinstance(answer.get("cancelled"), list) and isinstance(answer.get("queued"), list),
+         f"the account cancels what is left ({status})")
+    return answer["queued"]
+
+
+def wait_for_clear(interval, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(interval, remaining))
+
+
+def trade(origin, users, seller, buyer):
+    deadline, seen = None, set()
+    for client_id, (sell, buy) in enumerate(((seller, buyer), (buyer, seller)), 1):
+        price, sell_min, buy_max, interval = trade_market(origin)
+        orders, queued = {}, []
+        try:
+            orders[sell] = place(origin, users[sell], "sell", price, client_id)
+            orders[buy] = place(origin, users[buy], "buy", price, client_id)
+            if deadline is None:
+                deadline = time.monotonic() + ps.FILL_WAIT_S
+            saw_one = False
+            while time.monotonic() < deadline:
+                for address, order in orders.items():
+                    if address not in seen and filled(origin, users[address], order, sell_min, buy_max, deadline):
+                        seen.add(address)
+                if len(seen) == len(users) or (client_id == 1 and saw_one):
+                    break
+                saw_one = bool(seen)
+                wait_for_clear(interval, deadline)
+        finally:
+            for address in orders:
+                if cancel_orders(origin, users[address]):
+                    queued.append(k.Client(origin, users[address].jar))
+        for client in queued:
+            while time.monotonic() < deadline:
+                if read_before(client, "/v1/orders/open", deadline).get("orders") == []:
+                    break
+                wait_for_clear(interval, deadline)
+            else:
+                need(False, "the queued cancel clears")
+        if len(seen) != 1 or client_id != 1 or time.monotonic() >= deadline:
+            break
+    need(len(seen) == len(users), f"both accounts read their fills ({len(seen)} of {len(users)})")
 
 
 def main():
