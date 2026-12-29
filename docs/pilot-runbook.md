@@ -956,12 +956,13 @@ deployment. Run `python3 -I check/upgrade_rehearsal.py --plants` to rehearse on 
 
 ### Automatic deploys: every merge to main deploys itself
 
-Every push to `main` runs the release checks and `upgrade-snapshots`, the rollback check
-(`check/upgrade_rehearsal.py --rollback`) from the pilot's live stack release to the merged commit.
-A merge, a green release CI run, a green `upgrade-snapshots` or `pilot-images` run on `main`, and the
-15-minute schedule each wake `.github/workflows/deploy-pilot.yml`. It runs
-`deploy/aws/auto-deploy.sh` on the runner labelled `fbx-deploy`, one run at a time. A run picks the
-newest eligible commit. The script:
+Every push to `main` runs the release checks and starts `upgrade-snapshots` on a GitHub-hosted
+runner. The snapshot job checks an upgrade from the pilot's live stack release to the merged commit
+and a rollback (`check/upgrade_rehearsal.py --rollback`). When `FBX_PILOT_IMAGES` is `hosted`, the push
+also starts `pilot-images`. A merge, a green release CI run, a green `upgrade-snapshots` or
+`pilot-images` run on `main`, and the 15-minute schedule each wake `.github/workflows/deploy-pilot.yml`.
+A manual run on `main` can also start it. It runs `deploy/aws/auto-deploy.sh` on the runner labelled
+`fbx-deploy`, one run at a time. A run picks the newest eligible commit. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt` (issues titled
   `deploy-halt (plan):` from before this rule are ignored, never closed or edited by the runner);
