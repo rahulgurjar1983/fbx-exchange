@@ -1,5 +1,8 @@
+import html
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,8 +13,9 @@ import browser as b
 
 SHOTS = Path("/shots")
 SIZES = {"desktop": {"width": 1280, "height": 800}, "phone": {"width": 390, "height": 844}}
-SERVED = (("/openapi.json", "application/json"), ("/llms.txt", "text/plain"), ("/docs/", "text/html"))
+SERVED = (("/openapi.json", "application/json"), ("/llms.txt", "text/plain"), ("/docs/", "text/html"), ("/docs/quickstart/", "text/html"))
 LINK = "API documentation"
+PILOT = "https://pilot.fbatchex.com"
 SAMPLE_ID = "0" * 31 + "1"
 OVERFLOW = "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
 
@@ -94,6 +98,30 @@ def live_shapes(run, desc):
     b.passed("the live answers carry the fields openapi.json requires: markets, a typed refusal, a placed limit buy, the open order and its cancel")
 
 
+def quickstart_runs(run):
+    ctx, page = run.context(viewport=SIZES["phone"])
+    page.goto("/docs/")
+    page.get_by_role("link", name="Python quickstart", exact=True).click()
+    b.heading(page, "Python quickstart")
+    over = page.evaluate(OVERFLOW)
+    if over > 0:
+        b.fail(f"the quickstart page scrolls sideways by {over} px on a phone")
+    found = re.findall(r'<pre class="code" id="first-order" tabindex="0">(.*?)</pre>', page.request.get("/docs/quickstart/").text(), re.S)
+    run.close(ctx)
+    if len(found) != 1 or found[0].count(PILOT) != 1:
+        b.fail(f"the quickstart page holds {len(found)} first-order scripts, or its script names the pilot's address not once")
+    status, answer = b.signed(run.seller, "DELETE", "/v1/orders")
+    if status != 200:
+        b.fail(f"the second account's cancel all answered {status}: {answer}")
+    ran = subprocess.run([sys.executable, "-I", "-c", html.unescape(found[0]).replace(PILOT, b.BASE)], capture_output=True, text=True, timeout=120,
+                         check=False, env={**os.environ, "FBX_KEY": run.seller["id"], "FBX_SECRET": run.seller["secret"]})
+    said = dict(line.split(":", 1) for line in ran.stdout.splitlines() if ":" in line)
+    if (ran.returncode or set(said) != {"faucet", "order", "history", "cancel"} or "'reply': 'accepted'" not in said["order"]
+            or "'order_accepted'" not in said["history"] or not re.search(r"'cancelled'|'already_filled'", said["cancel"])):
+        b.fail(f"the quickstart's script exited {ran.returncode} and said {ran.stdout[-1500:]} {ran.stderr[-1000:]}")
+    b.passed("the_docs_page_links_a_python_quickstart_whose_script_run_as_printed_with_a_trade_key_places_reads_and_cancels_an_order")
+
+
 def links(run, page):
     ctx, out = run.context()
     out.goto("/")
@@ -140,5 +168,6 @@ def checks(run, page):
     desc = served(run)
     described_routes_exist(run, desc)
     live_shapes(run, desc)
+    quickstart_runs(run)
     links(run, page)
     rendered(run, desc)

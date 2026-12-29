@@ -188,6 +188,22 @@ def llms_without(text):
     return plant
 
 
+def quickstart_without(text):
+    def plant(t, d):
+        if text not in t["quickstart"]:
+            fail(f"the planted break expects {text!r} in docs/quickstart/index.html")
+        t["quickstart"] = t["quickstart"].replace(text, "")
+    return plant
+
+
+def llms_stale_liquidity(t, d):
+    t["llms"] += "\nTrades need other testers.\n"
+
+
+def quickstart_stale_liquidity(t, d):
+    t["quickstart"] += "<p>Expect this while few people are testing.</p>\n"
+
+
 def llms_real_money(t, d):
     t["llms"] += "\nTrade with real money today.\n"
 
@@ -231,6 +247,10 @@ BREAKS = {
     "a signature in the docs that the scheme does not give": docs_signature,
     "the llms.txt link to the description removed": llms_without("(/openapi.json)"),
     "llms.txt that offers real money": llms_real_money,
+    "llms.txt that does not say the operator's bot quotes both sides on test funds": llms_without("The operator runs a bot that quotes both sides on test funds"),
+    "the quickstart that does not say the operator's bot quotes both sides on test funds": quickstart_without("The operator runs a bot that quotes both sides on test funds"),
+    "llms.txt that still says trades need other testers": llms_stale_liquidity,
+    "the quickstart that still says few people are testing": quickstart_stale_liquidity,
 }
 
 
