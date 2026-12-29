@@ -885,7 +885,7 @@ def logged(ctx, into=None):
         return page
 
     def sent(r):
-        if "/v1/" in r.url:
+        if "/v1/" in r.url and not r.url.endswith("/v1/page-error"):
             marks[id(r)] = [time.monotonic(), None, f"{r.method} {r.url.removeprefix(b.BASE)}", who(r), None]
             log.append(marks[id(r)])
 

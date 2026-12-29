@@ -12,7 +12,7 @@ mod restore4;
 mod snapshot;
 mod writer;
 
-pub use book::{Final, Resume, Settled};
+pub use book::{BookView, Final, RestingOrder, Resume, Settled};
 pub use error::{Reason, WriterError};
 pub use ledgers::{
     AttemptView, AuthorizationView, ChainReading, Cut, DepositState, DepositView, Disposed,

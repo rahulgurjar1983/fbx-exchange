@@ -516,9 +516,14 @@ def daily_places_follow_real_kratos_answers(project, env):
         fail(f"the day's counts were not read: {r.stderr[-500:]}")
     held = dict(line.split("=") for line in r.stdout.split())
     made = open_sign_ups_before_refusal()
-    want = {"registrations": made, "emails": made, "feedback": "1"}
+    r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", "-tA", "-c",
+                "SELECT count(*) FROM page_error WHERE identity IS NULL", check=False, timeout=120, files=OPEN_FILES)
+    if r.returncode != 0:
+        fail(f"the stored page errors were not counted: {r.stderr[-500:]}")
+    reported = int(r.stdout.strip())
+    want = {"registrations": made, "emails": made, "feedback": str(1 + reported)}
     if held != want:
-        fail(f"after {made} sign-ups answered by the real Kratos, one refused by the network limit and one signed-out and one signed-in feedback message, the day's places are {held}, not {want}")
+        fail(f"after {made} sign-ups answered by the real Kratos, one refused by the network limit and one signed-out and one signed-in feedback message and {reported} signed-out page errors (which share the feedback place), the day's places are {held}, not {want}")
     print("PASS: the_days_places_equal_the_registrations_the_real_kratos_answered_200_to_and_a_refused_sign_up_took_none", flush=True)
 
 
@@ -699,6 +704,11 @@ def main_check():
     open_page()
 
 
+def walk_check():
+    tools()
+    main_page(only="walk")
+
+
 def funds_check():
     tools()
     funds_page()
@@ -766,6 +776,8 @@ if __name__ == "__main__":
         main()
     elif sys.argv[1:] == ["main-check"]:
         main_check()
+    elif sys.argv[1:] == ["walk-check"]:
+        walk_check()
     elif sys.argv[1:] == ["funds-check"]:
         funds_check()
     elif sys.argv[1:] == ["password-check"]:
@@ -802,4 +814,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [walk-check | main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")

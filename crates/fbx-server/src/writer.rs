@@ -19,7 +19,7 @@ use fbx_journal::{
     SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason, UtcMicros,
 };
 
-use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
+use crate::book::{Admission, Book, BookView, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
@@ -177,7 +177,7 @@ pub struct Writer {
     store: SegmentStore,
     archiver: Archiver,
     chain: Chain,
-    book: Book,
+    book: Box<Book>,
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stop: Stop,
@@ -616,7 +616,7 @@ impl Writer {
             store,
             archiver,
             chain,
-            book,
+            book: Box::new(book),
             restored_from,
             passed_over,
             stop: Stop::running(),
@@ -1735,6 +1735,28 @@ impl Writer {
             account_open_max: self.account_open_max,
             ..self.book.markets()
         }
+    }
+
+    /// The resting book after the last public batch outcome (spec 1 rule 13): the newest
+    /// outcome whose record the bucket holds and which no unconfirmed outcome follows.
+    #[must_use]
+    pub fn public_book(&self) -> Option<BookView> {
+        let acknowledged = self
+            .archiver
+            .acknowledged()
+            .map_or(0, |checkpoint| checkpoint.position.seq());
+        let waiting = self
+            .book
+            .confirmed
+            .unconfirmed
+            .map_or(u64::MAX, |outcome| outcome.seq().saturating_sub(1));
+        let limit = acknowledged.min(waiting);
+        self.book
+            .views
+            .iter()
+            .rev()
+            .find(|view| view.outcome.seq() <= limit)
+            .cloned()
     }
 
     fn running(&self) -> Result<(), WriterError> {

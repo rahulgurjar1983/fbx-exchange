@@ -60,7 +60,9 @@ FULL_PATHS = [
     "crates/fbx-api/migrations/V99__next.sql", "crates/fbx-api/src/internal_tls.rs", "crates/fbx-api/src/retention.rs",
     "crates/fbx-budget/src/lib.rs", "new-top-level/file",
 ]
-CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
+CRATE_JOBS = ["check", "docker-smoke", "page-walk", "fuzz-smoke"]
+PARTS_SCRIPT = "check/pilot_deploy.sh"
+PART = re.compile(r"(?m)^part_([a-z]+)\(\) \{$")
 HOSTED_FILE = "hosted-suite.yml"
 HOSTED_RUNNER = "ubuntu-24.04"
 HOSTED_JOB_MINUTES = 360
@@ -487,12 +489,18 @@ def class_table_problems(jobs, root):
     found = []
     decided = set(jobs) - ALWAYS
     full = set(classes[ci_classes.FULL])
-    if decided != full:
-        found.append(f"{CLASS_TABLE}: class full runs {sorted(full)}, not every decided job of the workflow {sorted(decided)}")
+    placed = ci_classes.every(classes)
+    if decided != placed:
+        found.append(f"{CLASS_TABLE}: the classes name {sorted(placed)}, not every decided job of the workflow {sorted(decided)}")
+    if "mcp" in decided:
+        got, entry = ci_classes.classify("mcp/src/fbatchex_mcp.py", paths)
+        if classes[got] != ["mcp"]:
+            found.append(f"{CLASS_TABLE}: the MCP server is class {got!r} by the entry {entry!r}, which runs {classes[got]}, expected only the MCP job")
     for path in FULL_PATHS:
         got, entry = ci_classes.classify(path, paths)
-        if got != ci_classes.FULL:
-            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, not full")
+        missing = sorted(full - set(classes[got]))
+        if missing:
+            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing} of the full class")
     for path in CRATE_PATHS:
         got, entry = ci_classes.classify(path, paths)
         missing = sorted((set(CRATE_JOBS) & decided) - set(classes[got]))
@@ -501,8 +509,28 @@ def class_table_problems(jobs, root):
     return found
 
 
+def part_problems(jobs, name, root):
+    script = root / PARTS_SCRIPT
+    if not script.exists():
+        return []
+    runs = [(job_id, str(step.get("run", "")).strip()) for job_id, job in jobs.items() if isinstance(job, dict)
+            for step in job.get("steps") or [] if isinstance(step, dict) and "if" not in step]
+    found = []
+    part_jobs = {}
+    for part in PART.findall(script.read_text()):
+        owners = [job_id for job_id, run in runs if run == f"{PARTS_SCRIPT} {part}"]
+        if len(owners) != 1:
+            found.append(f"{name}: {len(owners)} steps run exactly `{PARTS_SCRIPT} {part}`, not one, so a part of the script is lost or runs twice")
+            continue
+        job_id = owners[0]
+        if job_id in part_jobs:
+            found.append(f"{name} job {job_id}: runs the {part_jobs[job_id]} and {part} parts of {PARTS_SCRIPT}; each part needs its own job")
+        part_jobs[job_id] = part
+    return found
+
+
 def pull_request_problems(jobs, name, root):
-    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root)
+    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root) + part_problems(jobs, name, root)
 
 
 def soft_problems(job, where):
@@ -888,7 +916,7 @@ def main():
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on {HOSTED_RUNNER!r} unless its workflow is one of {list(AUX_FILES)} ({AUX_RUNS_ON!r}, as on main until the journal fuzz has a durable store for its corpus and crash inputs) or one of {sorted(DEPLOY_FILES)} ({DEPLOY_LABEL!r} alone); every action is pinned by a 40-hex commit SHA and in the allow-list; each job has a time limit, no hosted job over {HOSTED_JOB_MINUTES} minutes and may not fail softly, each scheduled workflow has a schedule, a queue and least permissions, "
-        f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job, {len(FULL_PATHS)} paths full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
+        f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its classes naming every decided job, {len(FULL_PATHS)} paths running all of class full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {list(AUX_FILES)} run {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an action outside the allow-list, and every step, service and job image is pinned; "
         f"{IDENTITY_ONLY}, each on main behind its own switch; "

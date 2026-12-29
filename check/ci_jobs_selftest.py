@@ -413,7 +413,8 @@ full = ["check", "deploy-records"]
 "deploy/aws" = "deploy"
 """
 DEPLOYMENTS_READ = "    timeout-minutes: 50\n    permissions:\n      contents: read\n      deployments: read\n"
-TABLE_HELD = TABLE.replace('deploy = ["deploy-records"]', "deploy = []").replace("main = [", 'scheduled = ["deploy-records"]\nmain = [')
+TABLE_HELD = TABLE.replace('deploy = ["deploy-records"]', "deploy = []").replace("main = [", 'scheduled = ["deploy-records"]\nmain = [').replace('full = ["check", "deploy-records"]', 'full = ["check"]')
+TABLE_DEEP = TABLE.replace('full = ["check", "deploy-records"]', 'deep = ["deploy-records"]\nfull = ["check"]')
 GATED_HELD = GATED.replace("    timeout-minutes: 50\n", DEPLOYMENTS_READ)
 GATED_HELD_PLANTS = {
     "a gated job outside the scheduled class reading deployments": (GATED_HELD, TABLE),
@@ -433,6 +434,9 @@ TABLE_PLANTS = {
     "a class naming a job the workflow does not have": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "deploy-all"]').replace('full = ["check", "deploy-records"]', 'full = ["check", "deploy-records", "deploy-all"]'),
     "a full class not running a job another class runs": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "fuzz-smoke"]'),
     "a scheduled-only job that a path class also runs, so a pull request would run it": TABLE.replace("main = [", 'scheduled = ["deploy-records"]\nmain = ['),
+    "a job both full and deep": TABLE_DEEP.replace('full = ["check"]', 'full = ["check", "deploy-records"]'),
+    "a job in neither full nor deep, so no push and no nightly run is said to start it": TABLE_DEEP.replace('deep = ["deploy-records"]\n', ""),
+    "a deep job the workflow does not have": TABLE_DEEP.replace('deep = ["deploy-records"]', 'deep = ["deploy-records", "deploy-all"]'),
     "a path naming a class that does not exist": TABLE + '"fuzz" = "fuzzing"\n',
     "a glob in a path": TABLE + '"specs/*.md" = "docs"\n',
     "pathspec magic in a path": TABLE + '":(glob)specs" = "docs"\n',
@@ -463,7 +467,7 @@ TABLE_PLANTS = {
     "a class table that does not parse": TABLE + "[paths\n",
 }
 
-CRATE_JOBS = ["check", "docker-smoke", "page-main", "page-funds", "deploy-cert", "fuzz-smoke"]
+CRATE_JOBS = ["check", "docker-smoke", "page-walk", "fuzz-smoke"]
 REAL_WORKFLOW = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 REAL_TABLE = (HERE / "ci_classes.toml").read_text()
 
@@ -798,7 +802,7 @@ TARGET_REFUSED = "no workflow here may run on pull_request_target"
 TARGET = "  pull_request_target:\n"
 
 
-def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
+def run_tree(workflow, composite, yaml_suffix, tmp, paths=None, extra=None):
     root = Path(tmp) / "tree"
     if root.exists():
         import shutil
@@ -808,6 +812,8 @@ def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
     if paths is not None:
         (root / "check").mkdir()
         (root / "check" / "ci_classes.toml").write_text(paths)
+    for name, text in (extra or {}).items():
+        (root / name).write_text(text)
     if composite is not None:
         (root / ".github" / "actions" / "tools").mkdir(parents=True)
         (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
@@ -887,6 +893,25 @@ def main():
             print(f"FAIL a scheduled-class gated job reading contents and deployments is refused: {held.stdout}{held.stderr}")
         else:
             passes += 1
+        deep = run_tree(GATED, None, "yml", tmp, TABLE_DEEP)
+        if deep.returncode != 0:
+            fails += 1
+            print(f"FAIL a deep job, which only a path class or the nightly run starts, is refused: {deep.stdout}{deep.stderr}")
+        else:
+            passes += 1
+        parts = ROOT / "check" / "pilot_deploy.sh"
+        for what, text, taken in (("each part of the deploy script in one step", REAL_WORKFLOW, True),
+                                  ("a part no job runs", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "true\n"), False),
+                                  ("a part two jobs run", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "check/pilot_deploy.sh host\n"), False),
+                                  ("two parts in one job", REAL_WORKFLOW.replace("        run: check/pilot_deploy.sh play\n", "        run: true\n").replace(
+                                      "        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host\n      - run: check/pilot_deploy.sh play\n"), False),
+                                  ("a part whose failure is swallowed", REAL_WORKFLOW.replace("check/pilot_deploy.sh play\n", "check/pilot_deploy.sh play || true\n"), False)):
+            r = run_tree(text, None, "yml", tmp, REAL_TABLE, extra={"check/pilot_deploy.sh": parts.read_text()})
+            if (r.returncode == 0) != taken:
+                fails += 1
+                print(f"FAIL {what}: exit {r.returncode}, want {'taken' if taken else 'refused'}: {r.stdout}{r.stderr}")
+            else:
+                passes += 1
         for what, (text, table) in GATED_HELD_PLANTS.items():
             r = run_tree(text, None, "yml", tmp, table)
             if r.returncode == 0:
@@ -1142,7 +1167,7 @@ def main():
         check = workflow["jobs"]["check"]
         crates = sorted(p.name for p in (ROOT / "crates").iterdir() if p.is_dir())
         matrix = ((check.get("strategy") or {}).get("matrix") or {}).get("crate")
-        if check.get("timeout-minutes", 0) > 240 or not isinstance(matrix, list) or sorted(matrix) != sorted([*crates, "workspace"]):
+        if check.get("timeout-minutes", 0) > 240 or not isinstance(matrix, list) or sorted(c for leg in matrix for c in str(leg).split()) != sorted([*crates, "workspace"]):
             fails += 1
             print(f"FAIL the check job is not split by crate under 240 minutes: timeout {check.get('timeout-minutes')}, matrix {matrix}")
         else:

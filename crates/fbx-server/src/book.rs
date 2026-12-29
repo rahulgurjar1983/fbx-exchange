@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fbx_core::engine::{
     Answer, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest, Reject, Reply,
 };
-use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
+use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Custody, CustodyBalance,
     CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, Position, ProofAttempt,
@@ -187,6 +187,36 @@ pub struct Settled {
     pub answers: Vec<Final>,
 }
 
+/// One order resting in the book after an outcome, as the public depth view shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestingOrder {
+    /// Buy or sell.
+    pub side: Side,
+    /// The order's limit.
+    pub price: Price,
+    /// Its remaining size.
+    pub lots: Lots,
+    /// The priority batch it joined, the seal sequence number.
+    pub batch: u64,
+}
+
+/// The public resting book after one batch outcome, kept for rule 13's publication gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookView {
+    /// The outcome record this state is after.
+    pub outcome: Position,
+    /// The batch's seal position.
+    pub batch: Position,
+    /// The outcome record's time.
+    pub time: UtcMicros,
+    /// The clearing price, if the batch traded.
+    pub price: Option<Price>,
+    /// The volume in lots, if the batch traded.
+    pub volume: Option<Lots>,
+    /// The resting orders after the outcome and its queued requests.
+    pub resting: Vec<RestingOrder>,
+}
+
 /// One database transaction's records, built on a copy of the chain.
 pub(crate) struct Tx {
     pub(crate) chain: Chain,
@@ -288,7 +318,12 @@ pub(crate) struct Book {
     /// The `last` of the newest `segment_confirmed` and the oldest outcome of a format-2
     /// generation after it (record format 2, section 6).
     pub(crate) confirmed: Confirmed,
+    /// The recent post-outcome resting books, oldest first, bounded to the last few outcomes.
+    pub(crate) views: VecDeque<BookView>,
 }
+
+/// The most post-outcome book views kept in memory for the public depth view.
+const BOOK_VIEWS_KEPT: usize = 64;
 
 /// What `segment_confirmed`'s checks need from before a snapshot (record format 2, section 6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -423,6 +458,7 @@ impl Book {
             markets_at: None,
             sums: None,
             confirmed: Confirmed::default(),
+            views: VecDeque::new(),
         }
     }
 
@@ -3197,6 +3233,10 @@ impl Book {
     /// Applies an outcome and writes its transaction: the outcome with its curves, fills,
     /// rotation changes, expiries and balances, then the queued requests in writer order
     /// (Records 4).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one transaction in the record order Records 4 fixes"
+    )]
     pub(crate) fn settle(
         &mut self,
         tx: &mut Tx,
@@ -3302,6 +3342,34 @@ impl Book {
         let answers = self.drain(tx, reference)?;
         if self.pruned {
             self.prune();
+        }
+        let mut resting: Vec<RestingOrder> = self
+            .engine
+            .live_orders()
+            .filter_map(|live| {
+                live.open.batch.map(|batch| RestingOrder {
+                    side: live.open.side,
+                    price: live.open.price,
+                    lots: live.open.lots,
+                    batch: batch.get(),
+                })
+            })
+            .collect();
+        resting.sort_by_key(|order| (order.side, order.price, order.lots, order.batch));
+        let (price, volume) = match recorded {
+            RecordedOutcome::Clear { price, volume } => (Some(price), Some(volume)),
+            RecordedOutcome::NoTrade | RecordedOutcome::Hold(_) => (None, None),
+        };
+        self.views.push_back(BookView {
+            outcome,
+            batch,
+            time: tx.time,
+            price,
+            volume,
+            resting,
+        });
+        if self.views.len() > BOOK_VIEWS_KEPT {
+            self.views.pop_front();
         }
         Ok(Settled { outcome, answers })
     }

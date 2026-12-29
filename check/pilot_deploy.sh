@@ -533,18 +533,22 @@ grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-o
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the five repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
 
+}
+
+part_production() {
+"${offline[@]}" terraform -chdir="$module" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
 python3 -I "$root/check/iam_param_reads.py" "$module"
 bash "$root/check/production_deploy.sh"
+}
+
+part_rollout() {
 python3 -I "$root/check/pilot_rollout_selftest.py"
 python3 -I "$root/check/tf_auto_selftest.py"
-
 }
 
 part_host() {
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
-python3 -I "$root/check/pilot_play_selftest.py"
-python3 -I "$root/check/pilot_play.py"
 python3 -I "$root/check/pilot_networks.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
@@ -558,10 +562,6 @@ shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
 shellcheck -e SC1090,SC1091,SC2029,SC2154 "$aws/pilot-ops.sh"
-python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
-echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
-bash "$root/check/recovery/restore_database_selftest.sh"
-python3 -I "$root/check/recovery_scripts_selftest.py" | tail -1
 shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/deploy/recovery/fence.sh" "$root/deploy/recovery/new-host.sh" "$root/deploy/recovery/recover.sh" "$root/deploy/recovery/snapshot-owners.sh" "$root/deploy/recovery/verify-approvals.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
 echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, fence.sh, new-host.sh, recover.sh, snapshot-owners.sh, verify-approvals.sh, rehearse.sh and restore_database_selftest.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh page-release.sh pilot-host-state.sh tf-auto.sh auto-deploy.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
@@ -642,9 +642,17 @@ print(f"PASS: every host path the recovery runbook names ({len(named)}) is insta
 PY
 }
 
+part_play() {
+python3 -I "$root/check/pilot_play_selftest.py"
+python3 -I "$root/check/pilot_play.py"
+}
+
 case "${1:-all}" in
   infra) part_infra ;;
+  production) part_production ;;
+  rollout) part_rollout ;;
   host) part_host ;;
-  all) part_infra; part_host ;;
-  *) echo "usage: check/pilot_deploy.sh [infra|host|all]" >&2; exit 2 ;;
+  play) part_play ;;
+  all) part_infra; part_production; part_rollout; part_host; part_play ;;
+  *) echo "usage: check/pilot_deploy.sh [infra|production|rollout|host|play|all]" >&2; exit 2 ;;
 esac

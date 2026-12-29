@@ -26,6 +26,7 @@ minio_api_port() {
 data="$(mktemp -d /dev/shm/fbx-minio-race.XXXXXX)"
 log="$data.log"
 minio_pid=""
+creates_pid=""
 lister_pids=()
 stop_listers() {
   local p
@@ -38,6 +39,10 @@ stop_listers() {
   lister_pids=()
 }
 cleanup() {
+  if [ -n "$creates_pid" ]; then
+    kill "$creates_pid" 2>/dev/null || true
+    wait "$creates_pid" 2>/dev/null || true
+  fi
   stop_listers
   if [ -n "$minio_pid" ]; then
     kill "$minio_pid" 2>/dev/null || true
@@ -78,28 +83,38 @@ for ((n = 0; n < listers; n++)); do
 done
 set +m
 
-start="$(date +%s)"
-bad=0
-done_creates=0
-for ((i = 1; i <= creates; i++)); do
-  b="lock-race-$(printf '%06d' "$i")"
-  c="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$ep/$b" || true)"
-  done_creates=$((done_creates + 1))
-  if [ "$c" != 200 ]; then
-    bad=$((bad + 1))
-    echo "create $b -> $c"
-    continue
-  fi
-  p="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X PUT -H "Content-MD5: $md5" \
-    -H "Content-Type: application/xml" --data-binary "$body" "$ep/$b?object-lock" || true)"
-  if [ "$p" != 200 ]; then
-    bad=$((bad + 1))
-    echo "lock $b -> $p"
-  fi
-  d="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X DELETE "$ep/$b" || true)"
-  [ "$d" = 204 ] || { echo "FAIL: delete $b -> $d" >&2; exit 1; }
-done
-took=$(($(date +%s) - start))
+create_buckets() {
+  start="$(date +%s)"
+  bad=0
+  done_creates=0
+  for ((i = 1; i <= creates; i++)); do
+    b="lock-race-$(printf '%06d' "$i")"
+    c="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$ep/$b" || true)"
+    done_creates=$((done_creates + 1))
+    if [ "$c" != 200 ]; then
+      bad=$((bad + 1))
+      echo "create $b -> $c"
+      continue
+    fi
+    p="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X PUT -H "Content-MD5: $md5" \
+      -H "Content-Type: application/xml" --data-binary "$body" "$ep/$b?object-lock" || true)"
+    if [ "$p" != 200 ]; then
+      bad=$((bad + 1))
+      echo "lock $b -> $p"
+    fi
+    d="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X DELETE "$ep/$b" || true)"
+    [ "$d" = 204 ] || { echo "FAIL: delete $b -> $d" >&2; exit 1; }
+  done
+  took=$(($(date +%s) - start))
+  printf '%s %s %s\n' "$bad" "$done_creates" "$took" >"$data.lists.creates"
+}
+create_buckets &
+creates_pid=$!
+rc=0
+wait "$creates_pid" || rc=$?
+creates_pid=""
+[ "$rc" = 0 ] || exit 1
+read -r bad done_creates took <"$data.lists.creates"
 
 dead=0
 for p in "${lister_pids[@]}"; do kill -0 "$p" 2>/dev/null || dead=$((dead + 1)); done

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fbatchex-mcp"
+version = "0.1.0"
+description = "Read the FbatchEx market and trade with test money over MCP."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp==2.4.1", "httpx2==2.18.4", "pydantic==2.14.4"]
+
+[project.scripts]
+fbatchex-mcp = "fbatchex_mcp:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["src/fbatchex_mcp.py"]
+sources = ["src"]

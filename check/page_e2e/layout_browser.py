@@ -1210,7 +1210,7 @@ def front_live_price(run):
     ms = markets["seal_interval_ms"]
     pace = {500: "twice a second", 1000: "once a second"}.get(ms, f"every {ms / 1000:g} seconds")
     expect(page.locator("#front-pitch")).to_have_text(f"FbatchEx collects BTC/USDT orders and matches them together, {pace}.")
-    read = {r.url.removeprefix(b.BASE) for r in run.requests[start:] if "/v1/" in r.url}
+    read = {r.url.removeprefix(b.BASE) for r in run.requests[start:] if "/v1/" in r.url and not r.url.endswith("/v1/page-error")}
     if read != {"/v1/markets"}:
         b.fail(f"a signed-out visitor's page read {sorted(read)}, not /v1/markets alone")
     run.close(ctx)

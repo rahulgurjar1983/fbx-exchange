@@ -944,11 +944,11 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 
 **CI evidence, before W1.** W1 and W8 run `check/ci_release_evidence.sh <commit>` first and refuse
 the commit unless the latest FULL CI run on it, or on an ancestor with only docs and page changes
-since, is green in every job (plan 1zh part 3), and a snapshot run covers it. With `FBX_PILOT_RELEASE`
+since, is green in every required release job (plan 1zh part 3), and a snapshot run covers it. With `FBX_PILOT_RELEASE`
 set to the full commit the host runs, the same engine there also passes with no run. The script reads GitHub with `gh`, which takes the
 token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
 and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
-refuse. FULL runs every night at 23:17 UTC on `main`; for a newer commit, start one and wait for it:
+refuse. FULL runs on every push to `main`; when that run was lost, start one by hand and wait for it:
 
 ```
 gh workflow run ci.yml --repo rahulgurjar1983/fbx-exchange --ref main
@@ -957,29 +957,29 @@ gh run watch --repo rahulgurjar1983/fbx-exchange <run id> --exit-status
 check/ci_release_evidence.sh "$(git rev-parse HEAD)"
 ```
 
-`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. A FULL
-run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when nothing else queues
-(run 47079854501: 2 h 10 min on 2 slots beside other runs). To roll out without evidence anyway,
-set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
+`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. Push
+and manual runs supply release evidence and can wake the deploy job when they pass. The nightly
+run includes the suites of class `deep` and its reporter opens an issue when a job is red. To roll
+out without evidence, set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
 the reason and the script's answer in its `begin` line.
 
-**The upgrade rehearsal is part of that evidence (plan 1zv).** The FULL class holds the job
-`upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
-`deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
-the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
-and needs each red. A pull request never runs it. Automatic deploys record the live release as GitHub
-deployments, not in this file, so it can name an older release than the pilot runs; to rehearse from
-the live one, change it in a pull request of its own (docs class, no other job runs). To run it by
-hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants`.
+**The upgrade is part of that evidence (plan 1zv).** `upgrade-snapshots` upgrades the release the
+pilot runs to the commit and rolls it back, on every push to `main`. The nightly job
+`upgrade-rehearsal` tests that check itself. It builds the live stack release and the commit under
+test, starts the first on volumes, stops it with the volumes kept, starts the second on them and
+compares 15 named checks, then plants six breaks and requires each to fail. It reads the live
+release from successful pilot stack deployments and uses `deploy/aws/pilot-release` before the first
+deployment. Run `python3 -I check/upgrade_rehearsal.py --plants` to rehearse on an idle box.
 
 ### Automatic deploys: every merge to main deploys itself
 
-Every push to `main` runs CI in full and, beside it, `upgrade-snapshots`: the rollback check
-(`check/upgrade_rehearsal.py --rollback`, about 15 to 25 minutes on a GitHub-hosted runner) from the
-release the pilot runs at that moment to the merged commit. When a merge lands, when CI or `upgrade-snapshots` ends green on `main`, and every
-15 minutes, `.github/workflows/deploy-pilot.yml` runs `deploy/aws/auto-deploy.sh` on the runner
-labelled `fbx-deploy`. Runs go one at a time. Merges that land during a deploy collapse into the
-newest commit, so not every commit between them is deployed. The script:
+Every push to `main` runs the release checks and starts `upgrade-snapshots` on a GitHub-hosted
+runner. The snapshot job checks an upgrade from the pilot's live stack release to the merged commit
+and a rollback (`check/upgrade_rehearsal.py --rollback`). When `FBX_PILOT_IMAGES` is `hosted`, the push
+also starts `pilot-images`. A merge, a green release CI run, a green `upgrade-snapshots` or
+`pilot-images` run on `main`, and the 15-minute schedule each wake `.github/workflows/deploy-pilot.yml`.
+A manual run on `main` can also start it. It runs `deploy/aws/auto-deploy.sh` on the runner labelled
+`fbx-deploy`, one run at a time. A run picks the newest eligible commit. The script:
 
 - stops quietly while an open issue carries the label `deploy-halt` (issues titled
   `deploy-halt (plan):` from before this rule are ignored, never closed or edited by the runner);
@@ -1184,8 +1184,8 @@ exit 3, "use the full rollout". That includes `openapi.json` (the route check an
 read it), `docs/` and `llms.txt` (`openapi_check.py` checks them against the server),
 `terms/` (it states what the server does) and `deploy/aws/pilot-release`.
 
-It refuses (exit 1) unless the pull request that made the commit, or a FULL run on it, passed
-`page-main` and `page-funds` on the same page job inputs as the commit: `crates`, the Rust build
+It refuses (exit 1) unless the pull request that made the commit passed `page-main` and
+`page-funds`, or a FULL run on it passed `page-walk`, on the same page job inputs as the commit: `crates`, the Rust build
 files, `deploy/` (not `aws`, `pilot`, `pilot-cert`, `staging` or `recovery`) and the page checks. If
 main moved under the pull request, start a FULL run on the commit and run the command again.
 
@@ -1323,8 +1323,8 @@ W8 polls `GET /v1/live` from this box through the play and writes the outage (fi
 not 200 to the last 200) to `w8-outage.txt` and the record file; no bound is enforced, because no
 budget names one. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
 127.0.0.1:8080`, the install container says `migrations applied`, and neither holds SQLSTATE 25P04.
-A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
-(`check/upgrade_rehearsal.py`), which the CI evidence needs, refuses one on the same commit.
+A destructive migration is not checked here: `check/migrations_additive.py` in the `quick` job and the
+rollback in `upgrade-snapshots`, which the CI evidence needs, refuse one on the same commit.
 
 It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
 step's begin and end. Run the same command again to resume: finished steps are skipped. F3
@@ -1640,14 +1640,21 @@ the script sends itself over SSH. It prints account ids, never an address.
 | `deploy/aws/pilot-ops.sh start <account>` | lets the person sign in again. Revoked keys and cancelled orders do not come back |
 | `deploy/aws/pilot-ops.sh pause-sign-up` | refuses new sign-ups at once, with no restart, until `resume-sign-up`; it does not end at midnight |
 | `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
-| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx, disk, memory, load |
+| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx (front, Kratos and exchange), disk, memory, load |
+| `deploy/aws/pilot-ops.sh funnel [hours]` | per UTC hour of sign-up and in total: started sign-up, verified the email code, enrolled the authenticator, opened an account, claimed test money, placed a first order, got a first fill; where people stop; median time between steps. Reads only; counts only, never an address or email |
+| `deploy/aws/pilot-ops.sh errors [hours]` | the refusal codes the API answered by status, code and route template (429 by limit, 5xx), the page errors stored by view, status and code, and the front log's 5xx count. Reads only; counts only |
+
+`hours` is 1 to 720 (default 24). The exchange logs one JSON line for every refused or failed
+answer (route template, method, status, code, account id when signed in; never an address or a
+body); `errors` counts those lines and the page errors `POST /v1/page-error` stores. Set
+`OTEL_EXPORTER_OTLP_ENDPOINT` on the exchange to export the answer counts and recent request
+traces as OTLP/HTTP JSON to any collector; without it nothing is exported.
 
 `stop` does not stop the same person from making another account; for a wave, run `pause-sign-up`
 first. Run `resume-sign-up` before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused.
 The pause fills the `registrations` rows of `daily_count` for today and the next ten years, and the
 page then says "sign-up is paused for today". `stop` works only on the certification host: in
-production `fbx-exchange key` is refused, so it stops after the lock and says so. `health` counts 5xx
-from the front's and Kratos's logs only, because the exchange does not log its answers, and mail that
+production `fbx-exchange key` is refused, so it stops after the lock and says so. Mail that
 bounces after SES took it shows only in SES.
 
 ## Operator keys and signed records (plan 1zq)

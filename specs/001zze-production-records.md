@@ -99,7 +99,7 @@ are asserted in production's own tests, so drift between the two modules shows a
   of our own.
 - **The preflight:** no existing tool checks these repo-specific inputs (account file, phase
   settings, recipients). It is a short Python script on the standard library and PyYAML, which
-  `check/deploy_split.py` already needs.
+  `check/deploy_split.py` needed when this was written.
 
 ## 4. Production values the tests pin
 
