@@ -193,9 +193,9 @@ impl Execution {
         };
         let filled = batch.filled.entry(account.to_owned()).or_default();
         let margin = if order.buy {
-            batch.reference - price
+            batch.reference.saturating_sub(price)
         } else {
-            price - batch.reference
+            price.saturating_sub(batch.reference)
         };
         filled.sides |= if order.buy { 1 } else { 2 };
         filled.gain = filled

@@ -40,9 +40,9 @@ pub(crate) fn disposable(email: &str) -> bool {
     };
     let domain = domain.trim_end_matches('.');
     DISPOSABLE.contains(domain)
-        || domain
-            .match_indices('.')
-            .any(|(at, _)| DISPOSABLE.contains(&domain[at + 1..]))
+        || domain.match_indices('.').any(|(at, _)| {
+            DISPOSABLE.contains(domain.get(at.saturating_add(1)..).unwrap_or_default())
+        })
 }
 
 pub(crate) struct Signup {

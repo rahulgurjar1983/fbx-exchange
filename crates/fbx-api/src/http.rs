@@ -1907,10 +1907,10 @@ impl App {
     /// Starts importing existing mailboxes without delaying the writer or its listeners.
     /// Competition admission waits for the import to finish.
     pub fn start_competition_import(&self, proxy: crate::auth::Proxy) {
+        use std::sync::atomic::Ordering;
         if !self.state.config.faucet {
             return;
         }
-        use std::sync::atomic::Ordering;
         self.state
             .competition_pending
             .store(true, Ordering::Release);

@@ -617,7 +617,7 @@ impl Board {
 
     fn apply_deposit(&mut self, account: &str, time: i64, deposit: &Deposit, remove: bool) {
         let value = if remove {
-            -deposit.principal
+            deposit.principal.saturating_neg()
         } else {
             deposit.principal
         };
