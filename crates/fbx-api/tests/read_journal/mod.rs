@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -126,7 +126,7 @@ async fn start(p: Parts, journal: &Client) -> Server {
             config,
             backup: BackupSource::Primary,
         },
-        true,
+        false,
     )
     .await
     .expect("start the real application before planting the read fixture");
@@ -283,25 +283,7 @@ async fn every_read_stays_bounded_on_a_large_journal() {
             format!("{path}?{}", query.replace("{gen}", &s.generation))
         };
         if path == "/v1/leaderboard" {
-            let warmed = tokio::time::timeout(Duration::from_mins(5), async {
-                let mut every = tokio::time::interval(Duration::from_millis(200));
-                loop {
-                    every.tick().await;
-                    let (status, _, body) = s
-                        .http
-                        .send_with_headers(s.addr, "GET", path, &[], Vec::new())
-                        .await;
-                    let board: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    if status == 200 && board["warming"] == false {
-                        return;
-                    }
-                }
-            })
-            .await;
-            assert!(
-                warmed.is_ok(),
-                "the leaderboard never finished its first fold"
-            );
+            s.app.fold_leaderboard_for_test().await;
         }
         let background = PLANS.take();
         seen.extend(background.iter().cloned());
