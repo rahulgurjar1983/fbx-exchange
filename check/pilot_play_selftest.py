@@ -315,8 +315,34 @@ def reloads_only_changed_containers():
     return "P.9 a_release_reloads_the_stack_and_restarts_only_the_front_or_kratos_when_their_mounted_files_change", problems
 
 
+def harness_stubs_every_notified_handler():
+    problems = []
+    captured = {}
+    real = play.run_play
+
+    def run_play(name, playbook, phase, more, drop=()):
+        captured["playbook"] = playbook
+        return 0, ""
+
+    try:
+        play.run_play = run_play
+        play.Host.play(LogHost(), "certification")
+    finally:
+        play.run_play = real
+    if "playbook" not in captured:
+        problems.append("pilot_play.py's Host.play did not run the play")
+    else:
+        book = yaml.safe_load(captured["playbook"])[0]
+        handlers = {h["name"] for h in book.get("handlers") or []}
+        notified = sorted({n for t in book["tasks"] for n in ([t["notify"]] if isinstance(t.get("notify"), str) else t.get("notify") or [])})
+        missing = [n for n in notified if n not in handlers]
+        if missing:
+            problems.append(f"the play's harness tasks notify {missing} but its handlers are {sorted(handlers)}; Ansible would fail with 'The requested handler ... was not found'")
+    return "P.10 the_pilot_play_harness_stubs_every_handler_its_tasks_notify", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised(), reloads_only_changed_containers()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised(), reloads_only_changed_containers(), harness_stubs_every_notified_handler()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -332,6 +358,7 @@ def main():
     print(f"PASS P.7 a_test_host_carries_its_checkout_root_so_a_cancelled_job_s_clean_up_removes_it: both kinds of test host are started with --label fbx.test-host.root={ROOT}, the label check/ci_cleanup.sh removes for its own checkout")
     print("PASS P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false: a Compose config omitting create_host_path false matches the pinned terms mount, and one that creates the host path is refused")
     print("PASS P.9 a_release_reloads_the_stack_and_restarts_only_the_front_or_kratos_when_their_mounted_files_change: the stack unit's ExecReload runs the same compose up -d as ExecStart with no down, the play reloads fbx-pilot, and only the front and Kratos restart for their mounted files")
+    print("PASS P.10 the_pilot_play_harness_stubs_every_handler_its_tasks_notify: pilot_play.py's harness gives a stub for every handler the play's tasks notify, so Ansible never refuses a missing handler")
 
 
 if __name__ == "__main__":
