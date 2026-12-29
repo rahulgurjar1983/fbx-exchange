@@ -1658,6 +1658,11 @@
       if (a.dataset.view === v || (v === "orders" && a.dataset.view === "trade")) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
+    const site = v === "history" ? "history" : v === "trade" || v === "orders" ? "trade" : "";
+    for (const a of document.querySelectorAll("[data-site]")) {
+      if (a.dataset.site === site) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
     for (const a of tabs.querySelectorAll("a")) {
       if (a.dataset.view === v) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
@@ -1689,6 +1694,23 @@
     }
     barEnd.append(el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
     window.addEventListener("hashchange", applyView);
+    const menu = document.getElementById("sitemenu");
+    document.addEventListener("click", (e) => {
+      const link = e.target.closest("[data-site]");
+      if (!link || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey) return;
+      if (link.dataset.site === "trade" && trading) {
+        e.preventDefault();
+        location.hash = "#trade";
+      }
+    });
+    menu.addEventListener("click", (e) => {
+      if (e.target.closest("nav a")) menu.open = false;
+    });
+    menu.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !menu.open) return;
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    });
   }
 
   const sideOf = () => {
