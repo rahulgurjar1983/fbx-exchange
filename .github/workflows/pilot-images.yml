@@ -32,4 +32,6 @@ jobs:
         timeout-minutes: 5
         run: check/ci_docker_mirror.sh
       - name: build the five images of this merge and push them to the pilot's registry, so a release only pulls them
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: deploy/aws/pilot-images.sh "$GITHUB_SHA"
