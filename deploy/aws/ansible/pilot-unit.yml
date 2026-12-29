@@ -45,6 +45,8 @@
       EnvironmentFile=/opt/fbx/custody.env
       ExecStart=
       ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
+      ExecReload=
+      ExecReload=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
       ExecStop=
       ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE down
     mode: "0644"

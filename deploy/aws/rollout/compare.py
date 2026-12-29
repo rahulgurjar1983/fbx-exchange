@@ -233,9 +233,19 @@ def judge(directory, spec, budget):
     set_b, set_a = read(directory, "before", "settings"), read(directory, "after", "settings")
     if fact(fac_a, "exchange_restarts") != "0":
         j.fail("restarts", f"RestartCount {fact(fac_a, 'exchange_restarts')}, want 0")
+    restarted = fact(fac_b, "exchange_started") != fact(fac_a, "exchange_started") or fact(fac_a, "serve_seconds") is not None \
+        or fact(fac_a, "watch_done") == "1"
     bound = budget_seconds(budget)
     serve = fact(fac_a, "serve_seconds")
-    if serve is None and fact(fac_a, "watch_done") != "1":
+    if not restarted:
+        if not fact(fac_b, "exchange_started") or not fact(fac_a, "exchange_started"):
+            j.fail("restarts", "the exchange start time is unreadable before or after W8, so whether it restarted is unknown")
+        before_ref = fact(fac_b, "running fbx-exchange-1")
+        after_ref = fact(fac_a, "running fbx-exchange-1")
+        if before_ref != after_ref:
+            j.fail("restarts", f"the exchange image changed from {before_ref} to {after_ref} but the exchange did not restart")
+        j.notes.append("the exchange was not restarted: its image and settings did not change")
+    elif serve is None and fact(fac_a, "watch_done") != "1":
         j.fail("serve", "the watcher saw no first /v1/markets 200 from the new exchange and had not finished, so the time to serve is unknown")
     elif serve is None:
         j.fail("serve", "time to serve not measured: the watcher logged no first /v1/markets 200 from an exchange started after the unit left active")
@@ -317,8 +327,8 @@ def judge(directory, spec, budget):
         if len(got) != 2 or got[0] != refs["fbx-postgres"] or got[1] != "yes":
             j.fail("images", f"fbx-postgres-1 runs {got or 'nothing'}, want {refs['fbx-postgres']} with its image id")
     lease_b, lease_a = number(r"^(\d+)\|", value(set_b, "LEASE")), number(r"^(\d+)\|", value(set_a, "LEASE"))
-    if j.both("images", "LEASE", lease_b, lease_a) and lease_a != lease_b + 1:
-        j.fail("images", f"lease epoch {lease_b} -> {lease_a}, want plus 1")
+    if j.both("images", "LEASE", lease_b, lease_a) and lease_a != lease_b + (1 if restarted else 0):
+        j.fail("images", f"lease epoch {lease_b} -> {lease_a}, want {'plus 1' if restarted else 'unchanged'}")
     want = spec["expected_migrations"]
     for family_key, text_b, text_a, read_versions in (
             ("journal", read(directory, "before", "pgstate"), read(directory, "after", "pgstate"), lambda t: value(t, "REFINERY")),

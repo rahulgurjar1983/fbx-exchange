@@ -13,13 +13,24 @@ mkdir -p "$fake/bin" "$fake/home" "$fake/store"
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
-repo=""; prev=""; for a in "$@"; do [ "$prev" = --repository-name ] && repo="$a"; prev="$a"; done
+repo=""; tag=""; prev=""
+for a in "$@"; do
+  [ "$prev" = --repository-name ] && repo="$a"
+  case "$a" in imageTag=*) tag="${a#imageTag=}" ;; esac
+  prev="$a"
+done
+has=no
+[ -f "$FAKE_STORE/ecr-$repo-$tag.label" ] && has=yes
+[ -s "$FAKE_STORE/$repo" ] && has=yes
 case "$*" in
   "sts get-caller-identity --query Account --output text") echo 688090942172 ;;
   "ecr get-login-password --region "*) echo not-a-real-password ;;
-  "ecr describe-images "*"--query imageDetails[0].imageDigest --output text") echo "sha256:$(printf '%s' "$repo" | sha256sum | cut -c1-64)" ;;
-  "ecr describe-images "*) [ -z "${FAKE_ECR_ERROR:-}" ] || { echo "An error occurred ($FAKE_ECR_ERROR) when calling the DescribeImages operation" >&2; exit 254; }
-    [ -s "$FAKE_STORE/$repo" ] || { echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254; } ;;
+  *"--query imageDetails[0].imageDigest --output text")
+     if [ -f "$FAKE_STORE/ecr-$repo-$tag.digest" ]; then cat "$FAKE_STORE/ecr-$repo-$tag.digest"
+     else echo "sha256:$(printf '%s' "$repo" | sha256sum | cut -c1-64)"; fi ;;
+  "ecr describe-images "*)
+    [ -z "${FAKE_ECR_ERROR:-}" ] || { echo "An error occurred ($FAKE_ECR_ERROR) when calling the DescribeImages operation" >&2; exit 254; }
+    [ "$has" = yes ] || { echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254; } ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 FAKE
@@ -30,24 +41,54 @@ case "$1" in
   login) cat > /dev/null ;;
   compose)
     [ "$2" = version ] && exit 0
-    label=""; prev=""
+    prev=""
     for a in "$@"; do
       if [ "$prev" = -f ] && [ "${a##*/}" != compose.yaml ]; then
         printf 'docker-compose-file %s\n' "$a" >> "$FAKE_LOG"
         sed 's/^/docker-compose-line /' "$a" >> "$FAKE_LOG"
-        label="$(sed -n 's/^ *org\.opencontainers\.image\.revision: *"\{0,1\}\([0-9a-f]*\)"\{0,1\} *$/\1/p' "$a" | sort -u | head -n 1)"
+        awk '/^  [A-Za-z0-9_-]+:$/ {svc=substr($1,1,length($1)-1)} /org.opencontainers.image.revision:/ {v=$2; gsub(/"/,"",v); print svc, v}' "$a" > "$FAKE_BUILT"
+        while read -r svc label; do
+          [ -n "$svc" ] || continue
+          case "$svc" in install) image=fbx-exchange ;; *) image="fbx-$svc" ;; esac
+          mkdir -p "$HOME/localtag"
+          printf '%s\n' "$label" > "$HOME/localtag/$image:${FBX_TAG:-local}"
+        done < "$FAKE_BUILT"
       fi
       prev="$a"
-    done
-    echo "label=$label" > "$FAKE_BUILT" ;;
-  push) ref="${!#}"; ref="${ref##*/}"; cp "$FAKE_BUILT" "$FAKE_STORE/${ref%%:*}" ;;
-  image) ref="${!#}"; ref="${ref##*/}"; sed -n 's/^label=//p' "$FAKE_STORE/${ref%%@*}" ;;
+    done ;;
+  tag)
+    src="$2"; dst="$3"
+    lbl=""
+    case "$src" in
+      *@sha256:*)
+        ref="${src##*/}"; repo="${ref%%@*}"; digest="${ref#*@}"
+        lbl="$(cat "$FAKE_STORE/ecr-digest-$repo-$digest.label" 2>/dev/null || true)" ;;
+      *) lbl="$(cat "$HOME/localtag/${src##*/}" 2>/dev/null || true)" ;;
+    esac
+    mkdir -p "$HOME/localtag"
+    printf '%s\n' "$lbl" > "$HOME/localtag/${dst##*/}" ;;
+  push)
+    ref="${!#}"; ref="${ref##*/}"; repo="${ref%%:*}"; tag="${ref#*:}"
+    lbl="$(cat "$HOME/localtag/$ref" 2>/dev/null || true)"
+    digest="sha256:$(printf '%s' "$repo:$lbl" | sha256sum | cut -c1-64)"
+    printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-$repo-$tag.label"
+    printf '%s\n' "$digest" > "$FAKE_STORE/ecr-$repo-$tag.digest"
+    printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.label" ;;
+  pull) ;;
+  image)
+    ref="${!#}"; ref="${ref##*/}"; repo="${ref%%@*}"; digest="${ref#*@}"
+    if [ -f "$FAKE_STORE/$repo" ]; then sed -n 's/^label=//p' "$FAKE_STORE/$repo"
+    else cat "$FAKE_STORE/ecr-digest-$repo-$digest.label" 2>/dev/null || true; fi ;;
 esac
 FAKE
 chmod +x "$fake/bin/"*
-mkdir -p "$fake/repo/deploy/aws"
+mkdir -p "$fake/repo/deploy/aws" "$fake/repo/deploy/minio" "$fake/repo/deploy/chrony" "$fake/repo/deploy/front" "$fake/repo/deploy/postgres" "$fake/repo/deploy/snapshot" "$fake/repo/check" "$fake/repo/crates/fbx-server/src"
 cp "$script" "$root/deploy/aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
-touch "$fake/repo/deploy/compose.yaml" "$fake/repo/deploy/compose.backup.yaml"
+printf 'x-debian-snapshot: &debian-snapshot "20261101T000000Z"\n' > "$fake/repo/deploy/compose.yaml"
+printf '        DEBIAN_SNAPSHOT: "20261101T000000Z"\n' > "$fake/repo/deploy/compose.backup.yaml"
+touch "$fake/repo/Dockerfile" "$fake/repo/Cargo.toml" "$fake/repo/Cargo.lock" "$fake/repo/rust-toolchain.toml" "$fake/repo/check/production_binary.sh" \
+  "$fake/repo/deploy/fbx-chronyc" "$fake/repo/deploy/snapshot/apt-snapshot" "$fake/repo/deploy/minio/Dockerfile" "$fake/repo/deploy/chrony/Dockerfile" \
+  "$fake/repo/deploy/front/Dockerfile" "$fake/repo/deploy/front/Caddyfile" "$fake/repo/deploy/postgres/Dockerfile" "$fake/repo/crates/fbx-server/src/lib.rs"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
@@ -59,6 +100,7 @@ registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
+label_digest() { echo "sha256:$(printf '%s' "fbx-$1:$2" | sha256sum | cut -c1-64)"; }
 
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused a first push"
@@ -68,7 +110,7 @@ done
 [ "$(grep -c "^docker-compose-line  *org\.opencontainers\.image\.revision: \"\{0,1\}$commit\"\{0,1\}$" "$fake/log")" = 5 ] || fail "its Compose build did not set org.opencontainers.image.revision=$commit on the five builds"
 for service in exchange minio chrony front postgres; do
   grep -qxF "docker push -q $registry/fbx-$service:$commit" "$fake/log" || fail "it did not push fbx-$service"
-  grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || fail "it did not print fbx-$service's digest"
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || fail "it did not print fbx-$service's digest"
 done
 
 : > "$fake/log"
@@ -76,9 +118,9 @@ run > "$fake/out" 2>&1 || fail "it refused tags already in ECR whose label is th
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed or tagged a tag already in ECR"; fi
 if grep -q '^docker compose .* build ' "$fake/log"; then fail "it built five images that ECR already holds"; fi
 for service in exchange minio chrony front postgres; do
-  grep -qxF "docker pull -q $registry/fbx-$service@$(digest_of "$service")" "$fake/log" || fail "it did not pull fbx-$service by describe-images's digest"
-  grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(digest_of "$service")$" "$fake/log" || fail "it did not read fbx-$service's revision label"
-  grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || fail "it did not print fbx-$service's digest for the tag already in ECR"
+  grep -qxF "docker pull -q $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/log" || fail "it did not pull fbx-$service by describe-images's digest"
+  grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(label_digest "$service" "$commit")$" "$fake/log" || fail "it did not read fbx-$service's revision label"
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || fail "it did not print fbx-$service's digest for the tag already in ECR"
 done
 
 rm -f "$fake/store/"*
@@ -147,10 +189,59 @@ grep -qE '^docker compose .* build front$' "$fake/log" || fail "a push of the fr
 [ "$(grep -c '^docker push ' "$fake/log")" = 1 ] || fail "a push of the front image alone pushed more than one image"
 grep -qxF "docker push -q $registry/fbx-front:$commit" "$fake/log" || fail "a push of the front image alone did not push fbx-front"
 [ "$(grep -c '^fbx-' "$fake/out")" = 1 ] || fail "a push of the front image alone printed more than one image line"
-grep -qxF "fbx-front $registry/fbx-front@$(digest_of front)" "$fake/out" || fail "a push of the front image alone did not print fbx-front's digest"
+grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$commit")" "$fake/out" || fail "a push of the front image alone did not print fbx-front's digest"
 echo "PASS push_images_pushes_the_front_image_alone_when_asked: deploy/aws/push-images.sh <commit> pilot front builds, labels, pushes and prints fbx-front alone"
 echo "PASS push_images_builds_only_a_clean_fbx_exchange_commit_on_origin_main: deploy/aws/push-images.sh refuses an origin not github.com/rahulgurjar1983/fbx-exchange (or none), a dirty tree and a commit not on origin/main before Docker or ECR, and takes the ssh origin form"
 echo "PASS $name: deploy/aws/push-images.sh builds the five images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
+
+reused=push_images_unchanged_images_keep_their_digest
+reuse_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $reused: $1" >&2; exit 1; }
+rm -rf "$fake/store"/*
+pushed="$commit" run > "$fake/out" 2>&1 || reuse_fail "it refused the first release before the unchanged-image cases: $(tail -n 1 "$fake/out")"
+printf '\n' >> "$fake/repo/deploy/front/Caddyfile"
+printf '%s\n' "$commit" > "$fake/repo/deploy/aws/pilot-release"
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m front
+c2="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$c2"
+: > "$fake/log"
+pushed="$c2" run > "$fake/out" 2>&1 || reuse_fail "it refused a commit that changed only the front image: $(tail -n 1 "$fake/out")"
+for service in minio chrony install postgres; do
+  if grep -qxF "docker-compose-line   $service:" "$fake/log"; then reuse_fail "it rebuilt the unchanged $service image"; fi
+done
+grep -qE '^docker compose .* build front$' "$fake/log" || reuse_fail "it did not build the changed front image alone"
+grep -qxF "docker push -q $registry/fbx-front:$c2" "$fake/log" || reuse_fail "it did not push the changed front image"
+for service in exchange minio chrony postgres; do
+  grep -qxF "docker pull -q $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/log" || reuse_fail "it did not pull the unchanged $service image by the previous digest"
+  grep -qxF "docker push -q $registry/fbx-$service:$c2" "$fake/log" || reuse_fail "it did not tag the unchanged $service digest for the new commit"
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
+done
+grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not print the changed front image's new digest"
+: > "$fake/log"
+pushed="$c2" run > "$fake/out" 2>&1 || reuse_fail "it refused a rerun whose reused tags carry the unchanged images' older revision label: $(tail -n 1 "$fake/out")"
+if grep -q '^docker push \|^docker tag \|^docker compose .* build ' "$fake/log"; then reuse_fail "it built or pushed on a rerun of tags already in ECR"; fi
+for service in exchange minio chrony postgres; do
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "a rerun did not keep the unchanged $service digest"
+done
+printf '\n' >> "$fake/repo/crates/fbx-server/src/lib.rs"
+printf '%s\n' "$c2" > "$fake/repo/deploy/aws/pilot-release"
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m exchange
+c3="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$c3"
+: > "$fake/log"
+pushed="$c3" run > "$fake/out" 2>&1 || reuse_fail "it refused a commit that changed only the exchange image: $(tail -n 1 "$fake/out")"
+for service in minio chrony front postgres; do
+  if grep -qxF "docker-compose-line   $service:" "$fake/log"; then reuse_fail "it rebuilt the unchanged $service image"; fi
+done
+grep -qxF "docker-compose-line   install:" "$fake/log" || reuse_fail "it did not build the changed exchange image"
+[ "$(grep -c "^docker-compose-line  *org\.opencontainers\.image\.revision: \"$c3\"$" "$fake/log")" = 1 ] || reuse_fail "its Compose build did not label the changed exchange image $c3"
+grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || reuse_fail "it did not print the changed exchange image's new digest"
+for service in minio chrony postgres; do
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
+done
+grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not keep the unchanged front image's digest from the commit that last changed it"
+echo "PASS $reused: deploy/aws/push-images.sh builds and pushes only the images whose inputs changed from the previous release's pointer, tags the unchanged images with the release commit pointing at their previous digest, keeps that digest and revision label, and accepts a rerun of those reused tags"
 
 modes=push_images_pushes_only_images_whose_user_runs_their_helpers
 real_docker="$(command -v docker)"

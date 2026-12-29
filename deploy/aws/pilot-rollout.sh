@@ -1049,8 +1049,15 @@ u7() {
   done_ok W8 || done_ok W8R || refuse "W8 failed and W8R has not recorded a recovery by hand; nothing after a failed W8 can pass"
   mkdir -p "$rolldir/after"
   end=$(( $(date +%s) + wait_s ))
+  local before_facts before_started
+  before_facts="$(cat "$rolldir/before/facts.txt" 2>/dev/null || true)"
+  before_started="$(fact_of "$before_facts" exchange_started)"
   while :; do
     facts="$(host_script facts "$id")"
+    if [ -n "$before_started" ] && [ "$(fact_of "$facts" exchange_started)" = "$before_started" ]; then
+      stop_watcher
+      break
+    fi
     if [ "$(fact_of "$facts" watch_done)" = 1 ] || served "$facts"; then break; fi
     [ "$(date +%s)" -lt "$end" ] || break
     sleep "$every"
@@ -1123,6 +1130,12 @@ u10() {
   echo "$others unread feedback rows are not the smoke's, $smoke are; none marked read" > "$rolldir/feedback.txt"
   pass "$(cat "$rolldir/feedback.txt"): the overseer reads them with pilot-feedback.sh (docs/pilot-runbook.md)"
 }
+exchange_unchanged() {
+  local before started
+  before="$(sed -nE 's/^FACT exchange_started (.*)$/\1/p' "$rolldir/before/facts.txt" 2>/dev/null | head -n 1)"
+  started="$(sed -nE 's/^EXCH started=([^ ]+) .*/\1/p' <<<"$1" | head -n 1)"
+  [ -n "$before" ] && [ -n "$started" ] && [ "$before" = "$started" ]
+}
 judge_snapshots() {
   head="$(python3 -I "$here/rollout/snapshots.py" "$1" header)"
   before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
@@ -1142,7 +1155,7 @@ record_breach() {
   note "$step" breach ",\"failures\":$failures,\"first_failed_at\":\"$first_at\",\"last_failed_at\":\"$last_at\",\"works_again_at\":\"$works_at\",\"newest_snapshot_at\":\"$newest_at\",\"newest_epoch\":$newest_epoch"
 }
 f3() {
-  local base now due end next head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" code verdict why evidence="$rolldir/snapshots-$f3_minutes.txt"
+  local base now due end next head epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" code verdict why reused=no evidence="$rolldir/snapshots-$f3_minutes.txt"
   roll_args "$@"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1173,7 +1186,9 @@ f3() {
     fi
     epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
     [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "the evidence does not name one newest snapshot and its epoch"
-    if [ "$code" = 0 ] && [ "$epoch" -gt "$before_epoch" ]; then break; fi
+    reused=no
+    exchange_unchanged "$head" && reused=yes
+    if [ "$code" = 0 ] && { [ "$reused" = yes ] || [ "$epoch" -gt "$before_epoch" ]; }; then break; fi
     [ "$now" -lt "$end" ] || refuse "the newest snapshot is from epoch $epoch, not from the new process (after epoch $before_epoch), $f3_minutes minutes after the restart"
     if [ "${3:-}" != --wait ]; then
       echo "not due: $why, and it has $((end - now)) s left; run the same command again after $(date -u -d "@$((now < due ? due : now + every))" +%H:%M:%SZ)"
@@ -1186,10 +1201,14 @@ f3() {
       now="$(date +%s)"
     done
   done
-  pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
+  if [ "$reused" = yes ]; then
+    pass "the exchange was not restarted; no records snapshot failed in the journal $((now - base)) s after W8"
+  else
+    pass "the new process's own snapshot is in the journal $((now - base)) s after the restart: no restart, no failed snapshot"
+  fi
 }
 late() {
-  local base now head before_epoch epoch code verdict seen evidence="$rolldir/snapshots-late.txt"
+  local base now head before_epoch epoch code verdict seen reused evidence="$rolldir/snapshots-late.txt"
   [ -s "$record" ] || refuse "this box holds no record of rollout $id"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
@@ -1215,11 +1234,17 @@ late() {
     0)
       epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$head")"
       [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "the evidence does not name one newest snapshot and its epoch"
-      if [ "$epoch" -le "$before_epoch" ] && [ "$now" -ge $((base + f3_minutes * 60)) ]; then
+      reused=no
+      exchange_unchanged "$head" && reused=yes
+      if [ "$reused" = no ] && [ "$epoch" -le "$before_epoch" ] && [ "$now" -ge $((base + f3_minutes * 60)) ]; then
         echo "LATE failed: the new process has no snapshot in the journal $((now - base)) s after the restart of the rollout"
         return 3
       fi
-      echo "LATE ok: no restart and no failed snapshot $((now - base)) s after the restart of the rollout"
+      if [ "$reused" = yes ]; then
+        echo "LATE ok: the exchange was not restarted and no failed snapshot $((now - base)) s after the rollout"
+      else
+        echo "LATE ok: no restart and no failed snapshot $((now - base)) s after the restart of the rollout"
+      fi
       ;;
     46)
       has late breach || record_breach "$evidence"

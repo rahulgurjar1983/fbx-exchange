@@ -50,14 +50,14 @@
         - templates/verification_code/valid/email.subject.gotmpl
         - templates/verification_code/valid/email.body.plaintext.gotmpl
         - templates/verification_code/valid/email.body.gotmpl
-      notify: Restart the stack
+      notify: Restart Kratos
 
     - name: Kratos's pilot configuration
       ansible.builtin.template:
         src: "{{ aws }}/kratos.pilot.yml.j2"
         dest: /opt/fbx/deploy/kratos/kratos.yml
         mode: "0644"
-      notify: Restart the stack
+      notify: Restart Kratos
 
     - name: The script that wipes the host's state
       ansible.builtin.copy:
@@ -166,7 +166,7 @@
         src: "{{ aws }}/Caddyfile.pilot.j2"
         dest: /opt/fbx/deploy/Caddyfile.pilot
         mode: "0644"
-      notify: Restart the stack
+      notify: Restart the front
 
     - name: Containers the pilot stack does not run
       ansible.builtin.shell:
@@ -225,9 +225,19 @@
         name: systemd-resolved
         state: restarted
 
+    - name: Restart the front
+      ansible.builtin.command:
+        argv: [docker, restart, fbx-front-1]
+      when: running
+
+    - name: Restart Kratos
+      ansible.builtin.command:
+        argv: [docker, restart, fbx-kratos-1]
+      when: running
+
     - name: Restart the stack
       ansible.builtin.systemd_service:
         name: fbx-pilot
-        state: restarted
+        state: reloaded
         daemon_reload: true
       when: running
