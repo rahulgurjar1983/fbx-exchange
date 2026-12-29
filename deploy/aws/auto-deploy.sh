@@ -17,7 +17,7 @@ decline_wait_max_s=21600
 check_start_s=3600
 late_unread_max=3
 late_unread_s=1200
-step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe late unread runs page-state all U1 U2 U3 C2 U4 U6 U7 U8 U9 U10 F3 U12 page-release "
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe late unread runs page-state all U1 U2 U3 C2 U4 U6 U7 U8 U9 U10 F3 U12 close page-release "
 before_play=" U1 U2 U3 W1 U4 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
@@ -586,7 +586,7 @@ if [ "$kind" = stack ]; then
   esac
 fi
 
-mkdir "$work/driver" && git -C "$root" archive HEAD deploy/aws | tar -x -C "$work/driver" || stop "could not copy the runner's own deploy tools"
+mkdir -p "$work/driver/deploy" && cp -a "$root/deploy/aws" "$work/driver/deploy/aws" || stop "could not copy the runner's own deploy tools"
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
