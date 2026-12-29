@@ -10,6 +10,17 @@ fake="$(mktemp -d)"
 trap 'rm -rf "$fake"' EXIT
 run_id="$(printf '%s' "${fake##*/}" | sha256sum | cut -c1-12)"
 mkdir -p "$fake/bin" "$fake/home" "$fake/store"
+cat > "$fake/fake-image" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+kind="$1" repo="$2" label="$3"
+config="$(printf '{"config":{"Labels":{"org.opencontainers.image.revision":"%s","org.example.repo":"%s"}}}' "$label" "$repo")"
+case "$kind" in
+  config) printf '%s' "$config" ;;
+  manifest) printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":1},"layers":[]}' "$(printf '%s' "$config" | sha256sum | cut -d ' ' -f1)" ;;
+esac
+FAKE
+chmod +x "$fake/fake-image"
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_LOG"
@@ -24,6 +35,8 @@ for a in "$@"; do
 done
 has=no
 [ -f "$FAKE_STORE/ecr-$repo-$tag.label" ] && has=yes
+joined="$*"
+case "$joined" in *get-download-url-for-layer*) layer="${joined##*--layer-digest }"; layer="${layer%% *}" ;; esac
 [ -s "$FAKE_STORE/$repo" ] && has=yes
 case "$*" in
   "sts get-caller-identity --query Account --output text") echo 688090942172 ;;
@@ -34,14 +47,24 @@ case "$*" in
   "ecr describe-images "*)
     [ -z "${FAKE_ECR_ERROR:-}" ] || { echo "An error occurred ($FAKE_ECR_ERROR) when calling the DescribeImages operation" >&2; exit 254; }
     [ "$has" = yes ] || { echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254; } ;;
+  "ecr get-download-url-for-layer "*)
+    [ -f "$FAKE_STORE/ecr-blob-$layer" ] || { echo "An error occurred (LayerInaccessibleException) when calling the GetDownloadUrlForLayer operation" >&2; exit 254; }
+    echo "file://$FAKE_STORE/ecr-blob-$layer" ;;
   "ecr batch-get-image "*)
+    manifest_file="$FAKE_STORE/ecr-digest-$repo-$digest.manifest"
+    if [ -s "$FAKE_STORE/$repo" ]; then
+      synth="$(sed -n 's/^label=//p' "$FAKE_STORE/$repo")"
+      manifest_file="$FAKE_STORE/synth-$repo.manifest"
+      "$(dirname "$0")/../fake-image" manifest "$repo" "$synth" > "$manifest_file"
+      "$(dirname "$0")/../fake-image" config "$repo" "$synth" > "$FAKE_STORE/ecr-blob-sha256:$("$(dirname "$0")/../fake-image" config "$repo" "$synth" | sha256sum | cut -d ' ' -f1)"
+    fi
     python3 -I -c '
 import json, sys
 from pathlib import Path
 
 manifest = Path(sys.argv[1]).read_bytes().decode()
 media_type = json.loads(manifest)["mediaType"] if manifest.startswith("{") else "application/vnd.oci.image.manifest.v1+json"
-print(json.dumps({"imageManifest": manifest, "imageManifestMediaType": media_type}))' "$FAKE_STORE/ecr-digest-$repo-$digest.manifest" ;;
+print(json.dumps({"imageManifest": manifest, "imageManifestMediaType": media_type}))' "$manifest_file" ;;
   "ecr put-image "*)
     python3 -I -c '
 import hashlib, json, sys
@@ -97,11 +120,13 @@ case "$1" in
   push)
     ref="${!#}"; ref="${ref##*/}"; repo="${ref%%:*}"; tag="${ref#*:}"
     lbl="$(cat "$HOME/localtag/$ref" 2>/dev/null || true)"
-    digest="sha256:$(printf '%s' "$repo:$lbl" | sha256sum | cut -c1-64)"
+    manifest="$("$(dirname "$0")/../fake-image" manifest "$repo" "$lbl")"
+    digest="sha256:$(printf '%s' "$manifest" | sha256sum | cut -c1-64)"
+    "$(dirname "$0")/../fake-image" config "$repo" "$lbl" > "$FAKE_STORE/ecr-blob-sha256:$("$(dirname "$0")/../fake-image" config "$repo" "$lbl" | sha256sum | cut -d ' ' -f1)"
     printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-$repo-$tag.label"
     printf '%s\n' "$digest" > "$FAKE_STORE/ecr-$repo-$tag.digest"
     printf '%s\n' "$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.label"
-    printf '%s' "$repo:$lbl" > "$FAKE_STORE/ecr-digest-$repo-$digest.manifest" ;;
+    printf '%s' "$manifest" > "$FAKE_STORE/ecr-digest-$repo-$digest.manifest" ;;
   pull) ;;
   image)
     ref="${!#}"; ref="${ref##*/}"; repo="${ref%%@*}"; digest="${ref#*@}"
@@ -128,7 +153,7 @@ registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" ${running:+FBX_PILOT_RELEASE="$running"} ${front_running:+FBX_PILOT_FRONT_RELEASE="$front_running"} bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
-label_digest() { echo "sha256:$(printf '%s' "fbx-$1:$2" | sha256sum | cut -c1-64)"; }
+label_digest() { echo "sha256:$("$fake/fake-image" manifest "fbx-$1" "$2" | sha256sum | cut -c1-64)"; }
 
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused a first push"
@@ -142,12 +167,16 @@ for service in exchange minio chrony front postgres; do
 done
 
 : > "$fake/log"
+started="$(date +%s)"
 run > "$fake/out" 2>&1 || fail "it refused tags already in ECR whose label is the commit"
+held_seconds=$(( $(date +%s) - started ))
+[ "$held_seconds" -lt 30 ] || fail "it took ${held_seconds} s over five tags already in ECR, not under 30 s"
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed or tagged a tag already in ECR"; fi
+if grep -q '^docker pull \|^docker run \|^docker image \|^docker buildx ' "$fake/log"; then fail "it pulled, ran or inspected an image for a tag already in ECR: $(grep '^docker pull \|^docker run \|^docker image ' "$fake/log" | head -n 1)"; fi
 if grep -q '^docker compose .* build ' "$fake/log"; then fail "it built five images that ECR already holds"; fi
 for service in exchange minio chrony front postgres; do
-  grep -qxF "docker pull -q $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/log" || fail "it did not pull fbx-$service by describe-images's digest"
-  grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(label_digest "$service" "$commit")$" "$fake/log" || fail "it did not read fbx-$service's revision label"
+  grep -qE "^aws ecr batch-get-image .*--repository-name fbx-$service .*imageDigest=$(label_digest "$service" "$commit")" "$fake/log" || fail "it did not read fbx-$service's manifest from the registry by describe-images's digest"
+  grep -qE "^aws ecr get-download-url-for-layer .*--repository-name fbx-$service " "$fake/log" || fail "it did not read fbx-$service's config blob from the registry"
   grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || fail "it did not print fbx-$service's digest for the tag already in ECR"
 done
 
@@ -220,7 +249,7 @@ grep -qxF "docker push -q $registry/fbx-front:$commit" "$fake/log" || fail "a pu
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$commit")" "$fake/out" || fail "a push of the front image alone did not print fbx-front's digest"
 echo "PASS push_images_pushes_the_front_image_alone_when_asked: deploy/aws/push-images.sh <commit> pilot front builds, labels, pushes and prints fbx-front alone"
 echo "PASS push_images_builds_only_a_clean_fbx_exchange_commit_on_origin_main: deploy/aws/push-images.sh refuses an origin not github.com/rahulgurjar1983/fbx-exchange (or none), a dirty tree and a commit not on origin/main before Docker or ECR, and takes the ssh origin form"
-echo "PASS $name: deploy/aws/push-images.sh builds the five images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
+echo "PASS $name: deploy/aws/push-images.sh builds the five images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is read through the registry API by describe-images's digest, never pulled, and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
 
 reused=push_images_unchanged_images_keep_their_digest
 reuse_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $reused: $1" >&2; exit 1; }
@@ -442,7 +471,7 @@ run_under() {
 real_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $modes: $1" >&2; exit 1; }
 mode_in() { "$real_docker" run --rm --user 0 --entrypoint stat "fbx-$1:$fixture_commit" -c %a "$2"; }
 
-held_check=push_images_checks_the_registrys_image_for_a_tag_already_in_ecr
+held_check=push_images_checks_the_registrys_image_for_a_tag_already_in_ecr_without_pulling_it
 held() {
   local service file
   for service in exchange minio chrony front postgres; do
@@ -493,27 +522,18 @@ echo "PASS $modes: deploy/aws/push-images.sh runs each built image as its own us
 
 rm -f "$fake/store/"*
 fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc'
-held 's|^COPY .*fbx-chronyc.*$|COPY --chmod=700 fbx-chronyc /usr/local/bin/fbx-chronyc|'
-rm -f "$fake/store/fbx-minio" "$fake/store/fbx-chrony" "$fake/store/fbx-front" "$fake/store/fbx-postgres"
+for service in exchange minio chrony front postgres; do echo "label=$fixture_commit" > "$fake/store/fbx-$service"; done
 : > "$fake/log"
-if run_under 022 > "$fake/out" 2>&1; then held_fail "it took fbx-exchange:$fixture_commit already in ECR whose fbx-chronyc is mode 700, though its own build is sound"; fi
-if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged an image when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
-if grep -q '^fbx-[a-z]* ' "$fake/out"; then held_fail "it printed an image line when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
-[ "$("$real_docker" run --rm --user 0 --entrypoint stat "fake-ecr-$run_id/fbx-exchange:held" -c %a /usr/local/bin/fbx-chronyc)" = 700 ] || held_fail "the planted registry fbx-exchange's fbx-chronyc is not mode 700"
-grep -qF "$registry/fbx-exchange@$(digest_of exchange)" "$fake/out" || held_fail "its refusal did not name the registry's fbx-exchange by digest"
-grep -qF "immutable" "$fake/out" || held_fail "its refusal did not say the tag is immutable"
-grep -qF "new commit" "$fake/out" || held_fail "its refusal did not say a new commit is needed"
-
-rm -f "$fake/store/"*
-held 's|^$||'
-: > "$fake/log"
-run_under 022 > "$fake/out" 2>&1 || held_fail "it refused sound images already in ECR with the commit's label: $(tail -n 3 "$fake/out")"
+started="$(date +%s)"
+run_under 022 > "$fake/out" 2>&1 || held_fail "it refused images already in ECR with the commit's label: $(tail -n 3 "$fake/out")"
+held_seconds=$(( $(date +%s) - started ))
+[ "$held_seconds" -lt 30 ] || held_fail "it took $held_seconds s over five images already in ECR, not under 30 s"
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged a tag already in ECR"; fi
+if grep -q '^docker pull \|^docker run \|^docker image \|^docker compose .* build ' "$fake/log"; then held_fail "it pulled, ran or built for images already in ECR: $(grep '^docker pull \|^docker run \|^docker image \|^docker compose .* build ' "$fake/log" | head -n 1)"; fi
 for service in exchange minio chrony front postgres; do
-  grep -q "^docker run .* $registry/fbx-$service@$(digest_of "$service") " "$fake/log" || held_fail "it did not run its check on the registry's fbx-$service by digest"
   grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || held_fail "it did not print the registry's fbx-$service digest"
 done
-echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh runs the check on the registry's image by the digest it prints, not on its own build; one whose fbx-chronyc is mode 700 is refused before any push or image line (the other four absent from ECR are not pushed either), naming the digest and saying the tag is immutable and a new commit is needed; sound registry images are taken"
+echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh reads the image's revision label through the registry API (manifest, then config blob) and prints the digest describe-images gives, with no pull, no run and no build, in $held_seconds s (limit 30 s); the as-deployed run belongs to the push that put the tag there"
 
 runtime=push_images_runs_each_image_as_the_compose_files_do
 runtime_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $runtime: $1" >&2; exit 1; }
