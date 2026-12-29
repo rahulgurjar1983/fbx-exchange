@@ -19,6 +19,7 @@ import compare
 import migrations_additive
 import tasks
 from ci_release_evidence import page_only
+from release import net_image
 
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
 SETTINGS = "deploy/aws/pilot-settings.json"
@@ -608,6 +609,9 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
             "expected_changed_files": files, **settings_after}
     notes = []
+    net = net_image(ROOT, to)
+    if net and net != net_image(ROOT, frm):
+        notes.append(("net-image", "the pinned net image changes; replacing net also restarts the exchange and front that share its network"))
     if settings_before["sign_up"] != settings_after["sign_up"]:
         notes.append(("sign-up", f"{SETTINGS} changes sign_up from {settings_before['sign_up']} to {settings_after['sign_up']}"))
     r = git("diff", "--name-status", "--no-renames", frm, to)

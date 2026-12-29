@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release import release_uses, requirements
+from release import net_image, release_uses, requirements
 
 CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions": 25, "orders": 26, "signup": 27, "listeners": 28,
          "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
@@ -231,6 +231,7 @@ KRATOS_FILES = ("kratos.yml", "compose.identity.yaml", "compose.pilot-identity.y
 
 def judge(directory, spec, budget):
     j = Judge()
+    root = Path(budget).resolve().parents[3]
     rec_b, rec_a = read(directory, "before", "record"), read(directory, "after", "record")
     fac_b, fac_a = read(directory, "before", "facts"), read(directory, "after", "facts")
     set_b, set_a = read(directory, "before", "settings"), read(directory, "after", "settings")
@@ -241,12 +242,18 @@ def judge(directory, spec, budget):
     bound = budget_seconds(budget)
     serve = fact(fac_a, "serve_seconds")
     config_b, config_a = fact(fac_b, "exchange_config"), fact(fac_a, "exchange_config")
+    target_net = net_image(root, "HEAD")
+    net_b = (fact(fac_b, "running fbx-net-1") or "").split()
+    net_a = (fact(fac_a, "running fbx-net-1") or "").split()
+    net_changed = (target_net is not None and len(net_b) == 2 and net_b[1] == "yes"
+                   and net_a == [target_net, "yes"] and net_b[0] != target_net)
+    restart_needed = net_changed or (config_b is not None and config_b != config_a)
     if config_a is None:
         j.fail("restarts", "the exchange's image and settings fingerprint is unreadable after W8, so whether it had to restart is unknown")
-    elif config_b is not None and restarted and config_b == config_a:
-        j.fail("restarts", "the exchange started again though neither its image nor its settings changed")
-    elif config_b is not None and not restarted and config_b != config_a:
-        j.fail("restarts", "the exchange's image or settings changed but it did not start again")
+    elif config_b is not None and restarted and not restart_needed:
+        j.fail("restarts", "the exchange started again without a change to its image, settings or net image")
+    elif not restarted and restart_needed:
+        j.fail("restarts", "the exchange's image, settings or net image changed but it did not start again")
     postgres_b, postgres_a = fact(fac_b, "started fbx-postgres-1"), fact(fac_a, "started fbx-postgres-1")
     if postgres_a is None:
         j.fail("restarts", "the start time of fbx-postgres-1 is unreadable after W8")
@@ -264,7 +271,7 @@ def judge(directory, spec, budget):
         after_ref = fact(fac_a, "running fbx-exchange-1")
         if before_ref != after_ref:
             j.fail("restarts", f"the exchange image changed from {before_ref} to {after_ref} but the exchange did not restart")
-        j.notes.append("the exchange was not restarted: its image and settings did not change")
+        j.notes.append("the exchange was not restarted: its image, settings and net image did not change")
     elif serve is None and fact(fac_a, "watch_done") != "1":
         j.fail("serve", "the watcher saw no first /v1/markets 200 from the new exchange and had not finished, so the time to serve is unknown")
     elif serve is None:
@@ -331,9 +338,9 @@ def judge(directory, spec, budget):
     refs = {ln.split("=", 1)[1].split("@")[0].rsplit("/", 1)[-1]: ln.split("=", 1)[1] for ln in w1}
     for container, repo in RUNNING.items():
         got = (fact(fac_a, f"running {container}") or "").split()
-        if len(got) != 2 or got[0] != refs.get(repo) or got[1] != "yes":
-            j.fail("images", f"{container} runs {got or 'nothing'}, want {refs.get(repo)} with its image id")
-    root = Path(budget).resolve().parents[3]
+        want = (target_net if container == "fbx-net-1" else None) or refs.get(repo)
+        if got != [want, "yes"]:
+            j.fail("images", f"{container} runs {got or 'nothing'}, want {want} with its image id")
     target_fifth = requirements(root, "HEAD")["FACT image FBX_POSTGRES_IMAGE="]
     from_fifth = requirements(root, spec["from"])["FACT image FBX_POSTGRES_IMAGE="]
     before_names = set()

@@ -13,7 +13,7 @@ services:
     image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
     build: !reset null
   net:
-    image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
+    image: debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
     entrypoint: ["sleep", "infinity"]
     user: "65532:65532"
     cap_drop: [ALL]
