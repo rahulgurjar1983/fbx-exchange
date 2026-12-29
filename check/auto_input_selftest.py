@@ -340,6 +340,16 @@ def main():
         check("a_compose_change_lists_the_stack_files_task_and_the_changed_file",
               auto(repo, base, tmp, "compose", lambda r: append(r, "deploy/aws/compose.pilot.yaml", "\n"), "stack",
                    {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
+        def pin_net(r):
+            path = r / "deploy/aws/compose.cert.yaml"
+            current = path.read_text().split("  net:\n", 1)[1].splitlines()[0]
+            edit(r, str(path.relative_to(r)), f"  net:\n{current}\n",
+                 f"  net:\n    image: debian:trixie-slim@sha256:{'b' * 64}\n")
+
+        check("a_pinned_net_image_change_expects_a_stack_reload_and_names_the_exchange_restart",
+              auto(repo, base, tmp, "net-pin", pin_net, "stack",
+                   {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.cert.yaml"]},
+                   notes=("net-image",)))
         check("a_site_template_change_lists_the_site_task_and_the_front_restart_and_the_caddyfile",
               auto(repo, base, tmp, "site", lambda r: append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), "stack",
                    {"expected_changed_tasks": ["The pilot's site file", "Restart the front"], "expected_changed_files": ["Caddyfile.pilot"]}))

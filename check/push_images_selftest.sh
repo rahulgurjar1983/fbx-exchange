@@ -135,8 +135,11 @@ case "$1" in
 esac
 FAKE
 chmod +x "$fake/bin/"*
-mkdir -p "$fake/repo/deploy/aws" "$fake/repo/deploy/minio" "$fake/repo/deploy/chrony" "$fake/repo/deploy/front" "$fake/repo/deploy/postgres" "$fake/repo/deploy/snapshot" "$fake/repo/check" "$fake/repo/crates/fbx-server/src"
+mkdir -p "$fake/repo/deploy/aws/rollout" "$fake/repo/deploy/minio" "$fake/repo/deploy/chrony" "$fake/repo/deploy/front" "$fake/repo/deploy/postgres" "$fake/repo/deploy/snapshot" "$fake/repo/check" "$fake/repo/crates/fbx-server/src"
 cp "$script" "$root/deploy/aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
+cp "$root/deploy/aws/rollout/release.py" "$fake/repo/deploy/aws/rollout/"
+net_image="debian:trixie-slim@sha256:$(printf 'a%.0s' {1..64})"
+printf 'services:\n  net:\n    image: %s\n' "$net_image" > "$fake/repo/deploy/aws/compose.cert.yaml"
 printf 'x-debian-snapshot: &debian-snapshot "20261101T000000Z"\n' > "$fake/repo/deploy/compose.yaml"
 printf '        DEBIAN_SNAPSHOT: "20261101T000000Z"\n' > "$fake/repo/deploy/compose.backup.yaml"
 touch "$fake/repo/Dockerfile" "$fake/repo/Cargo.toml" "$fake/repo/Cargo.lock" "$fake/repo/rust-toolchain.toml" "$fake/repo/check/production_binary.sh" \
@@ -303,6 +306,7 @@ for service in exchange minio chrony postgres; do
   grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not print the changed front image's new digest"
+grep -qxF "net $net_image" "$fake/out" || reuse_fail "the image list did not include the pinned net base"
 : > "$fake/log"
 pushed="$c2" run > "$fake/out" 2>&1 || reuse_fail "it refused a rerun whose reused tags carry the unchanged images' older revision label: $(tail -n 1 "$fake/out")"
 if grep -q '^docker push \|^docker tag \|^docker compose .* build \|^aws ecr put-image ' "$fake/log"; then reuse_fail "it built or pushed on a rerun of tags already in ECR"; fi
@@ -327,7 +331,7 @@ for service in minio chrony postgres; do
   grep -qxF "fbx-$service $registry/fbx-$service@${original_digest[$service]}" "$fake/out" || reuse_fail "it did not keep the unchanged $service digest"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not keep the unchanged front image's digest from the commit that last changed it"
-echo "PASS $reused: MinIO and Postgres keep their OCI index digests, unchanged images keep their revision labels, and immutable tags are reusable on rerun"
+echo "PASS $reused: net keeps its pinned base when front changes. MinIO and Postgres keep their OCI index digests, unchanged images keep their revision labels, and immutable tags are reusable on rerun"
 
 running_name=push_images_reuses_the_release_that_runs_not_the_stale_pointer
 running_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $running_name: $1" >&2; exit 1; }
@@ -361,6 +365,10 @@ for service in exchange minio chrony postgres; do
   grep -qxF "fbx-$service $registry/fbx-$service@$want" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out" || running_fail "it did not keep the front digest of the running release"
+grep -qxF "net $net_image" "$fake/out" || running_fail "it changed the pinned net base on a front-only release"
+if grep -qE '^aws ecr .*fbx-net|^docker (tag|push) .*fbx-net' "$fake/log"; then
+  running_fail "it tried to publish the pinned net base to ECR"
+fi
 echo "PASS $running_name: deploy/aws/push-images.sh takes the previous release from FBX_PILOT_RELEASE, the release the pilot runs, when it is set, so a stale deploy/aws/pilot-release does not make it rebuild; a front-only commit builds only the front and a commit with no image input builds nothing and keeps all five digests"
 
 running_name=push_images_reuses_the_live_page_and_rebuilds_only_the_missing_image

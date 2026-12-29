@@ -1590,6 +1590,37 @@ def run_to_w8(r):
     return None
 
 
+NET_IMAGE = "debian:trixie-slim@sha256:" + "a" * 64
+
+
+def roll_pinned_net_is_prepulled_and_its_first_recreation_allows_an_exchange_restart(rig):
+    problems = []
+    manifest = rig.repo / "compose.cert.yaml"
+    manifest.write_text(f"services:\n  net:\n    image: {NET_IMAGE}\n")
+    rig.git("add", str(manifest))
+    rig.git("commit", "-qm", "pin net")
+    rig.commit = rig.git("rev-parse", "HEAD").strip()
+    (rig.fake / "gh.json").write_text(json.dumps(evidence(sha=rig.commit)))
+    for phase in ("before", "after"):
+        for name, content in canned(phase, rig.commit).items():
+            (rig.fake / "host" / phase / f"{name}.txt").write_text(content)
+    rig.host("before", "prepull", lambda t: swap(t, "DONE\n", f"PULL rc=0 1.3 s {NET_IMAGE} present=1\nDONE\n"))
+    for step in ("U1", "U2", "U3", "W1", "U4"):
+        rc, out, err = rig.go(step=step)
+        if rc:
+            problems.append(f"{step} exited {rc}: {(out + err).strip().splitlines()[-1:]}")
+    if not any(NET_IMAGE in args.split() for args in rig.hostscript_args("prepull")):
+        problems.append("U4 did not request the pinned net base")
+    rig.host("after", "facts", lambda t: swap(swap(t, "FACT exchange_config cfg-after", "FACT exchange_config cfg-before"),
+                                                f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', rig.commit)} yes",
+                                                f"FACT running fbx-net-1 {NET_IMAGE} yes"))
+    for step in ("U6", "C2", "W8", "U7"):
+        rc, out, err = rig.go(step=step)
+        if rc:
+            problems.append(f"{step} exited {rc}: {(out + err).strip().splitlines()[-1:]}")
+    check("R.42", "the_rollout_prepulls_net_and_accepts_the_exchange_restart_when_net_changes", problems)
+
+
 def roll_w8_and_compare(rig):
     problems = []
     r = RollRig(rig.tmp / "good")
@@ -2687,8 +2718,9 @@ elif a[0] == "compose":
     front = env.get("FBX_PAGE_IMAGE") or env["FBX_FRONT_IMAGE"]
     if "--format" in a:
         model = json.loads(json.dumps(st["model"]))
-        for name, image in (("front", front), ("net", env["FBX_FRONT_IMAGE"]), ("exchange", env["FBX_EXCHANGE_IMAGE"])):
+        for name, image in (("front", front), ("exchange", env["FBX_EXCHANGE_IMAGE"])):
             model[name]["image"] = image
+        model["net"].setdefault("image", env["FBX_FRONT_IMAGE"])
         print(json.dumps({"services": model}))
     elif a[-5:] == ["up", "-d", "--no-deps", "--no-build", "front"]:
         fails = st.pop("up_fails", None)
@@ -3191,11 +3223,14 @@ def host_facts_read_the_host(rig):
         problems.append(f"facts.sh on a healthy fake host: {rc} missing {[w for w in want if w not in lines]} {err[-200:]}")
     h.state["tcp"] = TCP + "   1: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1 0 6 1\n"
     h.state["containers"]["fbx-front-1"]["id"] = "sha256:other"
+    h.state["containers"]["fbx-net-1"].update(ref=NET_IMAGE, id="sha256:net")
+    h.state["images"][NET_IMAGE] = "sha256:net"
     h.state["logs"]["fbx-exchange-1"] += "ERROR: SQLSTATE 25P04 idle-in-transaction timeout\n"
     h.save()
     rc, out, err = h.run("facts", "r")
     lines = out.splitlines()
-    for w in ("FACT listeners *:8000,*:8080,*:8443,127.0.0.1:8080", f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} no", "FACT sqlstate_25p04 1"):
+    for w in ("FACT listeners *:8000,*:8080,*:8443,127.0.0.1:8080", f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} no",
+              f"FACT running fbx-net-1 {NET_IMAGE} yes", "FACT sqlstate_25p04 1"):
         if w not in lines:
             problems.append(f"facts.sh did not report {w!r}: {out[-300:]}")
     h.state["containers"]["fbx-exchange-1"]["env"] = []
@@ -7455,7 +7490,7 @@ def page_host(rig, name, plant=None):
     caddy = {"type": "bind", "source": f"{opt}/deploy/Caddyfile.pilot", "target": "/etc/caddy/Caddyfile"}
     postgres, exchange = (f"{REGISTRY}/{r}@{digest(r, COMMIT)}" for r in ("fbx-postgres", "fbx-exchange"))
     h.state["model"] = {"exchange": {"environment": {"FBX_LISTEN": "127.0.0.1:8080", "FBX_ACCOUNT_OPEN_MAX": None, "FBX_PRICE": "$$5"}, "network_mode": "service:net"},
-                        "net": {"entrypoint": ["sleep", "infinity"], "environment": {}, "user": "65532:65532"},
+                        "net": {"image": NET_IMAGE, "entrypoint": ["sleep", "infinity"], "environment": {}, "user": "65532:65532"},
                         "front": {"network_mode": "service:net", "volumes": [caddy]},
                         "postgres": {"image": postgres, "command": ["sh", "-c", "echo $$POSTGRES_PASSWORD"],
                                      "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}]},
@@ -7467,6 +7502,8 @@ def page_host(rig, name, plant=None):
              "install": {}}
     h.state["image_cfg"] = {i: {"User": "65532:65532", "Volumes": {"/srv/cache": {}}} for i in ("sha256:f1", "sha256:pulled")}
     h.state["containers"].pop("fbx-kratos-1")
+    h.state["containers"]["fbx-net-1"].update(ref=NET_IMAGE, id="sha256:net")
+    h.state["images"][NET_IMAGE] = "sha256:net"
     h.state["containers"]["fbx-postgres-1"]["ref"] = postgres
     h.state["containers"]["fbx-install-1"]["ref"] = exchange
     for c, service in (("fbx-exchange-1", "exchange"), ("fbx-net-1", "net"), ("fbx-front-1", "front"), ("fbx-postgres-1", "postgres"), ("fbx-install-1", "install")):
@@ -7726,7 +7763,8 @@ def main():
               rollout_needs_ci_evidence, w8_without_an_input_holds_the_lock_until_it_passes,
               the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_registry_failures_stop_u1, roll_a_busy_box_stops_no_rollout, roll_asks_terraform_once,
-                roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
+                roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_pinned_net_is_prepulled_and_its_first_recreation_allows_an_exchange_restart,
+                roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_up, roll_follow_up_without_a_new_snapshot, roll_late_reading, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
