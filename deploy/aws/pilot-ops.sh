@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -13,9 +13,10 @@ today="(now() AT TIME ZONE 'UTC')::date"
 
 known_command() {
   case "$#:${1-}" in
-    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:funnel | 1:errors) ;;
+    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:funnel | 1:errors | 1:visitors) ;;
     2:stop | 2:start | 2:operator | 2:clear-link | 2:restore-link) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
-    2:funnel | 2:errors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
+    2:funnel | 2:errors | 2:visitors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
+    2:visitor-day) [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$2" +%s >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
 }
@@ -288,13 +289,18 @@ SQL
   echo "sign-up is open again; used today: $(read_only identity "SELECT coalesce((SELECT n FROM daily_count WHERE day = $today AND kind = 'registrations'), 0)") of $sign_ups_a_day"
 }
 
+funnel_rows() {
+  local since="$1" until="$2"
+  read_only kratos "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identities WHERE created_at >= $since AND created_at < $until ORDER BY created_at" > "$work/started"
+  read_only kratos "SELECT identity_id, to_char((min(verified_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_verifiable_addresses WHERE verified AND verified_at >= $since AND verified_at < $until GROUP BY identity_id" > "$work/verified"
+  read_only kratos "SELECT ic.identity_id, to_char((min(ic.created_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_credentials ic JOIN identity_credential_types t ON t.id = ic.identity_credential_type_id WHERE t.name = 'totp' AND ic.created_at >= $since AND ic.created_at < $until GROUP BY ic.identity_id" > "$work/totp"
+  read_only identity "SELECT encode(account, 'hex'), identity FROM account" > "$work/accounts"
+  read_only journal "SELECT kind, line::jsonb ->> 'account', to_char(((line::jsonb ->> 'time')::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM journal WHERE kind IN ('account_opened', 'faucet_credit', 'order_accepted', 'fill') AND (line::jsonb ->> 'time')::timestamptz >= $since AND (line::jsonb ->> 'time')::timestamptz < $until" > "$work/journal"
+}
+
 funnel() {
   local hours="$1"
-  read_only kratos "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identities WHERE created_at >= now() - interval '$hours hours' ORDER BY created_at" > "$work/started"
-  read_only kratos "SELECT identity_id, to_char((min(verified_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_verifiable_addresses WHERE verified AND verified_at IS NOT NULL AND verified_at >= now() - interval '$hours hours' GROUP BY identity_id" > "$work/verified"
-  read_only kratos "SELECT ic.identity_id, to_char((min(ic.created_at) AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM identity_credentials ic JOIN identity_credential_types t ON t.id = ic.identity_credential_type_id WHERE t.name = 'totp' AND ic.created_at >= now() - interval '$hours hours' GROUP BY ic.identity_id" > "$work/totp"
-  read_only identity "SELECT encode(account, 'hex'), identity FROM account" > "$work/accounts"
-  read_only journal "SELECT kind, line::jsonb ->> 'account', to_char(((line::jsonb ->> 'time')::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM journal WHERE kind IN ('account_opened', 'faucet_credit', 'order_accepted', 'fill') AND (line::jsonb ->> 'time')::timestamptz >= now() - interval '$hours hours'" > "$work/journal"
+  funnel_rows "now() - interval '$hours hours'" "'infinity'::timestamptz"
   python3 -I -c '
 import collections, datetime, statistics, sys
 work, hours = sys.argv[1], int(sys.argv[2])
@@ -354,15 +360,42 @@ for i in range(6):
 ' "$work" "$hours"
 }
 
+visitors() {
+  local hours="$1" day="${2-}" start end now
+  local -a options=()
+  if [ -n "$day" ]; then
+    start="$(date -u -d "$day" +%s)"
+    end=$((start + 86400))
+    options=(--day "$day")
+  else
+    now="$(date +%s)"
+    end=$(((now / 3600 + 1) * 3600))
+    start=$((end - hours * 3600))
+  fi
+  funnel_rows "to_timestamp($start)" "to_timestamp($end)"
+  read_only identity "SELECT (received_at AT TIME ZONE 'UTC')::date, message, view, count(*)
+    FROM page_error WHERE received_at >= to_timestamp($start) AND received_at < to_timestamp($end)
+    AND identity IS NULL AND status IS NULL AND code = 'visitor_event'
+    AND message IN ('sign_up_opened', 'sign_up_left', 'first_order_placed', 'navigation_used')
+    GROUP BY 1, 2, 3" > "$work/visitor-events"
+  python3 -I "$deploy/pilot-visitors.py" report "$start" "$end" "$work" "${options[@]}"
+}
+
+front_fives() {
+  if [ -f /opt/fbx/caddy/config/front-access.log ] && [ -f "$deploy/pilot-visitors.py" ]; then
+    python3 -I "$deploy/pilot-visitors.py" front-fives "$1"
+  fi
+}
+
 errors() {
-  local hours="$1" front
-  front="$(container front)"
+  local hours="$1" retained
   docker logs --since "${hours}h" "$exchange" > "$work/exchange" 2>&1
-  docker logs --since "${hours}h" "$front" > "$work/front" 2>&1
-  read_only identity "SELECT view, coalesce(status::text, '-'), coalesce(code, '-'), count(*) FROM page_error WHERE received_at >= now() - interval '$hours hours' GROUP BY view, status, code ORDER BY 4 DESC, view, status, code" > "$work/page_errors"
+  retained="$(front_fives "$hours")"
+  if [ -z "$retained" ]; then docker logs --since "${hours}h" "$(container front)" > "$work/front" 2>&1; fi
+  read_only identity "SELECT view, coalesce(status::text, '-'), coalesce(code, '-'), count(*) FROM page_error WHERE received_at >= now() - interval '$hours hours' AND code IS DISTINCT FROM 'visitor_event' GROUP BY view, status, code ORDER BY 4 DESC, view, status, code" > "$work/page_errors"
   python3 -I -c '
 import collections, json, sys
-work, hours = sys.argv[1], int(sys.argv[2])
+work, hours, retained = sys.argv[1:]
 refusals, limits, fives = collections.Counter(), collections.Counter(), collections.Counter()
 for line in open(f"{work}/exchange", errors="replace"):
     try:
@@ -381,14 +414,15 @@ for line in open(f"{work}/exchange", errors="replace"):
         fives[(status, code, route)] += 1
     else:
         refusals[(status, code, route)] += 1
-front = 0
-for line in open(f"{work}/front", errors="replace"):
-    try:
-        j = json.loads(line)
-    except ValueError:
-        continue
-    if isinstance(j, dict) and isinstance(j.get("status"), int) and 500 <= j["status"] <= 599:
-        front += 1
+front = int(retained or 0)
+if not retained:
+    for line in open(f"{work}/front", errors="replace"):
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(j, dict) and isinstance(j.get("status"), int) and 500 <= j["status"] <= 599:
+            front += 1
 print(f"API answers, last {hours} h (UTC)")
 print("4xx:")
 if refusals:
@@ -421,13 +455,12 @@ if page:
 else:
     print("  none")
 print(f"front 5xx: {front}")
-' "$work" "$hours"
+' "$work" "$hours" "$retained"
 }
 
 health() {
-  local kratos front
+  local kratos retained
   kratos="$(container kratos)"
-  front="$(container front)"
   read_only journal "
     SELECT 'writer         last record ' || round(extract(epoch FROM (now() AT TIME ZONE 'UTC') - (line::jsonb ->> 'time')::timestamp)::numeric, 1) || ' s ago (more than 5 s is a stall)' FROM journal ORDER BY seq DESC LIMIT 1"
   read_only journal "SELECT 'archive        ' || (SELECT max(seq) FROM journal) - coalesce((SELECT max(last) FROM segment), 0) || ' records not yet in a segment'"
@@ -442,7 +475,8 @@ health() {
     SELECT 'mail today     sent ' || count(*) FILTER (WHERE status = 2) || ', waiting ' || count(*) FILTER (WHERE status IN (1, 3)) || ', refused ' || count(*) FILTER (WHERE status = 4)
       || ', failed tries ' || (SELECT count(*) FROM courier_message_dispatches WHERE status = 'failed' AND created_at >= $today)
       || ' (bounces after SES took a mail show only in SES)' FROM courier_messages WHERE created_at >= $today"
-  docker logs --since 1h "$front" > "$work/front" 2>&1
+  retained="$(front_fives 1)"
+  if [ -z "$retained" ]; then docker logs --since 1h "$(container front)" > "$work/front" 2>&1; fi
   docker logs --since 1h "$kratos" > "$work/kratos" 2>&1
   docker logs --since 1h "$exchange" > "$work/exchange" 2>&1
   python3 -I -c '
@@ -456,12 +490,12 @@ def fives(path, find):
             continue
         n += isinstance(status, int) and 500 <= status <= 599
     return n
-work = sys.argv[1]
-front = fives(f"{work}/front", lambda j: j.get("status"))
+work, retained = sys.argv[1:]
+front = int(retained) if retained else fives(f"{work}/front", lambda j: j.get("status"))
 kratos = fives(f"{work}/kratos", lambda j: (j.get("http_response") or {}).get("status"))
 exchange = fives(f"{work}/exchange", lambda j: j.get("status") if j.get("kind") == "answer" else None)
 print(f"5xx last hour  front {front}, Kratos {kratos}, exchange {exchange}")
-' "$work"
+' "$work" "$retained"
   docker inspect -f 'exchange       up since {{.State.StartedAt}}, {{.RestartCount}} restarts' "$exchange"
   df -Ph / | awk 'NR == 2 {print "disk           " $5 " used, " $4 " free of " $2}'
   awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2} /^SwapTotal:/ {s = $2} /^SwapFree:/ {f = $2} END {printf "memory         %d MB free of %d MB, swap %d MB used\n", a / 1024, t / 1024, (s - f) / 1024}' /proc/meminfo
@@ -496,6 +530,8 @@ here_on_host() {
     resume-sign-up) resume_sign_up ;;
     health) health ;;
     funnel) funnel "${2:-24}" ;;
+    visitors) visitors "${2:-24}" ;;
+    visitor-day) visitors 24 "$2" ;;
     errors) errors "${2:-24}" ;;
   esac
 }
