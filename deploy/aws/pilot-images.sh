@@ -9,6 +9,10 @@ export FBX_BUILD_CACHE="type=s3,region=us-east-1,bucket=fbx-pilot-release-688090
 if [ -z "${FBX_PILOT_RELEASE:-}" ]; then
   running="$(bash "$here/pilot-running-release.sh")"
   [ -z "$running" ] || export FBX_PILOT_RELEASE="$running"
+  if [ -z "${FBX_PILOT_FRONT_RELEASE:-}" ]; then
+    front="$(bash "$here/pilot-running-release.sh" front)"
+    [ -z "$front" ] || export FBX_PILOT_FRONT_RELEASE="$front"
+  fi
 fi
 bash "$here/push-images.sh" "$commit" pilot
 echo "PASS pilot-images: the registry holds the five images of $commit; a release only pulls them"

@@ -725,6 +725,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      deployments: read
       id-token: write
     steps:
       - uses: actions/checkout@{PIN}
@@ -752,7 +753,8 @@ IDENTITY_PLANTS = {
     "the images job on a schedule too": ("pilot-images", IDENTITY.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n"), "not on a push to main and a manual start alone"),
     "the images job without its switch": ("pilot-images", IDENTITY.replace(" && vars.FBX_PILOT_IMAGES == 'hosted'", ""), "its if is"),
     "the images job with contents: write": ("pilot-images", IDENTITY.replace("      contents: read\n", "      contents: write\n"), "are not exactly"),
-    "the images job with deployments: write too": ("pilot-images", IDENTITY.replace("      id-token: write\n", "      id-token: write\n      deployments: write\n"), "are not exactly"),
+    "the images job without deployments: read": ("pilot-images", IDENTITY.replace("      deployments: read\n", ""), "are not exactly"),
+    "the images job with deployments: write": ("pilot-images", IDENTITY.replace("      deployments: read\n", "      deployments: write\n"), "are not exactly"),
     "the images job on the home runner": ("pilot-images", IDENTITY.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
     "a third deploy job with an identity token": (DEPLOY_NAME, DEPLOY_HOSTED + DEPLOY_HOSTED[DEPLOY_HOSTED.index("  hosted:\n"):].replace("  hosted:\n", "  third:\n"), IDENTITY_ONLY),
     "the hosted release job in the infra workflow": ("infra-pilot", DEPLOY_HOSTED, IDENTITY_ONLY),
@@ -1034,7 +1036,7 @@ def main():
         images = run(IDENTITY, tmp, "pilot-images")
         if images.returncode != 0:
             fails += 1
-            print(f"FAIL the images job, on main behind its switch with contents: read and id-token: write, is refused: {images.stdout}{images.stderr}")
+            print(f"FAIL the images job, on main behind its switch with contents: read, deployments: read and id-token: write, is refused: {images.stdout}{images.stderr}")
         else:
             passes += 1
         hosted = run(DEPLOY_HOSTED, tmp, DEPLOY_NAME)

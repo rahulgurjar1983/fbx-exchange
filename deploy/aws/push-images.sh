@@ -111,17 +111,23 @@ if ! [[ "$prior" =~ ^[0-9a-f]{40}$ ]] || [ "$prior" = "$commit" ] || ! git -C "$
     prior=""
   fi
 fi
-declare -A held reuse revision deploy
+prior_front="${FBX_PILOT_FRONT_RELEASE:-}"
+if [ -n "$prior_front" ] && ! { [[ "$prior_front" =~ ^[0-9a-f]{40}$ ]] && git -C "$root" cat-file -e "$prior_front^{commit}" 2>/dev/null; }; then
+  echo "FBX_PILOT_FRONT_RELEASE is '$prior_front', not a full commit this checkout holds" >&2
+  exit 1
+fi
+declare -A held reused_from revision deploy
 for service in "${services[@]}"; do
   if ecr_exists "fbx-$service" "$commit"; then held[$service]=yes; else held[$service]=no; fi
   revision[$service]="$(input_revision "$service" "$commit")"
 done
 for service in "${services[@]}"; do
-  reuse[$service]=no
-  if [ "${held[$service]}" = no ] && [ -n "$prior" ] && ecr_exists "fbx-$service" "$prior"; then
-    prior_digest="$(ecr_digest "fbx-$service" "$prior")"
-    if [ "$(inputs_digest "$service" "$commit")" = "$(inputs_digest "$service" "$prior")" ]; then
-      reuse[$service]=yes
+  source="$prior"
+  if [ "$service" = front ] && [ -n "$prior_front" ]; then source="$prior_front"; fi
+  if [ "${held[$service]}" = no ] && [ -n "$source" ] && ecr_exists "fbx-$service" "$source"; then
+    prior_digest="$(ecr_digest "fbx-$service" "$source")"
+    if [ "$(inputs_digest "$service" "$commit")" = "$(inputs_digest "$service" "$source")" ]; then
+      reused_from[$service]="$source"
       deploy[$service]="$registry/fbx-$service@$prior_digest"
     fi
   fi
@@ -134,7 +140,7 @@ to_build=()
 for build_service in "${built[@]}"; do
   service="$build_service"
   [ "$build_service" = install ] && service=exchange
-  if [ "${held[$service]:-}" != yes ] && [ "${reuse[$service]:-no}" = no ]; then
+  if [ "${held[$service]:-}" != yes ] && [ -z "${reused_from[$service]:-}" ]; then
     to_build+=("$build_service")
     deploy[$service]="fbx-$service:$commit"
   fi
@@ -194,7 +200,7 @@ for service in "${services[@]}"; do
     if [ "$same" = no ] && [[ "$label" =~ ^[0-9a-f]{40}$ ]] && [ "$(input_revision "$service" "$label")" = "${revision[$service]}" ]; then same=yes; fi
     [ "$same" = yes ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not ${revision[$service]}; it is not this commit's build: refused" >&2; exit 1; }
     deploy[$service]="$registry/fbx-$service@$digest"
-  elif [ "${reuse[$service]:-no}" = yes ]; then
+  elif [ -n "${reused_from[$service]:-}" ]; then
     docker pull -q "${deploy[$service]}" >/dev/null
   fi
 done
@@ -214,13 +220,14 @@ for service in "${services[@]}"; do
     docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
     docker push -q "$registry/fbx-$service:$commit" >/dev/null
     digest="$(ecr_digest "fbx-$service" "$commit")"
-  elif [ "${reuse[$service]:-no}" = yes ]; then
+  elif [ -n "${reused_from[$service]:-}" ]; then
     digest="${deploy[$service]#*@}"
+    source="${reused_from[$service]}"
     docker tag "${deploy[$service]}" "$registry/fbx-$service:$commit"
     docker push -q "$registry/fbx-$service:$commit" >/dev/null
     pushed_digest="$(ecr_digest "fbx-$service" "$commit")"
-    [ "$pushed_digest" = "$digest" ] || { echo "fbx-$service:$commit was pushed from the unchanged $prior image as $digest but ECR answers $pushed_digest; refused" >&2; exit 1; }
-    echo "fbx-$service is unchanged since $prior; $commit keeps its digest $digest"
+    [ "$pushed_digest" = "$digest" ] || { echo "fbx-$service:$commit was pushed from the unchanged $source image as $digest but ECR answers $pushed_digest; refused" >&2; exit 1; }
+    echo "fbx-$service is unchanged since $source; $commit keeps its digest $digest"
   else
     digest="$(ecr_digest "fbx-$service" "$commit")"
     echo "fbx-$service:$commit is already in ECR with the revision label ${revision[$service]}; tags are immutable"

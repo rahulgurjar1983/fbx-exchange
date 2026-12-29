@@ -95,9 +95,9 @@ def classify(repo, task, kind):
     path.write_text(json.dumps(data, indent=2))
 
 
-def run(repo, frm, to, out, *extra):
+def run(repo, frm, to, out, *extra, env=None):
     r = subprocess.run([sys.executable, "-I", str(repo / "deploy" / "aws" / "rollout" / "auto_input.py"), frm, to, str(out), *extra],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
     return r.returncode, r.stdout, r.stderr
 
 
@@ -271,6 +271,60 @@ def without_backup_units(repo):
 
 def check(name, problems):
     results.append((name, problems))
+
+
+def registry_cases(repo, base, tmp):
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    aws = bin_dir / "aws"
+    aws.write_text(f"#!{sys.executable} -I\n" + '''import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:5] == ["ecr", "describe-images", "--region", "us-east-1", "--repository-name"]
+assert args[6] == "--image-ids" and args[7].startswith("imageTag=")
+assert args[8:] == ["--query", "imageDetails[0].imageDigest", "--output", "text"]
+answer = json.loads(Path(os.environ["FAKE_ECR"]).read_text()).get(args[5] + ":" + args[7][9:])
+if answer is None or answer == "AccessDeniedException":
+    print(f"An error occurred ({answer or 'ImageNotFoundException'}) when calling the DescribeImages operation", file=sys.stderr)
+    sys.exit(254)
+print(answer)
+''')
+    aws.chmod(0o755)
+    registry = tmp / "ecr.json"
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ECR": str(registry)}
+    docs = prepare(repo, base, "registry-docs", lambda r: (r / "registry-note.txt").write_text("release notes\n"))
+    page = prepare(repo, base, "registry-page", lambda r: append(r, "deploy/front/site/app.js", "\n"))
+    to = prepare(repo, page, "registry-stack", lambda r: (r / "registry-note.txt").write_text("release notes\n"))
+    old, new = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    holds = {f"fbx-{name}:{base}": old for name in ("exchange", "minio", "chrony", "front", "postgres")}
+    above_stack = {f"fbx-front:{page}": new, f"fbx-front:{to}": old}
+    for name, target, images, expected, front in (
+        ("a_registry_reuse_with_no_input_changes_expects_no_restart", docs, holds, [], None),
+        ("a_missing_prior_image_with_unchanged_inputs_expects_a_stack_restart", to,
+         {**holds, **above_stack, f"fbx-minio:{base}": None}, [*ALWAYS, PAGE_TASK], page),
+        ("an_already_published_exchange_digest_change_expects_a_stack_restart", docs,
+         {**holds, f"fbx-exchange:{docs}": new}, ALWAYS, None),
+        ("a_held_target_front_equal_to_host_env_only_expects_page_removal_and_reload", to,
+         {**holds, **above_stack}, [PAGE_TASK, "Restart the stack"], page),
+        ("an_unchanged_front_reuses_the_live_page_digest_when_the_target_tag_is_absent", to,
+         {**holds, f"fbx-front:{page}": old}, [PAGE_TASK, "Restart the stack"], page),
+        ("an_ecr_access_error_refuses_the_input", to,
+         {**holds, **above_stack, f"fbx-exchange:{base}": "AccessDeniedException"}, None, page),
+    ):
+        out = tmp / f"{name}.json"
+        registry.write_text(json.dumps(images))
+        extra = ("--page-live",) if front else ()
+        code, stdout, stderr = run(repo, base, target, out, "--registry", *extra,
+                                   env={**env, "FBX_PILOT_FRONT_RELEASE": front or ""})
+        if expected is None:
+            check(name, [] if code == 2 and "AccessDeniedException" in stderr and not out.exists()
+                  else [f"want exit 2 with an ECR error and no input, got exit {code}: {stdout}{stderr}".strip()])
+            continue
+        if code != 0 or stdout.splitlines() != ["AUTO stack"] or not out.exists():
+            check(name, [f"want exit 0 and AUTO stack, got exit {code}: {stdout}{stderr}".strip()])
+            continue
+        got = json.loads(out.read_text())["expected_changed_tasks"]
+        check(name, [] if sorted(got) == sorted(expected) else [f"expected_changed_tasks is {got}, want {expected}"])
 
 
 def main():
@@ -492,6 +546,7 @@ def main():
             if code != 2 or stdout.startswith(("AUTO", "PLAN")) or not stderr.startswith(("usage: auto_input.py", "FAIL: ")):
                 problems.append(f"{label} should exit 2 with neither AUTO nor PLAN and say usage or FAIL, got exit {code}: {(stdout + stderr).strip()[:200]}")
         check("usage_errors_unknown_commits_an_empty_range_and_a_from_that_is_not_an_ancestor_exit_2", problems)
+        registry_cases(repo, base, tmp)
     failed = 0
     for name, problems in results:
         print(f"{'FAIL' if problems else 'PASS'} {name}" + (f": {'; '.join(problems)}" if problems else ""))
