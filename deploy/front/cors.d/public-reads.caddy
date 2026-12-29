@@ -1,0 +1,21 @@
+@public_read {
+	import public-paths.conf
+	method GET HEAD
+}
+header @public_read Access-Control-Allow-Origin "*"
+
+@public_preflight {
+	import public-paths.conf
+	method OPTIONS
+	header Origin *
+	header Access-Control-Request-Method GET
+	header Access-Control-Request-Method HEAD
+}
+handle @public_preflight {
+	header {
+		Access-Control-Allow-Origin "*"
+		Access-Control-Allow-Methods "GET, HEAD"
+		Access-Control-Allow-Headers Content-Type
+	}
+	respond 204
+}

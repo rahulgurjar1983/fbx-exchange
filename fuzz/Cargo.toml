@@ -3,6 +3,7 @@ name = "fbx-journal-fuzz"
 description = "Coverage-guided fuzz targets for the journal's parsers (plan 1zf); not part of the workspace build"
 version = "0.0.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 [package.metadata]

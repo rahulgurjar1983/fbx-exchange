@@ -92,7 +92,10 @@ def main():
         os.chmod(caddyfile, 0o644)
         built = False
         try:
-            caddy(prod, FRONT_CADDYFILE, [(ROOT / "deploy" / "front" / "site", "/srv/site")])
+            caddy(prod, FRONT_CADDYFILE, [
+                (FRONT_CADDYFILE.parent / "site", "/srv/site"),
+                (FRONT_CADDYFILE.parent / "cors.d", "/etc/caddy/cors.d"),
+            ])
             wait_listening(prod, 8081)
             production_does_not_serve(prod)
             caddy(cert, caddyfile, [(PAGE, target)])

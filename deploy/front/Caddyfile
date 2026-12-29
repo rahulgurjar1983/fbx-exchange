@@ -4,6 +4,7 @@
 }
 
 :8081 {
+	import cors.d/public-reads.caddy
 	@api path /v1/* /auth /auth/*
 	@reads method GET HEAD
 	handle @api {
