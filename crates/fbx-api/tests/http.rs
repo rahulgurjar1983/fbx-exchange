@@ -40,6 +40,7 @@ use tokio_postgres::{Client, NoTls};
 mod house_journey;
 mod house_routes;
 mod internal_calls;
+mod read_journal;
 
 const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
@@ -566,6 +567,10 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
     )
     .await
     .expect("the app starts");
+    listen(p, app, keys, generation).await
+}
+
+async fn listen(p: Parts, app: App, keys: Keys, generation: String) -> Server {
     let router = app.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

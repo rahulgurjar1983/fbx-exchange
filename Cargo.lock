@@ -1160,6 +1160,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libc",
+ "log",
  "num-bigint",
  "rand 0.10.3",
  "rcgen",
