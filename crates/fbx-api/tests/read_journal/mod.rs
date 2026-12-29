@@ -90,6 +90,7 @@ async fn start(p: Parts, journal: &Client) -> Server {
     writer
         .address(
             A,
+            "BTC/bitcoin-regtest",
             "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
             now_micros(),
         )
@@ -284,7 +285,7 @@ async fn every_read_stays_bounded_on_a_large_journal() {
         if path == "/v1/leaderboard" {
             let warmed = tokio::time::timeout(Duration::from_secs(300), async {
                 loop {
-                    let (status, body, _) = s
+                    let (status, _, body) = s
                         .http
                         .send_with_headers(s.addr, "GET", path, &[], Vec::new())
                         .await;
@@ -296,7 +297,10 @@ async fn every_read_stays_bounded_on_a_large_journal() {
                 }
             })
             .await;
-            assert!(warmed.is_ok(), "the leaderboard never finished its first fold");
+            assert!(
+                warmed.is_ok(),
+                "the leaderboard never finished its first fold"
+            );
         }
         let background = PLANS.take();
         seen.extend(background.iter().cloned());
