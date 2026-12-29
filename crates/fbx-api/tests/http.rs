@@ -24269,7 +24269,7 @@ async fn book_depth_requires_a_known_depth() {
 }
 
 fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 #[tokio::test]
