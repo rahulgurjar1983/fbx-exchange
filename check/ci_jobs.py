@@ -489,6 +489,10 @@ def class_table_problems(jobs, root):
     full = set(classes[ci_classes.FULL])
     if decided != full:
         found.append(f"{CLASS_TABLE}: class full runs {sorted(full)}, not every decided job of the workflow {sorted(decided)}")
+    if "mcp" in decided:
+        got, entry = ci_classes.classify("mcp/src/fbatchex_mcp.py", paths)
+        if classes[got] != ["mcp"]:
+            found.append(f"{CLASS_TABLE}: the MCP server is class {got!r} by the entry {entry!r}, which runs {classes[got]}, expected only the MCP job")
     for path in FULL_PATHS:
         got, entry = ci_classes.classify(path, paths)
         if got != ci_classes.FULL:

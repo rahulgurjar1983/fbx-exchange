@@ -1,0 +1,70 @@
+# FbatchEx MCP server
+
+mcp-name: io.github.rahulgurjar1983/fbatchex-mcp
+
+Run the FbatchEx pilot's market and account tools in an MCP host over stdio. All trading uses test money only.
+
+## Start from a checkout
+
+Install [uv](https://docs.astral.sh/uv/) and use Python 3.11 or newer. In your MCP host, set the command
+to `uvx` and the arguments to `--from`, `/absolute/path/to/fbx-exchange/mcp`, `fbatchex-mcp`.
+For hosts that use an `mcpServers` configuration, the public tools need only this entry.
+
+```json
+{
+  "mcpServers": {
+    "fbatchex": {
+      "command": "uvx",
+      "args": ["--from", "/absolute/path/to/fbx-exchange/mcp", "fbatchex-mcp"]
+    }
+  }
+}
+```
+
+`get_market` returns the market settings, reference price and `seal_interval_ms` batch cadence.
+`get_live` returns the exchange process state. Both are public.
+
+To use account tools, make a key in the pilot's Account view. Set `FBX_KEY` to the key ID and
+`FBX_SECRET` to the secret in the environment the host passes to the server. Use your host's secret
+storage for these values. A `read` or `trade` key can use `list_open_orders` and `get_balances`.
+A `trade` key can also call `claim_test_money`, `place_order`, `cancel_order` and `cancel_all`.
+Use a separate key for each running server so each has its own nonce sequence.
+
+The default exchange is `https://pilot.fbatchex.com`. Set `FBX_API_URL` in the server environment
+to use another certification exchange you trust. The override takes an HTTPS origin, or HTTP on a
+loopback literal (`127.0.0.1` or `::1`) for local testing. Each account call checks the market mode
+and gets a fresh signing generation before sending credentials.
+
+## Place and check a test order
+
+Call `get_market` for the limits, tick, lot and current reference price. Claim test funds if the
+market reports `faucet: true`. To place a limit order, give `place_order` a numeric `client_id`,
+`buy` or `sell` for `side`, integer `price` in ticks, integer `lots`, and `gtc` or `ioc` for `tif`.
+`gtc` orders stay open until filled or cancelled. `ioc` orders take part in one batch.
+
+An accepted order may still be open. Look for its ID in `list_open_orders` and pass that ID to
+`cancel_order` as `order_id`. `cancel_all` cancels every open order on the account.
+
+If a write reports `outcome: unknown`, check open orders and the [account history API](https://pilot.fbatchex.com/docs/#routes)
+before taking any further action. When repeating a placement, use the same `client_id` and order
+fields. The server sends each write once and exposes the exchange's refusal code and retry delay
+when available.
+
+## Verify locally
+
+From the repository root, run the stdio tests against the fake exchange.
+
+```sh
+uv run --locked --no-editable --project mcp --python /usr/bin/python3 python -I mcp/test_server.py
+```
+
+## Directory entries
+
+[`server.json`](server.json) is the draft for the official MCP Registry. Its PyPI package and the
+registry entry are unpublished. The command above under **Start from a checkout** uses local source.
+
+Proposed awesome-mcp-servers entry
+
+```markdown
+- [FbatchEx](https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp) - Read the BTC/USDT market, manage orders and balances, and claim test funds on the FbatchEx pilot through a local stdio server. Test money only.
+```

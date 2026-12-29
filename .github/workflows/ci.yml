@@ -825,6 +825,21 @@ jobs:
       - name: the corpus is minimised beside itself on another filesystem, with the real cargo-fuzz (plan 1zf)
         run: python3 -I check/fuzz_journal_selftest.py real
 
+  mcp:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'mcp') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: build the MCP package and test it over stdio against a loopback exchange
+        run: |
+          uv_tar="$(check/ci_download.sh "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$UV_SHA256" "uv-$UV_VERSION.tar.gz")"
+          tar -xzf "$uv_tar" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv" run --locked --no-editable --project mcp --python /usr/bin/python3 python -I mcp/test_server.py
+
   upgrade-rehearsal:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
@@ -860,7 +875,7 @@ jobs:
         run: python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"
 
   ci-gate:
-    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
+    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, mcp]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

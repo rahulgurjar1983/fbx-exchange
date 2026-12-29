@@ -58,6 +58,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 - [OpenAPI 3.1 description](/openapi.json): every public route with its fields, signing, scope and refusal codes
 - [Documentation](/docs/): the same facts for people, with one worked example
 - [Python quickstart](/docs/quickstart/): from sign-up to a first order, with nothing to install
+- [FbatchEx MCP server](https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp): run locally over stdio to read the market and trade with test money
 
 ## Optional
 
