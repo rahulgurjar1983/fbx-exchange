@@ -586,7 +586,8 @@ if [ "$kind" = stack ]; then
   esac
 fi
 
-mkdir -p "$work/driver/deploy" && cp -a "$root/deploy/aws" "$work/driver/deploy/aws" || stop "could not copy the runner's own deploy tools"
+mkdir -p "$work/driver/deploy" || stop "could not make the runner's own deploy tools directory"
+cp -a "$root/deploy/aws" "$work/driver/deploy/aws" || stop "could not copy the runner's own deploy tools"
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
