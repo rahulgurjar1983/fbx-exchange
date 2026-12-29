@@ -194,6 +194,9 @@ jobs:
       - name: clippy ${{ matrix.crate }}, libs and bins without dev-dependencies
         if: ${{ matrix.crate != 'workspace' }}
         run: for crate in ${{ matrix.crate }}; do cargo +1.96.0 clippy -p "$crate" --lib --bins --locked -- -D warnings; done
+      - name: every registered GET has a large-journal test case
+        if: ${{ matrix.crate == 'fbx-api' }}
+        run: python3 -I check/read_journal_routes.py
       - name: test ${{ matrix.crate }}, every binary reported and nothing failed, ignored or filtered out
         if: ${{ matrix.crate != 'workspace' }}
         run: |

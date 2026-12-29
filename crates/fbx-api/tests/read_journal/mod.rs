@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -222,7 +222,11 @@ fn scan(
     (found, visited)
 }
 
-fn check_plans(plans: &[Value], require_journal: bool) -> Result<(usize, u64, u64), String> {
+fn check_plans(
+    plans: &[Value],
+    require_journal: bool,
+    per_statement: bool,
+) -> Result<(usize, u64, u64), String> {
     let mut problems = Vec::new();
     let (mut statements, mut rows, mut blocks) = (0, 0, 0);
     for explained in plans {
@@ -230,15 +234,21 @@ fn check_plans(plans: &[Value], require_journal: bool) -> Result<(usize, u64, u6
         let query = explained["Query Text"].as_str().expect("the explained SQL");
         let (journal, visited) = scan(node, None, false, query, &mut problems);
         if journal {
+            let touched = count(node, "Shared Hit Blocks") + count(node, "Shared Read Blocks");
             statements += 1;
             rows += visited;
-            blocks += count(node, "Shared Hit Blocks") + count(node, "Shared Read Blocks");
+            blocks += touched;
+            if per_statement && (visited > ROW_BOUND || touched > BLOCK_BOUND) {
+                problems.push(format!(
+                    "one statement visited {visited} journal rows and touched {touched} shared blocks (bounds {ROW_BOUND} rows and {BLOCK_BOUND} blocks): {query}"
+                ));
+            }
         }
     }
     if require_journal && statements == 0 {
         problems.push("no journal statement ran".to_owned());
     }
-    if rows > ROW_BOUND || blocks > BLOCK_BOUND {
+    if !per_statement && (rows > ROW_BOUND || blocks > BLOCK_BOUND) {
         problems.push(format!(
             "{statements} statements visited {rows} journal rows and touched {blocks} shared blocks (bounds {ROW_BOUND} rows and {BLOCK_BOUND} blocks)"
         ));
@@ -259,6 +269,7 @@ async fn every_read_stays_bounded_on_a_large_journal() {
     let s = start(parts, &journal).await;
     let key = s.key(A, Scope::Read, &[]).await;
     let mut problems = Vec::new();
+    let mut seen: Vec<Value> = Vec::new();
 
     for line in include_str!("routes.tsv").lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -270,11 +281,26 @@ async fn every_read_stays_bounded_on_a_large_journal() {
         } else {
             format!("{path}?{}", query.replace("{gen}", &s.generation))
         };
-        drop(PLANS.take());
+        if path == "/v1/leaderboard" {
+            let warmed = tokio::time::timeout(Duration::from_secs(300), async {
+                loop {
+                    let (status, body, _) = s
+                        .http
+                        .send_with_headers(s.addr, "GET", path, &[], Vec::new())
+                        .await;
+                    let board: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if status == 200 && board["warming"] == false {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await;
+            assert!(warmed.is_ok(), "the leaderboard never finished its first fold");
+        }
+        let background = PLANS.take();
+        seen.extend(background.iter().cloned());
         let answer = async {
-            if path == "/v1/leaderboard/me" {
-                s.app.clear_leaderboard_for_test().await;
-            }
             match auth {
                 "public" => {
                     let (status, body) = s.http.send(s.addr, "GET", &target, &[], Vec::new()).await;
@@ -293,8 +319,13 @@ async fn every_read_stays_bounded_on_a_large_journal() {
         let started = Instant::now();
         let result = tokio::time::timeout(fbx_budget::SESSION_BOUND, answer).await;
         let elapsed = started.elapsed();
-        let plans = PLANS.take();
-        let plan_result = check_plans(&plans, reads == "journal");
+        let leaderboard = path.starts_with("/v1/leaderboard");
+        let mut plans = PLANS.take();
+        seen.extend(plans.iter().cloned());
+        if leaderboard {
+            plans = seen.clone();
+        }
+        let plan_result = check_plans(&plans, reads == "journal", leaderboard);
 
         match result {
             Ok((200, body)) => {
