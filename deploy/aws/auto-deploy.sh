@@ -586,6 +586,7 @@ if [ "$kind" = stack ]; then
   esac
 fi
 
+mkdir "$work/driver" && git -C "$root" archive HEAD deploy/aws | tar -x -C "$work/driver" || stop "could not copy the runner's own deploy tools"
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
@@ -640,6 +641,9 @@ logged() {
   set -e
   rc="${st[0]}"
   if [ "${st[1]}" != 0 ] || [ "${st[2]}" != 0 ]; then log_failed=yes; fi
+}
+logged_close() {
+  (cd "$work/driver" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" close) 2>&1 | tee -a "$log" | steps_only || true
 }
 export FBX_PILOT_RELEASE="$from"
 rc=0
@@ -702,6 +706,10 @@ reason: $reason (exit $rc)
 run: $run_url
 log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)"
 if [ "$kind" = stack ] && grep -qsE '"step":"W8","event":"end",.*"exit":0\}' "$rollout_record"; then
+  if ! grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
+    say "W8 passed and the rollout did not close; this runner's own copy of the rollout script drops its host lock"
+    logged_close
+  fi
   if grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
     status success "stack $id"
     decline_notice "deploy-plan: stack rollout $id is live with a health finding" "$failure

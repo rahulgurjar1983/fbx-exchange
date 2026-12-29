@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | late [now] | unread | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C2 <commit> <input file> | F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | superseded <commit> <input file> <what was done> <later rollout id> <later input file> | rollback | probe | late [now] | unread | runs <commit> | page-state | all <commit> <input file> [--wait] | U1 .. U12, C2 <commit> <input file> | F3 <commit> <input file> [--wait] | close"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -1384,6 +1384,15 @@ close_live() {
   fi
   echo "all: could not confirm that the host lock was dropped as rollout-$id" >&2
 }
+close_after_w8() {
+  done_ok W8 || refuse "W8 has not passed, so this rollout has no live release to close"
+  ! done_ok U12 || return 0
+  ! has all live-closed || { pass "rollout $id is already closed and its host lock dropped"; return; }
+  ask_terraform_once || refuse "Terraform did not give its outputs"
+  close_live
+  has all live-closed || refuse "could not confirm that the host lock was dropped as rollout-$id"
+  pass "rollout $id is closed and its host lock dropped"
+}
 all_stopped() {
   local rc=$?
   if [ -n "${beside:-}" ]; then kill "$beside" 2>/dev/null || true; fi
@@ -1603,5 +1612,6 @@ case "$step" in
   U10) extra_args none "$@"; pin_roll "$@"; run u10 "$@" ;;
   F3) extra_args wait "$@"; pin_roll "$@"; run f3 "$@" ;;
   U12) extra_args none "$@"; pin_roll "$@"; run u12 "$@" ;;
+  close) [ "$#" = 0 ] || refuse "close takes no commit or input"; close_after_w8 ;;
   *) echo "$usage" >&2; exit 1 ;;
 esac
