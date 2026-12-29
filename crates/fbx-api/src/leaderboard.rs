@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
-use std::time::Duration;
 
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_postgres::Client;
 
 use crate::keys::{KeyError, Keys};
 use crate::leaderboard_execution::Execution;
@@ -20,9 +20,7 @@ pub const MIN_DAYS: u64 = 2;
 pub const DEFAULT_LIMIT: usize = 50;
 /// The most rows a list may hold.
 pub const MAX_LIMIT: usize = 200;
-/// How long a folded board is served before the next read of the journal.
-pub const REFRESH: Duration = fbx_budget::LEADERBOARD_REFRESH;
-/// The records the fold reads, a page at a time.
+/// The most journal sequences the fold reads at a time.
 pub const PAGE: i64 = 5_000;
 /// The kinds of journal record the fold reads.
 pub const KINDS: &[&str] = &[
@@ -1009,9 +1007,13 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn leaderboard_salt(&self) -> Result<Vec<u8>, KeyError> {
+        let client = self.store().lock().await;
+        Self::leaderboard_salt_on(&client).await
+    }
+
+    pub(crate) async fn leaderboard_salt_on(client: &Client) -> Result<Vec<u8>, KeyError> {
         let mut fresh = [0u8; 32];
         rand::rng().fill_bytes(&mut fresh);
-        let client = self.store().lock().await;
         client
             .execute(
                 "INSERT INTO leaderboard_salt (id, salt) VALUES (true, $1) ON CONFLICT DO NOTHING",
@@ -1030,10 +1032,14 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn leaderboard_profiles(&self) -> Result<HashMap<String, Profile>, KeyError> {
-        let rows = self
-            .store()
-            .lock()
-            .await
+        let client = self.store().lock().await;
+        Self::leaderboard_profiles_on(&client).await
+    }
+
+    pub(crate) async fn leaderboard_profiles_on(
+        client: &Client,
+    ) -> Result<HashMap<String, Profile>, KeyError> {
+        let rows = client
             .query(
                 "SELECT encode(account, 'hex'), name, hidden, operator FROM leaderboard_profile",
                 &[],
@@ -1090,7 +1096,8 @@ impl Keys {
         hidden: Option<bool>,
     ) -> Result<(), Refusal> {
         let id = account.to_be_bytes().to_vec();
-        let client = self.store().lock().await;
+        let mut store = self.store().lock().await;
+        let client = store.transaction().await?;
         client
             .execute(
                 "INSERT INTO leaderboard_profile (account) VALUES ($1) ON CONFLICT DO NOTHING",
@@ -1106,6 +1113,7 @@ impl Keys {
                 .await?;
         }
         let Some(name) = name else {
+            client.commit().await?;
             return Ok(());
         };
         let current = client
@@ -1117,6 +1125,7 @@ impl Keys {
             .await?;
         let (held, recent): (Option<String>, Option<bool>) = (current.get(0), current.get(1));
         if held.as_deref() == Some(name) {
+            client.commit().await?;
             return Ok(());
         }
         if recent == Some(true) {
@@ -1129,25 +1138,11 @@ impl Keys {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => client.commit().await.map_err(Refusal::from),
             Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => {
                 Err(Refusal::Taken)
             }
             Err(e) => Err(e.into()),
         }
     }
-}
-
-/// The board the API keeps between refreshes.
-#[derive(Debug, Default)]
-pub struct Cache {
-    /// The fold.
-    pub board: Board,
-    pub(crate) rules: Rules,
-    /// The highest journal sequence folded.
-    pub cursor: u64,
-    /// When the journal was last read.
-    pub refreshed: Option<std::time::Instant>,
-    /// The salt of default names, empty until it is read.
-    pub salt: Vec<u8>,
 }

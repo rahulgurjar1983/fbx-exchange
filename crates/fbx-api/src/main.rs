@@ -2437,7 +2437,13 @@ async fn run() -> Result<ExitCode, String> {
         recovering,
     )
     .await?;
-    app.configure_leaderboard(s.leaderboard_rules).await;
+    if s.faucet {
+        app.configure_leaderboard(
+            s.leaderboard_rules,
+            s.journal_url.clone(),
+            s.keys_url.clone(),
+        );
+    }
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     app.telemetry();
@@ -2540,12 +2546,13 @@ async fn serve(
     mut watched: tokio::task::JoinSet<String>,
     walk: impl Future<Output = String> + Send + 'static,
 ) -> Result<(), String> {
-    let mut public = app.router();
-    if let Some((kratos, invites, open)) = kratos {
+    let public = if let Some((kratos, invites, open)) = kratos {
         let proxy = auth_proxy(kratos, &app, invites, open)?;
         app.start_competition_import(proxy.clone());
-        public = public.merge(proxy.router());
-    }
+        app.router().merge(proxy.router())
+    } else {
+        app.router()
+    };
     let guard = fbx_api::recovery::Guard::new(
         &recovery.data_dir,
         recovery.pilot_rules,
