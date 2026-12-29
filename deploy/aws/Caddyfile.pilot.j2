@@ -79,7 +79,7 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle_errors {
-		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && ({access_route} != "other")
+		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*')
 		handle @counter_down {
 			log_append counter_unavailable true
 			request_header -If-Match
