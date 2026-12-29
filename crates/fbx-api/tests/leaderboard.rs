@@ -281,7 +281,10 @@ fn trades(board: &mut Board, account: &str, count: u64, time: &str) {
 }
 
 fn ranking_fixture() -> Board {
-    let mut board = Board::default();
+    ranking_fixture_with(Board::default())
+}
+
+fn ranking_fixture_with(mut board: Board) -> Board {
     for account in [X, Y, Z, W, O] {
         open(&mut board, "2026-12-20T00:00:00.000000Z", account);
     }
@@ -510,4 +513,32 @@ fn a_record_the_fold_cannot_read_is_refused() {
             .fold(&rec("not a time", "account_opened", A, &json!({})))
             .is_err()
     );
+}
+
+#[test]
+fn common_holdings_and_claims_leave_one_ranked_row_and_hide_it_without_promotion() {
+    let mut board = Board::default();
+    let links = HashMap::from([(X.to_owned(), X.to_owned()), (Y.to_owned(), X.to_owned())]);
+    board.set_links(links);
+    let mut board = ranking_fixture_with(board);
+    let paid = "2026-12-21T04:00:00.000000Z";
+    balance(&mut board, paid, X, "USDT", 10_700_000_000);
+    balance(&mut board, paid, Y, "USDT", 10_300_000_000);
+    let rows = board.linked_rows(None, Period::All, now(), &profiles());
+    let out = render(&rows, &profiles(), SALT, Period::All, Sort::Return, 50);
+    assert_eq!(names(&out, "ranked"), ["alpha"], "{out}");
+    assert_eq!(listed(&out, "ranked", "alpha")["pnl"], json!("1000.000000"));
+    assert_eq!(
+        listed(&out, "ranked", "alpha")["return_percent"],
+        json!("5.00")
+    );
+    assert_eq!(
+        listed(&out, "unranked", "bravo")["reason"],
+        json!("shares a network with another account")
+    );
+    assert!(!out.to_string().contains(X));
+    let mut profile = profiles();
+    profile.get_mut(X).expect("alpha").hidden = true;
+    let hidden = render(&rows, &profile, SALT, Period::All, Sort::Return, 50);
+    assert!(names(&hidden, "ranked").is_empty(), "{hidden}");
 }

@@ -23143,20 +23143,22 @@ async fn with_open_registration_the_faucet_pays_one_network_no_more_claims_than_
 }
 
 #[tokio::test]
-async fn with_invitations_enforced_the_faucet_has_no_per_network_limit() {
+async fn with_invitations_enforced_the_faucet_quota_is_still_shared_across_accounts() {
     let s = server().await;
+    let mut keys = Vec::new();
     for n in 0..=fbx_budget::FAUCET_PER_UNIT {
         let account = AccountId::new(u128::from(n) + 1);
         s.app.open_account(account).await.expect("provisioned");
-        let key = s.key(account, Scope::Trade, &[]).await;
-        let (status, v) = claim(&s, &key, "198.51.100.7").await;
-        assert_eq!(
-            status,
-            200,
-            "claim {} from one network, with invitations enforced: {v}",
-            n + 1
-        );
+        keys.push(s.key(account, Scope::Trade, &[]).await);
     }
+    let (last, first) = keys.split_last().expect("keys");
+    for key in first {
+        let (status, v) = claim(&s, key, "198.51.100.7").await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let (status, v) = claim(&s, last, "198.51.100.7").await;
+    assert_eq!((status, &v["code"]), (429, &json!("faucet_rate")), "{v}");
+    assert_eq!(claim(&s, last, "198.51.100.8").await.0, 200);
 }
 
 const PILOT_OPERATOR_SECRETS: [&str; 2] = [
@@ -24579,4 +24581,128 @@ async fn a_signed_account_names_itself_once_a_day_and_can_hide() {
     );
     let (status, _) = s.call_unsigned("GET", "/v1/leaderboard/me").await;
     assert_eq!(status, 401, "the caller's row needs a key or a session");
+}
+
+#[tokio::test]
+async fn faucet_links_persist_across_addresses_and_a_refused_claim_does_not_consume_the_network() {
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            open_registration: true,
+            ..config()
+        },
+    )
+    .await;
+    let admin = connect(&s.parts.identity_admin).await;
+    let identities = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+    ];
+    let mut keys = Vec::new();
+    for (account, identity) in [A, B].into_iter().zip(identities) {
+        s.app.open_account(account).await.expect("provisioned");
+        admin
+            .execute(
+                "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'open')",
+                &[&identity, &account.get().to_be_bytes().to_vec()],
+            )
+            .await
+            .expect("account mapping");
+        admin
+            .execute(
+                "INSERT INTO competition_mail (mailbox, identity) VALUES ('fixture', $1)",
+                &[&identity],
+            )
+            .await
+            .expect("legacy aliases recorded");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    assert_eq!(claim(&s, &keys[0], "198.51.100.7").await.0, 200);
+    let (status, answer) = claim(&s, &keys[0], "198.51.100.7").await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (409, &json!("faucet_used")),
+        "{answer}"
+    );
+    let (status, answer) = claim(&s, &keys[1], "198.51.100.8").await;
+    assert_eq!(
+        (status, &answer["code"]),
+        (429, &json!("faucet_rate")),
+        "{answer}"
+    );
+    let rows: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM competition_faucet WHERE kind = 'network' AND n > 0",
+            &[],
+        )
+        .await
+        .expect("counts")
+        .get(0);
+    assert_eq!(rows, 1);
+}
+
+#[tokio::test]
+async fn normalised_mail_and_used_key_ranges_link_accounts_transitively() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let admin = connect(&s.parts.identity_admin).await;
+    for account in [A, B, C] {
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
+    }
+    for (account, identity) in [A, B].into_iter().zip([
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+    ]) {
+        admin
+            .execute(
+                "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'open')",
+                &[&identity, &account.get().to_be_bytes().to_vec()],
+            )
+            .await
+            .expect("legacy account");
+        admin
+            .execute(
+                "INSERT INTO competition_mail (mailbox, identity) VALUES ('fixture', $1)",
+                &[&identity],
+            )
+            .await
+            .expect("normalised mailbox");
+    }
+    for (account, range, from) in [
+        (B, "198.51.100.0/24", "198.51.100.3"),
+        (C, "198.51.100.64/26", "198.51.100.67"),
+    ] {
+        let key = s.key(account, Scope::Read, &[range]).await;
+        let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, answer) = s
+            .signed_with(
+                &key,
+                n,
+                "GET",
+                "/v1/balance",
+                &Value::Null,
+                &[("x-forwarded-for", from.to_owned())],
+            )
+            .await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    archived_to_the_head(&s, &clock).await;
+    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+    assert_eq!(status, 200, "{board}");
+    let rows = board["unranked"].as_array().expect("rows");
+    assert_eq!(rows.len(), 3, "{board}");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["reason"] == "shares a network with another account")
+            .count(),
+        2,
+        "{board}"
+    );
+    let first = s.key(A, Scope::Read, &[]).await;
+    let (status, own) = s
+        .call(&first, "GET", "/v1/leaderboard/me", Value::Null)
+        .await;
+    assert_eq!((status, &own["reason"]), (200, &json!("no_claim")), "{own}");
 }

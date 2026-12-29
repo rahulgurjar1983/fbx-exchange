@@ -11,6 +11,7 @@ services:
     environment:
       FBX_FEED_URL: https://page-feed:8443/products/BTC-USDT/book?level=1
       FBX_FEED_CA: /run/fbx-fixture/feed-ca.pem
+      FBX_LEADERBOARD_MIN_DAYS: ${FBX_LEADERBOARD_MIN_DAYS:-2}
     volumes:
       - ${FBX_PAGE_FIXTURE:?FBX_PAGE_FIXTURE must name the page check's fixture directory}/ca.pem:/run/fbx-fixture/feed-ca.pem:ro
     depends_on:

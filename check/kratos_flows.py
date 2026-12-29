@@ -294,6 +294,26 @@ def flows(kratos, admin, mailpit, restart, invites):
         fail(f"a differently cased listed address must register: {status} {answer}")
     passed("a listed address registers in a different letter case")
 
+    handle = secrets.token_hex(6)
+    original = chr(64).join((f"p.{handle}+first", "gmail.com"))
+    alias = chr(64).join((f"P{handle}+second", "GOOGLEMAIL.COM"))
+    for address in (original, alias.lower()):
+        invite(invites, address)
+    alias_check = Client(kratos)
+    alias_flow = start(alias_check, "registration")
+    status, answer = submit(alias_check, "registration", alias_flow,
+                            {"method": "password", "traits": {"email": original}, "password": password})
+    if status != 200 or answer.get("identity", {}).get("traits", {}).get("email") != original:
+        fail(f"registration with an alias did not preserve its delivery address (HTTP {status})")
+    settled_mail(admin, mailpit, original, 1)
+    alias_check = Client(kratos)
+    alias_flow = start(alias_check, "registration")
+    status, answer = submit(alias_check, "registration", alias_flow,
+                            {"method": "password", "traits": {"email": alias}, "password": password})
+    if status != 400 or answer.get("code") != "signup_address":
+        fail(f"signup with the same normalised mailbox answered HTTP {status} with {answer.get('code')}")
+    passed("Gmail case, plus and dot aliases share one sign-up while mail goes to the supplied address")
+
     first = settled_mail(admin, mailpit, email, 1)[0]
     words = " ".join([first.get("Subject", ""), first.get("Text", ""), first.get("HTML", "")])
     if not re.search(r"\b\d{6}\b", first.get("Text", "")):

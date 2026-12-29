@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -14,7 +14,7 @@ today="(now() AT TIME ZONE 'UTC')::date"
 known_command() {
   case "$#:${1-}" in
     1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:funnel | 1:errors) ;;
-    2:stop | 2:start) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
+    2:stop | 2:start | 2:operator | 2:clear-link | 2:restore-link) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
     2:funnel | 2:errors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
     *) return 1 ;;
   esac
@@ -232,6 +232,26 @@ start() {
   set_state active || fail "the sign-in of this account no longer exists"
   echo "sign-in open again for $account, with the same password and second factor"
   echo "its revoked keys stay revoked and its cancelled orders stay cancelled"
+}
+
+leaderboard_account() {
+  local action="$1" known
+  known="$(read_only journal "SELECT 1 FROM journal WHERE kind = 'account_opened' AND line::jsonb ->> 'account' = '$account' LIMIT 1")"
+  [ "$known" = 1 ] || fail "no open account $account is known here"
+  case "$action" in
+    operator)
+      psql_in identity -c "INSERT INTO leaderboard_profile (account, operator) VALUES (decode('$account', 'hex'), true) ON CONFLICT (account) DO UPDATE SET operator = true"
+      echo "marked $account as an operator on the leaderboard"
+      ;;
+    clear-link)
+      psql_in identity -c "INSERT INTO competition_link_override (account) VALUES (decode('$account', 'hex')) ON CONFLICT DO NOTHING"
+      echo "cleared the automatic leaderboard links for $account"
+      ;;
+    restore-link)
+      psql_in identity -c "DELETE FROM competition_link_override WHERE account = decode('$account', 'hex')"
+      echo "restored automatic leaderboard linking for $account"
+      ;;
+  esac
 }
 
 pause_sign_up() {
@@ -471,6 +491,7 @@ here_on_host() {
     who) who ;;
     stop) stop ;;
     start) start ;;
+    operator | clear-link | restore-link) leaderboard_account "$1" ;;
     pause-sign-up) pause_sign_up ;;
     resume-sign-up) resume_sign_up ;;
     health) health ;;

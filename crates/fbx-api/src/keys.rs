@@ -1534,6 +1534,17 @@ impl Keys {
         need: Scope,
         ip: IpAddr,
     ) -> Result<Admission, KeyError> {
+        self.admit_request(id, nonce, need, ip, false).await
+    }
+
+    pub(crate) async fn admit_request(
+        &self,
+        id: [u8; 16],
+        nonce: u64,
+        need: Scope,
+        ip: IpAddr,
+        competition: bool,
+    ) -> Result<Admission, KeyError> {
         if let Some(hook) = &self.hook {
             hook(FencePoint::Admit).await;
         }
@@ -1550,11 +1561,6 @@ impl Keys {
             if state != "active" || nonce <= last_nonce {
                 Admission::Refused
             } else {
-                tx.execute(
-                    "UPDATE api_key SET last_nonce = $2 WHERE id = $1",
-                    &[&id.as_slice(), &nonce],
-                )
-                .await?;
                 let permissions: Vec<String> = row.get(1);
                 let ranges: Vec<String> = row.get(2);
                 let ranges: Vec<IpNet> = ranges
@@ -1564,15 +1570,43 @@ impl Keys {
                             .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
                     })
                     .collect::<Result<_, _>>()?;
-                if !read_permissions(&permissions)?.allows(need) {
+                let matched = ranges
+                    .iter()
+                    .filter(|range| range.contains(&ip))
+                    .max_by_key(|range| range.prefix_len());
+                let answer = if !read_permissions(&permissions)?.allows(need) {
                     Admission::Permission
-                } else if !ranges.is_empty() && !ranges.iter().any(|r| r.contains(&ip)) {
+                } else if !ranges.is_empty() && matched.is_none() {
                     Admission::Address
                 } else {
                     Admission::Admitted {
                         open: ranges.is_empty(),
                     }
+                };
+                let network =
+                    if competition && matches!(answer, Admission::Admitted { open: false }) {
+                        matched
+                            .and_then(|range| {
+                                let floor = if ip.is_ipv4() { 24 } else { 64 };
+                                IpNet::new(ip, range.prefix_len().max(floor)).ok()
+                            })
+                            .map(|network| network.trunc().to_string())
+                    } else {
+                        None
+                    };
+                if let Some(network) = network {
+                    tx.execute(
+                        "WITH used AS (UPDATE api_key SET last_nonce = $2 WHERE id = $1 RETURNING account)                          INSERT INTO competition_key_range (account, network)                          SELECT account, $3::text::inet FROM used WHERE true ON CONFLICT DO NOTHING",
+                        &[&id.as_slice(), &nonce, &network],
+                    ).await?;
+                } else {
+                    tx.execute(
+                        "UPDATE api_key SET last_nonce = $2 WHERE id = $1",
+                        &[&id.as_slice(), &nonce],
+                    )
+                    .await?;
                 }
+                answer
             }
         } else {
             Admission::Refused
