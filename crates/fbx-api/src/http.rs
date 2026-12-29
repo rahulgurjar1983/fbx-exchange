@@ -2741,6 +2741,7 @@ impl App {
 
 const UNMATCHED_ROUTE: &str = "unmatched";
 
+#[derive(Clone)]
 struct AnswerCode(String);
 
 #[derive(Debug, Default)]
@@ -8520,12 +8521,8 @@ fn book_answer(
         });
         asks.sort_by_key(|order| (order.price.ticks(), order.batch, order.lots.get()));
         (
-            bids.into_iter()
-                .map(resting_order_json)
-                .collect::<Vec<_>>(),
-            asks.into_iter()
-                .map(resting_order_json)
-                .collect::<Vec<_>>(),
+            bids.into_iter().map(resting_order_json).collect::<Vec<_>>(),
+            asks.into_iter().map(resting_order_json).collect::<Vec<_>>(),
         )
     } else {
         let mut bid_map: BTreeMap<u64, u128> = BTreeMap::new();
