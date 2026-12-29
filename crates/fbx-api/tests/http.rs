@@ -35,6 +35,8 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+mod batch_start;
+
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22).
 mod house_journey;
@@ -753,19 +755,23 @@ fn order(client_id: u64, side: &str, price: u64, lots: u64) -> Value {
 
 #[tokio::test]
 async fn a_signed_place_answers_with_the_watermark_of_its_record_once_archived() {
-    let s = server().await;
-    let key = trader(&s, A).await;
-    let (status, v) = s
-        .call(&key, "POST", "/v1/orders", order(7, "buy", 10_000_000, 2))
-        .await;
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let key = ticking(&clock, trader(&s, A)).await;
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(7, "buy", 10_000_000, 2)),
+    )
+    .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["reply"], "accepted");
     assert_eq!(v["order"], v["watermark"]["seq"]);
     assert_eq!(v["watermark"]["gen"], s.generation);
     assert_eq!(v["generation"], s.generation);
-    let (status, again) = s
-        .call(&key, "POST", "/v1/orders", order(7, "buy", 10_000_000, 2))
-        .await;
+    let (status, again) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(7, "buy", 10_000_000, 2)),
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(again["order"], v["order"], "a repeated client order id");
     assert_eq!(again["watermark"], v["watermark"]);
@@ -21477,7 +21483,10 @@ async fn band_server_every(
             .await
             .expect("start")
     };
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let every = micros_of(seal_interval);
+    let boundary = now_micros().get().next_multiple_of(every);
+    let start = UtcMicros::new(boundary + micros_of(Duration::from_millis(1)));
+    let clock = Arc::new(ManualClock::new(start, HEALTHY));
     let feed = Arc::new(FixedFeed::new(None));
     let s = Box::pin(serve_writer_with_feed(
         p,
@@ -24238,9 +24247,6 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
-    let before = outcomes_and_clears(&admin).await.0;
-    let aligned = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
     let (status, v) = s
         .call(&keys[0], "GET", "/v1/orders/history", Value::Null)
         .await;
