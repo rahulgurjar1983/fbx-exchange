@@ -23350,6 +23350,10 @@ async fn public_trades_and_candles_wait_for_a_public_outcome() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey through three buckets and two pages"
+)]
 async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_one() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
