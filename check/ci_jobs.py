@@ -791,8 +791,8 @@ def identity_problems(workflow, jobs, name):
                 found.append(f"{where}: asks for an identity token AWS may trust; {IDENTITY_ONLY}")
             continue
         condition, grants = held
-        if triggers(workflow) != {"push": {"branches": ["main"]}}:
-            found.append(f"{where}: its workflow runs on {triggers(workflow)!r}, not on a push to main alone")
+        if triggers(workflow) != {"push": {"branches": ["main"]}, "workflow_dispatch": None}:
+            found.append(f"{where}: its workflow runs on {triggers(workflow)!r}, not on a push to main and a manual start alone")
         if " ".join(str(job.get("if", "")).split()) != condition:
             found.append(f"{where}: its if is {job.get('if')!r}, not {condition!r}")
         if job.get("permissions") != grants or workflow.get("permissions") != {}:

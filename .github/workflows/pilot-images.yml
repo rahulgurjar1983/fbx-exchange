@@ -3,6 +3,7 @@ name: pilot-images
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
