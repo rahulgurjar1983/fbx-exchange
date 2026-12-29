@@ -17,7 +17,7 @@ decline_wait_max_s=21600
 check_start_s=3600
 late_unread_max=3
 late_unread_s=1200
-step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe late unread runs page-state all U1 U2 U3 C2 U4 U6 U7 U8 U9 U10 F3 U12 page-release "
+step_ids=" W1 W2 W3 W4 W5 W6 W7 W8 W8R superseded W9 rollback probe late unread runs page-state all U1 U2 U3 C2 U4 U6 U7 U8 U9 U10 F3 U12 close page-release "
 before_play=" U1 U2 U3 W1 U4 U6 C2 "
 
 say() { echo "auto-deploy: $*"; }
@@ -586,6 +586,8 @@ if [ "$kind" = stack ]; then
   esac
 fi
 
+mkdir -p "$work/driver/deploy" || stop "could not make the runner's own deploy tools directory"
+cp -a "$root/deploy/aws" "$work/driver/deploy/aws" || stop "could not copy the runner's own deploy tools"
 git -C "$root" checkout -q --detach "$to" 2>/dev/null || stop "could not check out $to"
 [ -z "$(git -C "$root" status --porcelain)" ] || stop "the checkout has changes; the rollout runs a clean checkout"
 
@@ -640,6 +642,9 @@ logged() {
   set -e
   rc="${st[0]}"
   if [ "${st[1]}" != 0 ] || [ "${st[2]}" != 0 ]; then log_failed=yes; fi
+}
+logged_close() {
+  (cd "$work/driver" && env -u SSH_AUTH_SOCK bash deploy/aws/pilot-rollout.sh "$id" close) 2>&1 | tee -a "$log" | steps_only || true
 }
 export FBX_PILOT_RELEASE="$from"
 rc=0
@@ -702,6 +707,10 @@ reason: $reason (exit $rc)
 run: $run_url
 log on the deploy runner: $shown_logs/$id.log (input $shown_logs/$id.input.json, rollout record ~/.config/fbx/pilot-rollout-$id.jsonl)"
 if [ "$kind" = stack ] && grep -qsE '"step":"W8","event":"end",.*"exit":0\}' "$rollout_record"; then
+  if ! grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
+    say "W8 passed and the rollout did not close; this runner's own copy of the rollout script drops its host lock"
+    logged_close
+  fi
   if grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
     status success "stack $id"
     decline_notice "deploy-plan: stack rollout $id is live with a health finding" "$failure

@@ -7243,6 +7243,30 @@ def a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock(rig):
     check("G.24", "a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock", problems)
 
 
+def close_drops_the_lock_of_a_rollout_whose_play_passed_and_refuses_one_whose_play_did_not(rig):
+    problems = []
+    r = lock_rig(rig, "close-after-w8")
+    r.host("after", "facts", lambda t: t.replace("FACT exchange_restarts 0", "FACT exchange_restarts 1"))
+    rc, out, err = r.go()
+    events = r.steps()
+    if rc == 0 or ("W8", "end", 0) not in events or ("U7", "end", 21) not in events or held_by(r) != "rollout-r":
+        problems.append(f"without the automatic release a failed U7 should keep the lock: exit {rc}, lock {held_by(r)}, steps {events[-4:]} {(out + err)[-300:]}")
+    rc, out, err = r.go(step="close")
+    events = r.steps()
+    if rc != 0 or held_by(r) is not None or ("all", "live-closed", None) not in events or r.hostscript_args("lock")[-1:] != ["drop rollout-r"]:
+        problems.append(f"close should drop the rollout's own lock and record live-closed: exit {rc}, lock {held_by(r)}, steps {events[-3:]} {(out + err)[-300:]}")
+    rc, out, err = r.go(step="close")
+    if rc != 0:
+        problems.append(f"a second close should find nothing left to do: exit {rc} {(out + err)[-200:]}")
+    e = lock_rig(rig, "close-before-w8")
+    (e.fake / "fail-play").touch()
+    rc, out, err = e.go()
+    rc, out, err = e.go(step="close")
+    if rc == 0 or held_by(e) != "rollout-r" or "FAIL close:" not in err:
+        problems.append(f"close after a failed W8 should refuse and keep the lock: exit {rc}, lock {held_by(e)} {(out + err)[-200:]}")
+    check("G.25", "close_drops_the_lock_of_a_rollout_whose_play_passed_and_refuses_one_whose_play_did_not", problems)
+
+
 def older_page_on_host(r):
     r.git("checkout", "-q", "-b", "side")
     (r.root / "side").write_text("x\n")
@@ -7704,6 +7728,7 @@ def main():
                 roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted,
                 a_stop_before_the_play_releases_the_rollouts_own_lock, a_stop_before_the_play_never_releases_another_rollouts_lock,
                 a_stop_at_or_after_the_play_keeps_the_lock, a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock,
+                close_drops_the_lock_of_a_rollout_whose_play_passed_and_refuses_one_whose_play_did_not,
                 a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
                 a_kill_during_the_decline_leaves_an_id_that_cannot_resume, a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id)
     for test in serial:
