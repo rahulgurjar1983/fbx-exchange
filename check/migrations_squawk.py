@@ -26,6 +26,7 @@ BASELINE = {
         "constraint-missing-not-valid": "already applied on every database; already applied; CHECK on the small api_key table",
         "disallowed-unique-constraint": "already applied on every database; unique on the small api_key table",
     },
+    f"{A}/V13__competition.sql": {"require-concurrent-index-creation": "index on a table created in the same file, empty when built"},
     f"{A}/V6__key_origin.sql": {"constraint-missing-not-valid": "already applied; CHECK on the small api_key table"},
     f"{A}/V7__production_key_request.sql": {"constraint-missing-not-valid": "already applied; CHECK on a small key-request table"},
     f"{A}/V8__pending_key_changes.sql": {"constraint-missing-not-valid": "already applied; CHECK on a small pending-change table"},

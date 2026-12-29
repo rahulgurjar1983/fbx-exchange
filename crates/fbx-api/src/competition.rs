@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use rand::Rng;
+use rand::RngExt;
 
 use crate::http::{address_unit, wide_unit};
 use crate::keys::{KeyError, Keys};

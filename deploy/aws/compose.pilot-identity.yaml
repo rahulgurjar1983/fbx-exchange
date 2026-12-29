@@ -14,7 +14,6 @@ services:
       FBX_PAGE_ORIGIN: ${FBX_PAGE_ORIGIN:?FBX_PAGE_ORIGIN must be the pilot's https origin}
       FBX_REGISTRATION_INVITES: /run/fbx-invites/invites
       FBX_OPEN_REGISTRATION: ${FBX_OPEN_REGISTRATION:-false}
-      FBX_LEADERBOARD_PAIR_SHARE_BPS: ${FBX_LEADERBOARD_PAIR_SHARE_BPS:-}
   kratos:
     command: ["serve", "--config", "/etc/kratos/kratos.yml", "--config", "/run/fbx-secrets/kratos.smtp.yml", "--watch-courier", "--sqa-opt-out"]
     depends_on: !override
