@@ -1489,53 +1489,128 @@ def site_features_reached(page):
         b.fail(f"DN2 a_feature_without_a_way_to_reach_it_fails: openapi.json tags are {sorted(tags)}, the inventory lists {sorted(SITE_TAGS)}; list the new group in specs/001zk-page-discover.md and SITE_TAGS")
 
 
-SITE_PAGES = [("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False), ("/leaderboard/", "Leaderboard", True),
-              ("/terms/", "Help", True), ("/market/", "Market", True)]
+SITE_PAGES = [("/", "Trade"), ("/docs/", "API and agents"), ("/docs/quickstart/", "API and agents"),
+              ("/leaderboard/", "Leaderboard"), ("/terms/", "Help"), ("/market/", "Market")]
 
 
 def site_on_other_pages(run):
     ctx, page = run.context(viewport=DESKTOP)
-    want = SITE_PRIMARY + SITE_API
-    for path, current, inline in SITE_PAGES:
-        for size in (NARROW, PHONE, DESKTOP):
-            page.set_viewport_size(size)
+    for size in (NARROW, PHONE, DESKTOP):
+        page.set_viewport_size(size)
+        reference = None
+        for path, current in SITE_PAGES:
             page.goto(path)
-            use_inline = inline and size["width"] >= 1024
+            header = page.locator("body > header")
+            wordmark = header.get_by_role("img", name="FbatchEx", exact=True)
+            pill = header.get_by_text("TEST MONEY", exact=True)
+            expect(wordmark).to_be_visible()
+            expect(pill).to_be_visible()
+            boxes = [header.bounding_box()["height"], wordmark.bounding_box(), pill.bounding_box()]
+            if reference is None:
+                reference = boxes
+            elif boxes != reference:
+                b.fail(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
+            use_inline = size == DESKTOP
             if use_inline:
-                nav = page.get_by_role("navigation", name="Site", exact=True)
+                nav = header.get_by_role("navigation", name="Site", exact=True)
             else:
-                page.locator("details.sitemenu summary").click()
-                nav = page.get_by_role("navigation", name="Site menu", exact=True)
+                site_nav_keyboard(page)
+                header.locator("details.sitemenu summary").click()
+                nav = header.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav).to_be_visible()
             links = nav.get_by_role("link")
-            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
-            wanted = SITE_PRIMARY if use_inline else want
-            marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
+            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+            wanted = SITE_PRIMARY if use_inline else SITE_PRIMARY + SITE_API
+            marked = nav.locator('a[aria-current="page"]').all_text_contents()
             sideways = page.evaluate(NO_SIDEWAYS)
             small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
             if seen != wanted or marked != [current] or sideways > 0 or small:
-                b.fail(f"DN5 every_page_has_the_site_navigation: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
+                b.fail(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
-    b.passed("DN5 every_page_has_the_site_navigation: the API docs, the quickstart, the Leaderboard, the terms and the Market page each carry the same Site navigation, with their own entry marked current, at 320, 390 and 1280 wide, with 44 px targets and no sideways scroll")
+    b.passed("shared header: all pages match the front page's wordmark, money pill and navigation at 320, 390 and 1280 px")
 
 
 def market_page(run):
     ctx, page = run.context(viewport=DESKTOP)
     page.goto("/market/")
-    trades = page.request.get("/v1/trades?limit=10").json()["trades"]
-    for name in ("Recent trades", "Top of the book", "Candles"):
-        expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
     expect(page.locator("#mk-status")).to_contain_text("Updated")
-    rows = page.locator("#mk-trades tbody tr")
-    expect(rows).to_have_count(max(len(trades), 1))
-    expect(page.locator("#mk-book tbody tr")).not_to_have_count(0)
-    expect(page.locator("#mk-candles tbody tr")).not_to_have_count(0)
-    for size in (NARROW, PHONE):
-        page.set_viewport_size(size)
-        if b.sideways(page) > 0:
-            b.fail(f"DN6 the_market_page_shows_trades_book_and_candles: scrolls sideways at {size['width']} px")
     run.close(ctx)
-    b.passed("DN6 the_market_page_shows_trades_book_and_candles: /market/ shows a table of recent trades with one row per trade /v1/trades serves, the top of the book and the candles, says Updated, and does not scroll sideways at 320 or 390 px")
+
+    ctx, page = run.context(viewport=DESKTOP)
+    page.clock.set_fixed_time("2026-12-29T14:30:00Z")
+    trades = {"trades": [{"time": "2026-12-29T14:12:00Z", "price": 10003000, "volume": "120"}]}
+    book = {"bids": [{"price": 10002000, "size": "120"}, {"price": 10001000, "size": "60"}],
+            "asks": [{"price": 10004000, "size": "90"}, {"price": 10005000, "size": "30"}]}
+    candles = {"candles": [
+        {"start": "2026-12-29T14:00:00Z", "open": 10002000, "high": 10006000, "low": 10001000, "close": 10003000, "volume": "120"},
+        {"start": "2026-12-29T12:00:00Z", "open": 10001000, "high": 10003000, "low": 9999000, "close": 10000000, "volume": "60"},
+        {"start": "2026-12-27T14:00:00Z", "open": 10, "high": 10, "low": 10, "close": 10, "volume": "2"},
+    ]}
+    page.route("**/v1/trades?limit=10", market_reply(trades))
+    page.route("**/v1/book?depth=2", market_reply(book))
+    page.route("**/v1/candles?interval=1h&limit=48", market_reply(candles))
+    page.goto("/market/")
+    expect(page.locator("#mk-trades tbody tr")).to_have_text("12-29 14:12:00 100030.00 0.0120", use_inner_text=True)
+    for name, values in (("Bids", ["100020.00 0.0120", "100010.00 0.0060"]),
+                         ("Asks", ["100040.00 0.0090", "100050.00 0.0030"])):
+        table = page.get_by_role("table", name=name, exact=True)
+        expect(table.locator("tbody tr")).to_have_text(values, use_inner_text=True)
+        bars = table.locator("progress")
+        expect(bars).to_have_count(2)
+        ratios = bars.evaluate_all("bars => bars.map(bar => bar.value / bar.max)")
+        if ratios != ([1, 0.5] if name == "Bids" else [0.75, 0.25]):
+            b.fail(f"order book: {name} size bars have ratios {ratios}")
+    chart = page.get_by_role("img", name="48-hour candlestick chart")
+    expect(chart).to_be_visible()
+    expect(chart.locator("text").filter(has_text=re.compile(r"^100060\.00$"))).to_be_visible()
+    marks = chart.locator("g[data-hour]")
+    expect(marks).to_have_count(2)
+    expect(marks.nth(0)).to_have_attribute("data-hour", "2026-12-29T12:00:00.000Z")
+    expect(marks.nth(1)).to_have_attribute("data-hour", "2026-12-29T14:00:00.000Z")
+    positions = marks.locator("line").evaluate_all("lines => lines.map(line => line.x1.baseVal.value)")
+    axis_width = chart.locator(".mk-gridline").first.evaluate("line => line.x2.baseVal.value - line.x1.baseVal.value")
+    if abs(positions[1] - positions[0] - 2 * axis_width / 48) > 0.01:
+        b.fail(f"market chart: the two candles should be two hours apart, got {positions} on a {axis_width} px axis")
+    expect(page.locator("#mk-candles tbody tr")).to_have_count(48)
+    expect(page.get_by_role("row", name=re.compile("2026-12-29 13:00.*No trades in this hour"))).to_be_visible()
+    for size in (DESKTOP, PHONE, NARROW):
+        page.set_viewport_size(size)
+        boxes = [page.get_by_role("region", name=name, exact=True).bounding_box()
+                 for name in ("Recent trades", "Order book", "Candles")]
+        if size == DESKTOP:
+            layout = (len({box["y"] for box in boxes}) == 1
+                      and all(left["x"] + left["width"] <= right["x"] for left, right in zip(boxes, boxes[1:]))
+                      and boxes[-1]["x"] + boxes[-1]["width"] - boxes[0]["x"] >= 0.9 * size["width"])
+        else:
+            layout = (len({box["x"] for box in boxes}) == 1
+                      and all(top["y"] + top["height"] <= bottom["y"] for top, bottom in zip(boxes, boxes[1:])))
+        bids = page.get_by_role("table", name="Bids", exact=True).bounding_box()
+        asks = page.get_by_role("table", name="Asks", exact=True).bounding_box()
+        if not layout or bids["x"] + bids["width"] > asks["x"] or page.evaluate(NO_SIDEWAYS) > 0:
+            b.fail(f"market layout: panels or order book are misplaced at {size['width']} px: {boxes}, {bids}, {asks}")
+        expect(chart).to_be_visible()
+    page.route("**/v1/trades?limit=10", market_reply({"trades": []}))
+    page.route("**/v1/book?depth=2", market_reply({"bids": [], "asks": []}))
+    page.route("**/v1/candles?interval=1h&limit=48", market_reply({"candles": []}))
+    page.reload()
+    for message in ("No trades yet.", "No bids.", "No asks.", "No trades in the last 48 hours."):
+        expect(page.get_by_text(message, exact=True)).to_be_visible()
+    expect(chart).to_be_hidden()
+    page.route("**/v1/book?depth=2", lambda route: route.fulfill(status=503))
+    page.reload()
+    expect(page.get_by_text("Could not load the order book.", exact=True)).to_be_visible()
+    expect(page.get_by_text("No trades in the last 48 hours.", exact=True)).to_be_visible()
+    run.close(ctx)
+    b.passed("market: three panels across on desktop and stacked on phones, proportional bid and ask bars, two drawn candles around an empty hour, plus empty and error states")
+
+
+def market_reply(body):
+    return lambda route: route.fulfill(json=body)
+
+
+def public_pages(run):
+    site_on_other_pages(run)
+    market_page(run)
 
 
 def whats_new(run):
@@ -1578,8 +1653,7 @@ def site_navigation(run, page):
     b.passed("DN1 the_site_navigation_is_on_the_signed_in_page: the same links sit in the Menu panel at 320, 390, 820 and 1280 wide, the History view marks History current, and the trade view keeps its own view bar")
     site_nav_keyboard(page)
     b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
-    site_on_other_pages(run)
-    market_page(run)
+    public_pages(run)
     whats_new(run)
     site_features_reached(page)
     b.passed("DN2 a_feature_without_a_way_to_reach_it_fails: every view in app.js, every openapi.json group and every page in the inventory is reached from the navigation, and each navigation link answers 200")

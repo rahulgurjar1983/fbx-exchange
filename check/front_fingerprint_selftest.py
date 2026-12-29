@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "deploy" / "front" / "fingerprint.sh"
 SITE = ROOT / "deploy" / "front" / "site"
 TOOLS = ("sh", "sha256sum", "find", "sed", "grep", "sort", "cut")
+HEADER = re.compile(r"<header\b[^>]*>.*?</header>", re.S | re.I)
+VERSION = re.compile(r"\?v=[0-9a-f]{64}")
 
 
 def fail(message):
@@ -89,20 +91,51 @@ def accepted(tmp):
     if r.returncode != 0:
         fail(f"fingerprint.sh refused the real site: {r.stderr.strip()}")
     out = (site / "index.html").read_text()
-    refs = re.findall(r'(?:href|src)="(/[^"]*)"', out)
-    plain = re.findall(r'(?:href|src)="(/[^"]*)"', source)
+    fragment = SITE / "header.html"
+    if fragment.is_file():
+        source = source.replace("<site-header></site-header>\n", fragment.read_text())
+    out = HEADER.sub("", out)
+    source = HEADER.sub("", source)
+    matches = r'(?:href|src)="(/[^"]*)"'
+    refs = re.findall(matches, out)
+    plain = re.findall(matches, source)
     if len(refs) != len(plain) or not refs:
         fail(f"fingerprint.sh changed the number of references: {plain} -> {refs}")
     for before, after in zip(plain, refs):
-        digest = hashlib.sha256((SITE / before.lstrip("/")).read_bytes()).hexdigest()
+        digest = hashlib.sha256((site / before.lstrip("/")).read_bytes()).hexdigest()
         if after != f"{before}?v={digest}":
             fail(f"{before} became {after}, not {before}?v={digest}")
-    if re.sub(r"\?v=[0-9a-f]{64}", "", out) != source:
+    if VERSION.sub("", out) != source:
         fail("fingerprint.sh changed index.html beyond the ?v= of each reference")
     for name in ("app.css", "app.js", "icon.svg", "vendor/qrcode.js"):
         if (site / name).read_bytes() != (SITE / name).read_bytes():
             fail(f"fingerprint.sh changed {name}")
     print(f"PASS: the real site's {len(refs)} references each gain ?v=<the file's sha256> and nothing else changes: {plain}")
+
+
+def shared_header(tmp):
+    site = fresh(tmp, "header")
+    result = run(site)
+    if result.returncode != 0:
+        fail(f"the site could not be built: {result.stderr.strip()}")
+    front = HEADER.findall((site / "index.html").read_text())
+    if len(front) != 1:
+        fail("the built front page must have exactly one header")
+    for path in sorted(site.rglob("index.html")):
+        markup = path.read_text()
+        relative = path.relative_to(site)
+        if HEADER.findall(markup) != front:
+            fail(f"/{relative.as_posix().removesuffix('index.html')} header differs from the front page")
+        if (SITE / relative).read_text().count("<site-header></site-header>") != 1:
+            fail(f"{relative} does not use the shared header exactly once")
+        for href, fingerprint in re.findall(r'(?:<script src|<link[^>]+href)="(/[^"?]+)(?:\?v=([0-9a-f]{64}))?"', markup):
+            if href.endswith((".css", ".js", ".svg")):
+                digest = hashlib.sha256((site / href.lstrip("/")).read_bytes()).hexdigest()
+                if fingerprint != digest:
+                    fail(f"{relative} does not fingerprint {href}")
+    if (site / "header.html").exists():
+        fail("the shared header fragment was left in the published site")
+    print("PASS: every built page has the front page's header and fingerprints its scripts, stylesheets and icon")
 
 
 def main():
@@ -113,6 +146,7 @@ def main():
         fail("find does not take -regex (GNU findutils is required)")
     problems = []
     with tempfile.TemporaryDirectory() as tmp:
+        shared_header(tmp)
         accepted(tmp)
         for n, (case, (plant, named)) in enumerate(REFUSED.items()):
             site = fresh(tmp, f"case-{n}")

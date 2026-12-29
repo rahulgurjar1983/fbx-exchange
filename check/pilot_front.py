@@ -1,4 +1,3 @@
-import hashlib
 import http.client
 import json
 import os
@@ -227,11 +226,6 @@ def fetch(ip, port, path, tls=None, extra=""):
     return response.status, headers, body
 
 
-def fingerprinted(index):
-    return re.sub(r'((?:href|src)="/([^"?#]+))"',
-                  lambda m: f'{m.group(1)}?v={hashlib.sha256((SITE / m.group(2)).read_bytes()).hexdigest()}"', index)
-
-
 def caddy_checks(run, tmp, front_image):
     names = [("2.3", "pilot_caddy_serves_page_and_sends_v1_and_auth_to_the_exchange"),
              ("2.4", "pilot_caddy_sends_hsts_and_page_headers"),
@@ -278,7 +272,10 @@ def caddy_checks(run, tmp, front_image):
         for number, name in names:
             check(number, name, [why])
         return
-    index = fingerprinted((SITE / "index.html").read_text())
+    built = tmp / "built-site"
+    shutil.copytree(SITE, built)
+    subprocess.run(["sh", str(SITE.parent / "fingerprint.sh"), str(built)], check=True)
+    index = (built / "index.html").read_text()
     pages = {path: fetch(ip, 8443, path, tls) for path in [*SITE_PATHS, "/v1/markets", "/auth/self-service/login/browser", *ADMIN_PATHS]}
     plain = fetch(ip, 8000, "/v1/markets")
     etag = pages["/app.css"][1].get("etag", "")

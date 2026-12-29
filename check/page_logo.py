@@ -115,7 +115,7 @@ def parsed(text):
 
 def header(index, logo_text, css):
     found = re.findall(r"<svg\b.*?</svg>", index, re.S | re.I)
-    placed = re.findall(r'<h1 class="brand">(<svg\b.*?</svg>)</h1>', index, re.S)
+    placed = re.findall(r'<a class="brand" href="/">(<svg\b.*?</svg>)</a>', index, re.S)
     if len(found) != 1 or placed != found:
         return [f"index.html has {len(found)} inline svg wordmarks, not 1"], ["index.html has no header wordmark to colour"]
     bad, root = outlines("index.html's wordmark", found[0].replace(' class="', ' fill="#000000" class="'), ATTRIBUTES | {"class"})
@@ -251,9 +251,15 @@ NAMES = {"L1": "logo_svgs_are_outlines_with_no_external_reference", "L2": "logo_
          "L6": "logo_reads_as_F_and_x_keeps_its_cut_out"}
 
 
+def index_markup():
+    index = (SITE / "index.html").read_text()
+    fragment = SITE / "header.html"
+    return index.replace("<site-header></site-header>", fragment.read_text()) if fragment.is_file() else index
+
+
 def main():
     texts = {n: (SITE / n).read_text() for n in VERSIONS if (SITE / n).is_file()}
-    result = check(texts, (SITE / "app.css").read_text(), (SITE / "index.html").read_text())
+    result = check(texts, (SITE / "app.css").read_text(), index_markup())
     failed = False
     for key, name in NAMES.items():
         if result[key]:

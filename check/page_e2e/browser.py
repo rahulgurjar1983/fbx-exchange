@@ -3950,6 +3950,9 @@ def main():
             browser.close()
             return
         if os.environ.get("FBX_PAGE_ONLY") == "walk":
+            import layout_browser
+
+            layout_browser.public_pages(run)
             ctx, page, *_ = main_flow(run)
             for price in ("95000.00", "94000.00"):
                 place(page, "buy", price, "0.0001")
