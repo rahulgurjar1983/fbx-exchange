@@ -297,8 +297,9 @@ types and names. The full plan JSON stays in `$HOME/.config/fbx/pilot-auto/` on 
 ### The GitHub release role
 
 `deploy/aws/terraform/release` makes what a GitHub-hosted job needs in the pilot account: GitHub's identity
-provider, the role `fbx-pilot-images` and the private bucket for the build cache. It has its own state, so the
-automatic applies above never touch it, and an IAM change is always a person's:
+provider, the roles `fbx-pilot-images` and `fbx-pilot-release`, the private bucket for the build cache and
+release files, and the endpoint a release reaches the host's SSH through. The module has its own state,
+so the automatic applies above never touch it, and an IAM change is always a person's:
 
 ```
 AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh plan
@@ -306,9 +307,25 @@ AWS_PROFILE=fbx-pilot deploy/aws/release-tf.sh apply
 gh variable set FBX_PILOT_IMAGES --body hosted
 ```
 
-The plan adds 10 resources and changes none (9 when the account already holds the provider). From then on
-`pilot-images.yml` builds the images of each merge. To go back, delete the variable: `gh variable delete
+The images role and bucket added 10 resources (9 when the account already held the provider). The release
+role and its tunnel add 7 and change none. From then on `pilot-images.yml` builds the images of each merge.
+To go back, delete the variable: `gh variable delete
 FBX_PILOT_IMAGES`; the deploy runner builds them again.
+
+**Releases from a hosted runner.** Put the inputs in the bucket, then switch:
+
+```
+AWS_PROFILE=fbx-pilot deploy/aws/release-runner.sh seed
+gh variable set FBX_RELEASE_RUNNER --body hosted
+gh workflow run deploy-pilot.yml --ref main
+```
+
+`seed` copies the host's pinned key, the SSH key, the invite list, the SMTP file, the age recipients, the Terraform
+outputs and the last three rollouts' records. Run it again when one of them changes, such as a new invite. The records
+and full logs of hosted releases are in the bucket under `state/`; read them with
+`AWS_PROFILE=fbx-pilot aws s3 cp --recursive s3://fbx-pilot-release-688090942172-us-east-1-an/state/logs/ .`.
+To go back to the home runner, delete the variable: `gh variable delete FBX_RELEASE_RUNNER`. Keep the home runner until
+one hosted release was live and closed.
 
 ### Activate the cost tag
 
@@ -970,9 +987,8 @@ A manual run on `main` can also start it. It runs `deploy/aws/auto-deploy.sh` on
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
 - deploys `main`'s head, or, while its checks still run or when they failed, the newest older commit
-  whose evidence is all green. A running release continues while merges land, and the next run
-  can pick up several merges in one release. It goes from the last successful stack deployment,
-  read across every page of the deployments. A deployment's kind is the first word of its `success` status description, `stack`
+  whose evidence is all green. A merge during a release stops nothing. It goes from the last successful stack deployment, read across every page of the
+  deployments. A deployment's kind is the first word of its `success` status description, `stack`
   or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
   and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
   opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
@@ -1601,6 +1617,29 @@ A signed-in tester who ticked "may reply" shows their account email there. A sig
 wants an answer writes an address in the message. How many wait, and since when, is in
 `~/.local/state/fbx-deploy/feedback-unread.log` on the deploy runner after every run; the owner gets a
 mail when something waits over a day (plan 1zv 7.1).
+
+## Abuse on the pilot: one command
+
+Run these from a checkout on the operator's computer. They need `~/.config/fbx/try-host-ssh` and
+`~/.config/fbx/pilot-exchange-known_hosts`, and no AWS credentials. Nothing is installed on the host:
+the script sends itself over SSH. It prints account ids, never an address.
+
+| Command | What it does |
+|---|---|
+| `deploy/aws/pilot-ops.sh who` | accounts by open orders, their share of the book, orders and fills since 00:00 UTC, faucet claims and live keys; sign-ups, codes and faucet claims today against the limits. Reads only |
+| `deploy/aws/pilot-ops.sh stop <account>` | sets the sign-in inactive, ends its sessions, revokes every key, cancels every open order, in that order. If it fails, run it again |
+| `deploy/aws/pilot-ops.sh start <account>` | lets the person sign in again. Revoked keys and cancelled orders do not come back |
+| `deploy/aws/pilot-ops.sh pause-sign-up` | refuses new sign-ups at once, with no restart, until `resume-sign-up`; it does not end at midnight |
+| `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
+| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx, disk, memory, load |
+
+`stop` does not stop the same person from making another account; for a wave, run `pause-sign-up`
+first. Run `resume-sign-up` before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused.
+The pause fills the `registrations` rows of `daily_count` for today and the next ten years, and the
+page then says "sign-up is paused for today". `stop` works only on the certification host: in
+production `fbx-exchange key` is refused, so it stops after the lock and says so. `health` counts 5xx
+from the front's and Kratos's logs only, because the exchange does not log its answers, and mail that
+bounces after SES took it shows only in SES.
 
 ## Operator keys and signed records (plan 1zq)
 

@@ -96,7 +96,9 @@ echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.ym
 
 bash "$root/check/push_images_selftest.sh"
 python3 -I "$root/check/github_aws_login_selftest.py"
-shellcheck "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
+python3 -I "$root/check/release_runner_selftest.py"
+python3 -I "$root/check/release_tf_selftest.py"
+shellcheck "$aws/release-runner.sh" "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
 python3 -I "$root/check/postgres_ca_selftest.py"
 python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'
@@ -559,6 +561,7 @@ for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
+shellcheck -e SC1090,SC1091,SC2029,SC2154 "$aws/pilot-ops.sh"
 shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/deploy/recovery/fence.sh" "$root/deploy/recovery/new-host.sh" "$root/deploy/recovery/recover.sh" "$root/deploy/recovery/snapshot-owners.sh" "$root/deploy/recovery/verify-approvals.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
 echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, fence.sh, new-host.sh, recover.sh, snapshot-owners.sh, verify-approvals.sh, rehearse.sh and restore_database_selftest.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh page-release.sh pilot-host-state.sh tf-auto.sh auto-deploy.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"

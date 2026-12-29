@@ -192,7 +192,7 @@
     group: "10000"
     mode: "0400"
   no_log: true
-  notify: Restart the stack
+  notify: Restart Kratos
 
 - name: The invite directory
   ansible.builtin.file:

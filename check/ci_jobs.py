@@ -102,10 +102,14 @@ DEPLOY_FILES = {"deploy-pilot.yml", "infra-pilot.yml"}
 DEPLOY_REFUSED_TRIGGERS = {"pull_request", "pull_request_target", "merge_group", "workflow_call"}
 DEPLOY_TOP_GRANTS = ({}, {"contents": "read"})
 DEPLOY_JOB_GRANTS = {"deploy-pilot.yml": {"actions": "write", "checks": "read", "contents": "read", "deployments": "write", "issues": "write"}}
+DEPLOY_HOSTED = ("deploy-pilot.yml", "hosted")
+DEPLOY_HOSTED_GRANTS = {**DEPLOY_JOB_GRANTS["deploy-pilot.yml"], "id-token": "write"}
+DEPLOY_HOSTED_IF = "github.ref == 'refs/heads/main' && vars.FBX_RELEASE_RUNNER == 'hosted' && ("
+DEPLOY_HOSTED_ENVIRONMENT = {"name": "pilot", "deployment": False}
 IDENTITY_JOBS = {
     ("pilot-images.yml", "images"): ("github.ref == 'refs/heads/main' && vars.FBX_PILOT_IMAGES == 'hosted'", {"contents": "read", "id-token": "write"}),
 }
-IDENTITY_ONLY = "only job images of pilot-images.yml may hold id-token: write"
+IDENTITY_ONLY = "only job images of pilot-images.yml and job hosted of deploy-pilot.yml may hold id-token: write"
 CRATE_PATHS = [
     "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs", "crates/fbx-server/src/ledgers.rs",
     "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/service.rs", "crates/fbx-api/src/http.rs", "crates/fbx-new/src/lib.rs",
@@ -743,9 +747,15 @@ def deploy_problems(workflow, jobs, name):
             found.append(f"{where}: is not a mapping")
             continue
         found += soft_problems(job, where)
-        if job.get("runs-on") != DEPLOY_LABEL:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {DEPLOY_LABEL!r} alone")
-        want = DEPLOY_JOB_GRANTS.get(name)
+        hosted = (name, job_id) == DEPLOY_HOSTED
+        runner = HOSTED_RUNNER if hosted else DEPLOY_LABEL
+        if job.get("runs-on") != runner:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {runner!r} alone")
+        if hosted and not " ".join(str(job.get("if", "")).split()).startswith(DEPLOY_HOSTED_IF):
+            found.append(f"{where}: its if does not start with {DEPLOY_HOSTED_IF!r}, so it could ask for the release role from another ref or before the owner switched it on")
+        if hosted and job.get("environment") != DEPLOY_HOSTED_ENVIRONMENT:
+            found.append(f"{where}: environment is {job.get('environment')!r}, not {DEPLOY_HOSTED_ENVIRONMENT!r}, which the release role trusts")
+        want = DEPLOY_HOSTED_GRANTS if hosted else DEPLOY_JOB_GRANTS.get(name)
         if want is not None and job.get("permissions") != want:
             found.append(f"{where}: permissions {job.get('permissions')!r} are not exactly {want!r}")
         lane = job.get("concurrency", top_lane)
@@ -773,7 +783,7 @@ def identity_problems(workflow, jobs, name):
             continue
         held = IDENTITY_JOBS.get((name, job_id))
         if held is None:
-            if asks_for_identity(job.get("permissions")):
+            if asks_for_identity(job.get("permissions")) and (name, job_id) != DEPLOY_HOSTED:
                 found.append(f"{where}: asks for an identity token AWS may trust; {IDENTITY_ONLY}")
             continue
         condition, grants = held
@@ -905,7 +915,7 @@ def main():
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its classes naming every decided job, {len(FULL_PATHS)} paths running all of class full and {len(CRATE_PATHS)} class A crate paths running {CRATE_JOBS}, "
         f"every job that runs tool or cargo steps names the hosted tool homes, no hosted job runs {SLOT_STEP!r}, only {list(AUX_FILES)} run {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an action outside the allow-list, and every step, service and job image is pinned; "
-        f"{IDENTITY_ONLY}, on a push to main behind its own switch; "
+        f"{IDENTITY_ONLY}, each on main behind its own switch; "
         f"{HOSTED_FILE} alone runs on {HOSTED_RUNNER!r}, only on {HOSTED_TRIGGERS!r}, with contents: read and no job permissions, its tool home {HOSTED_TOOLS!r}, no slot step, and the cache actions pinned; "
         f"{USAGE_FILE} alone runs {USAGE_USES} ({USAGE_VERSION}), its one step in its one job, on {HOSTED_RUNNER!r}, weekly and by hand, with no top permissions, only {USAGE_GRANTS!r} on the job, no secret and only the inputs {USAGE_WITH!r}; "
         f"only {sorted(DEPLOY_FILES)} name the deploy runner label {DEPLOY_LABEL!r}, only {list(AUX_FILES)} use {AUX_RUNS_ON!r}, each of their jobs on its label alone and in the {DEPLOY_GROUP!r} queue, never for {sorted(DEPLOY_REFUSED_TRIGGERS)}, for a push only to main, with top permissions {{}} or contents: read, the deploy job holding exactly {DEPLOY_JOB_GRANTS['deploy-pilot.yml']!r}, "

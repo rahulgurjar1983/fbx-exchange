@@ -3918,6 +3918,46 @@ def roll_superseded_closes_a_recovered_w8(rig):
     check("R.33", "a_w8_whose_restart_failed_on_a_host_a_later_rollout_moved_on_is_closed_by_superseded_exit_47_never_a_pass_and_touches_nothing", problems)
 
 
+def host_watcher_sees_an_exchange_restart_with_the_unit_active(rig):
+    problems = []
+    import time
+    h = HostRig(rig.tmp / "active-reload")
+    fresh = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".000000000Z"
+    h.state["containers"]["fbx-exchange-1"]["started"] = STARTED_BEFORE
+    h.state["containers"]["fbx-net-1"]["pid"] = 4242
+    h.state["restart"] = {"active_calls": 1000, "down_calls": 0, "old_calls": 0, "gone_calls": 0, "serves_after": 0, "new_started": fresh}
+    h.save()
+    h.script("warm")
+    w = h.script("watch", bounds=(("watch_after_s=300", "watch_after_s=1"), ("watch_armed_max_s=1800", "watch_armed_max_s=20")))
+    p = subprocess.Popen(["bash", str(w)], env=h.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        for _ in range(100):
+            if (w.parent / "watch.pid").exists():
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        h.state["containers"]["fbx-exchange-1"]["started"] = fresh
+        h.save()
+        try:
+            rc = p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, 9)
+            rc = None
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, 9)
+    log = text(w.parent / "watch.log")
+    if rc != 0 or "EXCHANGE restarted" not in log or "WATCH timeout" in log or "WATCH end" not in log:
+        problems.append(f"the watcher should end on an exchange restart while the unit stays active, not time out: {rc} {log[-300:]!r}")
+    rc, out, err = h.run("facts", "r")
+    serve = re.search(r"^FACT serve_seconds ([0-9.]+)$", out, re.M)
+    started = re.search(r"^FACT serve_started (\S+)$", out, re.M)
+    if rc != 0 or not serve or not 0 < float(serve.group(1)) < 20 or not started or started.group(1) != fresh:
+        problems.append(f"facts.sh should time the exchange restarted while the unit stayed active: {rc} "
+                        f"{serve.group(0) if serve else 'no serve_seconds'} {started.group(0) if started else 'no serve_started'}")
+    check("H.10", "the_watcher_times_an_exchange_restarted_by_a_reload_while_the_unit_stays_active", problems)
+
+
 def host_watcher_is_bounded_and_stoppable(rig):
     problems = []
     import time
@@ -7573,7 +7613,7 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,
+                host_watcher_is_bounded_and_stoppable, host_watcher_sees_an_exchange_restart_with_the_unit_active, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,
