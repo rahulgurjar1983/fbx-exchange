@@ -12,6 +12,17 @@
     pill.hidden = !pill.textContent;
   };
 
+  if (path === "/") {
+    document.querySelector(".brand").tabIndex = -1;
+    const bar = document.querySelector(".sitebar");
+    const late = () => {
+      bar.classList.add("sitebar-late");
+      document.body.append(bar);
+    };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", late);
+    else late();
+  }
+
   for (const link of document.querySelectorAll('.sitebar a')) {
     if (link.getAttribute("href") === current) link.setAttribute("aria-current", "page");
   }
