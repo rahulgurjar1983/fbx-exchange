@@ -321,9 +321,14 @@ defaults:
     if: {decided_if("check")}
     runs-on: {HOSTED}
     timeout-minutes: 45
+    strategy:
+      matrix:
+        crate: [fbx-api]
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
+      - if: ${{{{ matrix.crate == 'fbx-api' }}}}
+        run: python3 -I check/read_journal_routes.py
 {CHECKOUT_GATE}      - run: true
 """
 
@@ -949,6 +954,13 @@ def main():
         if r.returncode != 0:
             fails += 1
             print(f"FAIL the repo's workflow with its class table is refused: {r.stdout}{r.stderr}")
+        else:
+            passes += 1
+        missing_read_check = REAL_WORKFLOW.replace("run: python3 -I check/read_journal_routes.py", "run: true")
+        r = run_tree(missing_read_check, None, "yml", tmp, REAL_TABLE)
+        if r.returncode == 0 or "must run 'python3 -I check/read_journal_routes.py'" not in (r.stdout + r.stderr):
+            fails += 1
+            print(f"FAIL removing the large-journal route check was not refused: {r.stdout}{r.stderr}")
         else:
             passes += 1
         for what, table in CRATE_PLANTS.items():

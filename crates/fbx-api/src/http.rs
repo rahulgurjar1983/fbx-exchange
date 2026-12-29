@@ -2720,6 +2720,37 @@ impl App {
         let _ = beat.wait_for(|(beaten, _)| *beaten >= at).await;
     }
 
+    /// Sets the reader's archive watermark before serving a synthetic SQL fixture.
+    ///
+    /// # Panics
+    ///
+    /// Panics once the app's state is shared with its router.
+    #[cfg(feature = "test-util")]
+    pub fn set_read_watermark_for_test(&mut self, position: Position) {
+        Arc::get_mut(&mut self.state)
+            .expect("before serving the router")
+            .acknowledged = watch::channel(Some(position)).1;
+    }
+
+    /// Folds the leaderboard to the acknowledged watermark, one page at a time, without the
+    /// worker's timer, so a test can read the board once its first fold is done.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a fold step fails.
+    #[cfg(feature = "test-util")]
+    pub async fn fold_leaderboard_for_test(&self) {
+        let st = &self.state;
+        let mut fold = leaderboard_fold_start(st);
+        let mut readers = LeaderboardReaders::default();
+        while st.leaderboard.view().warming() {
+            let (journal, identity) = readers.get(st).await.expect("the leaderboard readers");
+            fold.step(st, journal, identity)
+                .await
+                .expect("a leaderboard fold step");
+        }
+    }
+
     /// Serves the routes on `listener` until it fails. The routes read each client's address
     /// from the connection, so they must be served this way, with connect info.
     ///
@@ -9152,13 +9183,13 @@ impl LeaderboardFold {
     }
 }
 
-async fn leaderboard_worker(st: Arc<AppState>) {
+fn leaderboard_fold_start(st: &AppState) -> LeaderboardFold {
     let rules = st
         .leaderboard
         .settings
         .get()
         .map_or_else(Rules::default, |s| s.rules);
-    let mut fold = LeaderboardFold {
+    LeaderboardFold {
         board: Board::with_rules(rules),
         rules,
         kinds: KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
@@ -9166,7 +9197,11 @@ async fn leaderboard_worker(st: Arc<AppState>) {
         target: None,
         refresh_at: Duration::ZERO,
         salt: Vec::new(),
-    };
+    }
+}
+
+async fn leaderboard_worker(st: Arc<AppState>) {
+    let mut fold = leaderboard_fold_start(&st);
     let mut readers = LeaderboardReaders::default();
     let mut stop = st.stop.subscribe();
     let mut ended = st.ended.clone();

@@ -61,6 +61,13 @@ FULL_PATHS = [
     "crates/fbx-budget/src/lib.rs", "new-top-level/file",
 ]
 CRATE_JOBS = ["check", "docker-smoke", "page-walk", "fuzz-smoke"]
+READ_JOURNAL_RUN = "python3 -I check/read_journal_routes.py"
+READ_JOURNAL_IF = "${{ matrix.crate == 'fbx-api' }}"
+READ_JOURNAL_PATHS = [
+    "check/openapi_check.py", "check/read_journal_routes.py", "crates/fbx-api/tests/http.rs",
+    "crates/fbx-api/tests/read_journal/journal.sql", "crates/fbx-api/tests/read_journal/mod.rs",
+    "crates/fbx-api/tests/read_journal/routes.tsv",
+]
 PARTS_SCRIPT = "check/pilot_deploy.sh"
 PART = re.compile(r"(?m)^part_([a-z]+)\(\) \{$")
 HOSTED_FILE = "hosted-suite.yml"
@@ -506,7 +513,23 @@ def class_table_problems(jobs, root):
         missing = sorted((set(CRATE_JOBS) & decided) - set(classes[got]))
         if missing:
             found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, which leaves out {missing}, jobs that build, test or start the crates")
+    if "check" in decided:
+        for path in READ_JOURNAL_PATHS:
+            got, _ = ci_classes.classify(path, paths)
+            if "check" not in classes[got]:
+                found.append(f"{CLASS_TABLE}: {path} must run the check job")
     return found
+
+
+def read_journal_problems(jobs, name):
+    if name != "ci.yml":
+        return []
+    check = jobs.get("check") or {}
+    matrix = ((check.get("strategy") or {}).get("matrix") or {}).get("crate") or []
+    steps = [step for step in check.get("steps") or [] if isinstance(step, dict) and step.get("run") == READ_JOURNAL_RUN]
+    if "fbx-api" in matrix and len(steps) == 1 and steps[0].get("if") == READ_JOURNAL_IF:
+        return []
+    return [f"{name} job check: its fbx-api matrix entry must run {READ_JOURNAL_RUN!r}"]
 
 
 def part_problems(jobs, name, root):
@@ -530,7 +553,7 @@ def part_problems(jobs, name, root):
 
 
 def pull_request_problems(jobs, name, root):
-    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root) + part_problems(jobs, name, root)
+    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root) + part_problems(jobs, name, root) + read_journal_problems(jobs, name)
 
 
 def soft_problems(job, where):

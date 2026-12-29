@@ -64,6 +64,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+log = "0.4"
 rcgen = "0.14"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
