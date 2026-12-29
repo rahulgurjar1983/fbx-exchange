@@ -2085,7 +2085,7 @@ def integration_reviewed_stop_deploys_with_notes(tmp):
 def expression(text, ctx):
     py = " ".join(text.split()).replace("&&", " and ").replace("||", " or ")
     py = re.sub(r"contains\(fromJSON\('(\[[^']*\])'\), (github(?:\.[a-z_]+)+)\)", lambda m: f"({m.group(2)} in {m.group(1)})", py)
-    py = re.sub(r"\bgithub(?:\.[a-z_]+)+", lambda m: f"ctx[{m.group(0)!r}]", py)
+    py = re.sub(r"\b(?:github(?:\.[a-z_]+)+|vars\.[A-Z_]+)", lambda m: f"ctx[{m.group(0)!r}]", py)
     return eval(py, {"__builtins__": {}}, {"ctx": ctx})
 
 
@@ -2112,9 +2112,13 @@ def workflow_reads_only_main(tmp):
     if w.get("permissions") != {}:
         problems.append(f"top permissions should be empty: {w.get('permissions')}")
     jobs = w.get("jobs") or {}
-    if list(jobs) != ["deploy"]:
-        return problems + [f"one job, deploy: {list(jobs)}"]
-    j = jobs["deploy"]
+    if list(jobs) != ["deploy", "hosted"]:
+        return problems + [f"two jobs, deploy and hosted: {list(jobs)}"]
+    j, h = jobs["deploy"], jobs["hosted"]
+    if h.get("runs-on") != "ubuntu-24.04" or any(h.get(k) != j.get(k) for k in ("environment", "concurrency")) or h.get("permissions") != {**(j.get("permissions") or {}), "id-token": "write"}:
+        problems.append(f"the hosted job should share the home job's environment, queue and permissions, with an identity token on top: {h.get('runs-on')} {h.get('environment')} {h.get('concurrency')} {h.get('permissions')}")
+    if [s.get("run") for s in h.get("steps") or []] != [None, "deploy/aws/release-runner.sh run"] or h["steps"][0] != j["steps"][0] or h.get("timeout-minutes", 99) >= 60:
+        problems.append(f"the hosted job should check out as the home job does, run the release runner alone and end before the role's hour: {h.get('steps')} {h.get('timeout-minutes')}")
     if j.get("runs-on") != "fbx-deploy" or j.get("environment") != {"name": "pilot", "deployment": False} \
             or j.get("concurrency") != {"group": "deploy-pilot", "cancel-in-progress": False}:
         problems.append(f"the job should run on fbx-deploy alone, in environment pilot without an automatic deployment, one at a time: {j.get('runs-on')} {j.get('environment')} {j.get('concurrency')}")
@@ -2150,13 +2154,15 @@ def workflow_reads_only_main(tmp):
         ("a schedule read from another ref", {"github.ref": "refs/heads/feature", "github.event_name": "schedule"}, False),
     ]
     for what, ctx, want in cases:
-        try:
-            got = expression(cond, {**{k: "" for k in workflow_run("push")}, **ctx})
-        except Exception as e:
-            problems.append(f"the job's if could not be read: {e!r}: {cond}")
-            break
-        if got is not want:
-            problems.append(f"{what}: the job's if gives {got}, not {want}")
+        for switch in ("", "hosted"):
+            given = {**{k: "" for k in workflow_run("push")}, **ctx, "vars.FBX_RELEASE_RUNNER": switch}
+            try:
+                got = expression(cond, given), expression(str(h.get("if", "")), given)
+            except Exception as e:
+                problems.append(f"a job's if could not be read: {e!r}: {cond}")
+                break
+            if got != (want and not switch, want and bool(switch)):
+                problems.append(f"{what}, with FBX_RELEASE_RUNNER {switch!r}: the home and the hosted job's if give {got}; want exactly the switched one to run: {want}")
     ci = yaml.safe_load(CI.read_text())
     ci_on = ci.get("on", ci.get(True))
     if ci.get("concurrency") != {"group": "ci-${{ github.event_name }}-${{ github.ref }}", "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}:

@@ -725,7 +725,15 @@ jobs:
       - uses: actions/checkout@{PIN}
       - run: deploy/aws/pilot-images.sh "$GITHUB_SHA"
 """
-IDENTITY_ONLY = "only job images of pilot-images.yml may hold id-token: write"
+IDENTITY_ONLY = "only job images of pilot-images.yml and job hosted of deploy-pilot.yml may hold id-token: write"
+DEPLOY_HOSTED = DEPLOY + DEPLOY[DEPLOY.index("  deploy:\n"):].replace("  deploy:\n", """  hosted:
+    if: >-
+      github.ref == 'refs/heads/main' && vars.FBX_RELEASE_RUNNER == 'hosted' && (github.event_name != 'workflow_run'
+      || github.event.workflow_run.conclusion == 'success')
+    environment:
+      name: pilot
+      deployment: false
+""").replace("runs-on: fbx-deploy", "runs-on: ubuntu-24.04").replace("timeout-minutes: 600", "timeout-minutes: 58").replace("      issues: write\n", "      id-token: write\n      issues: write\n").replace("auto-deploy.sh", "release-runner.sh run")
 IDENTITY_PLANTS = {
     "the images job under another name": ("pilot-images", IDENTITY.replace("  images:\n", "  other:\n"), IDENTITY_ONLY),
     "the images workflow under another name": ("pilot-images-copy", IDENTITY, IDENTITY_ONLY),
@@ -738,6 +746,14 @@ IDENTITY_PLANTS = {
     "the images job with contents: write": ("pilot-images", IDENTITY.replace("      contents: read\n", "      contents: write\n"), "are not exactly"),
     "the images job with deployments: write too": ("pilot-images", IDENTITY.replace("      id-token: write\n", "      id-token: write\n      deployments: write\n"), "are not exactly"),
     "the images job on the home runner": ("pilot-images", IDENTITY.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), DEPLOY_ONLY),
+    "a third deploy job with an identity token": (DEPLOY_NAME, DEPLOY_HOSTED + DEPLOY_HOSTED[DEPLOY_HOSTED.index("  hosted:\n"):].replace("  hosted:\n", "  third:\n"), IDENTITY_ONLY),
+    "the hosted release job in the infra workflow": ("infra-pilot", DEPLOY_HOSTED, IDENTITY_ONLY),
+    "the hosted release job on the home runner": (DEPLOY_NAME, DEPLOY_HOSTED.replace("runs-on: ubuntu-24.04", "runs-on: fbx-deploy"), "not 'ubuntu-24.04' alone"),
+    "the hosted release job without its switch": (DEPLOY_NAME, DEPLOY_HOSTED.replace(" && vars.FBX_RELEASE_RUNNER == 'hosted'", ""), "its if does not start with"),
+    "the hosted release job for every ref": (DEPLOY_NAME, DEPLOY_HOSTED.replace("github.ref == 'refs/heads/main' && vars", "vars"), "its if does not start with"),
+    "the hosted release job in another environment": (DEPLOY_NAME, DEPLOY_HOSTED.replace("name: pilot\n      deployment", "name: other\n      deployment"), "which the release role trusts"),
+    "the hosted release job with contents: write": (DEPLOY_NAME, DEPLOY_HOSTED.replace("      contents: read\n      deployments: write\n      id-token", "      contents: write\n      deployments: write\n      id-token"), "are not exactly"),
+    "the hosted release job outside the deploy queue": (DEPLOY_NAME, DEPLOY + DEPLOY_HOSTED[len(DEPLOY):].replace("      group: deploy-pilot\n", "      group: other\n"), DEPLOY_LANE),
     "the deploy job with an identity token": (DEPLOY_NAME, DEPLOY.replace("      issues: write\n", "      issues: write\n      id-token: write\n"), IDENTITY_ONLY),
     "the infra job with an identity token": ("infra-pilot", INFRA.replace("      issues: write\n", "      issues: write\n      id-token: write\n"), IDENTITY_ONLY),
 }
@@ -990,6 +1006,12 @@ def main():
         if images.returncode != 0:
             fails += 1
             print(f"FAIL the images job, on main behind its switch with contents: read and id-token: write, is refused: {images.stdout}{images.stderr}")
+        else:
+            passes += 1
+        hosted = run(DEPLOY_HOSTED, tmp, DEPLOY_NAME)
+        if hosted.returncode != 0:
+            fails += 1
+            print(f"FAIL the hosted release job, on main behind its switch in environment pilot, is refused: {hosted.stdout}{hosted.stderr}")
         else:
             passes += 1
         for what, (name, text, why) in [*DEPLOY_ELSEWHERE_PLANTS.items(), *IDENTITY_PLANTS.items()]:
