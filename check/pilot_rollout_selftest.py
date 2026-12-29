@@ -6531,6 +6531,15 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
     rc, out, err = w.go(step="W8")
     if rc == 0 or "U1" not in out + err or "pilot-play.sh" in w.log():
         problems.append(f"W8 of an open rollout must refuse until U1 has passed: {rc} {(out + err)[-250:]}")
+    w = open_rig(rig.tmp, "custody-after-u1")
+    bad = run_to_w8(w)
+    if bad:
+        problems.append(bad)
+    else:
+        w.host("before", "facts", lambda t: swap(t, "FACT listen_settings none", "FACT listen_settings FBX_CUSTODY_LISTEN"))
+        rc, out, err = w.go(step="W8")
+        if rc == 0 or "custody listeners" not in out + err or "pilot-play.sh" in w.log():
+            problems.append(f"W8 should refuse custody listeners added after U1, before the play: exit {rc} {(out + err)[-250:]}")
     p = RollRig(rig.tmp / "w8-other-input")
     rc, out, err = p.go(step="U1")
     if rc != 0:
@@ -6544,20 +6553,11 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
     rc, out, err = p.go(step="W8")
     if rc != 42 or "pilot-play.sh" in p.log() or (p.config / "pilot-rollout-r.jsonl").read_text() != journal or "input sha256" not in out + err:
         problems.append(f"W8 given another input than the one U1 pinned must exit 42 before the play, journal unchanged: {rc} {(out + err)[-250:]}")
-    for sign_up, live, passes in (("open", "true", True), ("invited", "false", True), ("invited", "unset", True), ("open", "false", False), ("invited", "true", False), ("open", None, False)):
-        k = open_rig(rig.tmp, f"kept-{sign_up}-{live}", sign_up=sign_up)
-        k.input.write_text(json.dumps({**json.loads(k.input.read_text()), "sign_up_kept": True}))
-        k.host("before", "facts", lambda t: swap(t, "FACT open_registration false\n", f"FACT open_registration {live}\n" if live else ""))
-        rc, out, err = k.go()
-        if passes and not ends_of(k, "W8") == [0]:
-            problems.append(f"an automatic release that keeps sign-up {sign_up} on a host that says {live} should go through: {rc} {(out + err)[-250:]}")
-        if not passes and (rc == 0 or k.began("r", "U2") or "NOT DECLINED U1: " not in err or "opening or closing sign-up is a hand rollout" not in out + err):
-            problems.append(f"an automatic release with sign-up {sign_up} should halt at U1 on a host that says {live}, before anything changes: {rc} {(out + err)[-250:]}")
-    q = RollRig(rig.tmp / "kept-bad")
-    q.input.write_text(json.dumps({**json.loads(q.input.read_text()), "sign_up_kept": "yes"}))
-    rc, out, err = q.go()
-    if rc == 0 or "sign_up_kept" not in out + err or q.record("r"):
-        problems.append(f"a sign_up_kept that is not true should be refused before any step: {rc} {(out + err)[-200:]}")
+    q = RollRig(rig.tmp / "obsolete-keep-sign-up")
+    q.input.write_text(json.dumps({**json.loads(q.input.read_text()), "sign_up_kept": True}))
+    rc, out, err = q.go(step="U1")
+    if rc == 0 or "has keys" not in out + err or "sign_up_kept" not in out + err or q.record("r"):
+        problems.append(f"the removed sign_up_kept key should be refused before U1: exit {rc} {(out + err)[-200:]}")
     check("R.26", "a_bad_sign_up_value_or_open_with_custody_is_refused_before_any_step_changes_anything", problems)
 
 

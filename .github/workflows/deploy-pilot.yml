@@ -2,7 +2,7 @@ name: deploy-pilot
 
 on:
   workflow_run:
-    workflows: [ci, upgrade-snapshots]
+    workflows: [ci, upgrade-snapshots, pilot-images]
     types: [completed]
     branches: [main]
   push:

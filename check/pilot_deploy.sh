@@ -22,6 +22,18 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+release="$aws/terraform/release"
+"${offline[@]}" terraform -chdir="$release" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+"${offline[@]}" terraform -chdir="$release" validate -no-color
+log="$("${offline[@]}" terraform -chdir="$release" test -no-color 2>&1)" || { printf '%s\n' "$log"; echo "FAIL: terraform test of the release module" >&2; exit 1; }
+printf '%s\n' "$log"
+declared="$(cat "$release"/tests/*.tftest.hcl | grep -c '^run "' || true)"
+runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
+[ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test of the release module passed $runs of $declared declared runs" >&2; exit 1; }
+grep -qxF '    key            = "fbx-pilot/release.tfstate"' "$release/versions.tf" || { echo "FAIL: the release module does not keep its own state" >&2; exit 1; }
+grep -qxF '  allowed_account_ids = ["688090942172"]' "$release/versions.tf" || { echo "FAIL: the release module does not allow the pilot account alone" >&2; exit 1; }
+echo "PASS: terraform test of the release module, every one of $runs runs passed offline; its state is its own, in the pilot account alone"
+
 plain="$(mktemp -d)"
 trap 'rm -rf "$plain"' EXIT
 mkdir "$plain/.terraform"
@@ -83,6 +95,8 @@ done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
 bash "$root/check/push_images_selftest.sh"
+python3 -I "$root/check/github_aws_login_selftest.py"
+shellcheck "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
 python3 -I "$root/check/postgres_ca_selftest.py"
 python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'

@@ -1547,6 +1547,23 @@ def the_images_go_ahead_while_the_checks_run(tmp):
     rc, out = f.go()
     if rc != 0 or "192.0.2.77" in out or f.open_issues():
         problems.append(f"images that cannot be pushed ahead are W1's work, no failure, and what the tool said stays on the runner: {rc} {out[-300:]}")
+    h = Rig(tmp / "images-hosted")
+    h.touch("evidence", "no")
+    h.run("ci.yml", h.to, status="in_progress", conclusion=None)
+    h.run("pilot-images.yml", h.to, status="in_progress", conclusion=None)
+    rc, out = h.go()
+    if rc != 0 or (h.fake / "pushes").exists():
+        problems.append(f"while a hosted runner builds the images this box should not build them too: {rc} {out[-300:]}")
+    (h.fake / "evidence").unlink()
+    rc, out = h.go()
+    if rc != 0 or f"WAIT the images of {h.to} are still being built by run 8001; its end starts this workflow again" not in out.splitlines() or h.calls():
+        problems.append(f"a release whose images are still being built should wait for them, not build them again: {rc} {out[-300:]}")
+    for conclusion in ("success", "failure", "skipped"):
+        e = Rig(tmp / f"images-{conclusion}")
+        e.run("pilot-images.yml", e.to, conclusion=conclusion)
+        rc, out = e.go()
+        if rc != 0 or len(e.calls("pilot-rollout.sh")) != 1:
+            problems.append(f"images whose build ended {conclusion} should hold no release; W1 pulls them or builds what is missing: {rc} {out[-300:]}")
     p = Rig(tmp / "images-ahead-page", page=True)
     p.touch("auto-said", "AUTO page")
     p.touch("page-evidence", "no")
@@ -1984,6 +2001,33 @@ def integration_with_the_real_interfaces(tmp):
     return problems
 
 
+def integration_sign_up_setting_deploys_with_one_note(tmp):
+    settings = "deploy/aws/pilot-settings.json"
+    current = json.loads((ROOT / settings).read_text())["sign_up"]
+    target = "invited" if current == "open" else "open"
+
+    def change_sign_up(seed):
+        path = seed / settings
+        path.write_text(json.dumps({**json.loads(path.read_text()), "sign_up": target}) + "\n")
+
+    r = Rig(tmp / "integration-sign-up", real=True, real_change=change_sign_up)
+    evidenced(r)
+    rc, out = r.go()
+    calls = r.calls("pilot-rollout.sh")
+    if rc != 0 or len(calls) != 1 or calls[0]["argv"][2] != r.to or r.open_issues():
+        return [f"a sign-up setting change should deploy its commit once with no issue: exit {rc} {out[-450:]}"]
+    problems = []
+    spec = calls[0]["input"]
+    if spec.get("sign_up") != target or "sign_up_kept" in spec:
+        problems.append(f"the rollout input should set sign_up to {target} without a keep flag: got {spec.get('sign_up')!r}, sign_up_kept={spec.get('sign_up_kept')!r}")
+    notes = [ln for ln in out.splitlines() if ln.startswith("NOTE ")]
+    if "AUTO stack" not in out.splitlines() or len(notes) != 1 or not notes[0].startswith("NOTE sign-up: "):
+        problems.append(f"the sign-up change should answer AUTO stack with one sign-up NOTE: {notes!r}")
+    if [d[1] for d in deployment_states(r)][-1:] != [["in_progress", "success"]]:
+        problems.append(f"the sign-up release should end recorded as success: {deployment_states(r)}")
+    return problems
+
+
 def a_merge_during_a_rollout_does_not_stop_it_at_w8(tmp):
     problems = []
     for conclusion in ("failure", "cancelled", "success"):
@@ -2058,8 +2102,8 @@ def workflow_reads_only_main(tmp):
     if set(on) != {"push", "workflow_run", "schedule", "workflow_dispatch"} or on.get("push") != {"branches": ["main"]}:
         problems.append(f"deploy-pilot.yml should run only on a push to main, which sends the images ahead, workflow_run, schedule and workflow_dispatch: {on}")
     run = on.get("workflow_run") or {}
-    if run.get("workflows") != ["ci", "upgrade-snapshots"] or run.get("types") != ["completed"] or run.get("branches") != ["main"] or set(run) != {"workflows", "types", "branches"}:
-        problems.append(f"workflow_run should follow ci and upgrade-snapshots completing on main: {run}")
+    if run.get("workflows") != ["ci", "upgrade-snapshots", "pilot-images"] or run.get("types") != ["completed"] or run.get("branches") != ["main"] or set(run) != {"workflows", "types", "branches"}:
+        problems.append(f"workflow_run should follow ci, upgrade-snapshots and pilot-images completing on main: {run}")
     if on.get("schedule") != [{"cron": "*/15 * * * *"}]:
         problems.append(f"a 15-minute schedule should compare main with the pilot even when an event is lost: {on.get('schedule')}")
     wd = on.get("workflow_dispatch")
@@ -2155,7 +2199,7 @@ CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_i
          the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,
          page_state_after_a_resolved_failure, refusals_fail_hard, bootstrap_needs_the_host,
          workflow_reads_only_main, the_workflow_has_no_accept_input,
-         integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes)
+         integration_with_the_real_interfaces, integration_reviewed_stop_deploys_with_notes, integration_sign_up_setting_deploys_with_one_note)
 
 
 def main():
@@ -2183,7 +2227,7 @@ def main():
           f"deploys a reviewed stop with NOTE lines in the run log and payload and no issue and a kind/id/count deployment description, opens one deploy-plan issue per head and kind for a blocking stop or classifier error, fails the run without launching when a plan issue cannot be opened, never stops on an open deploy-plan issue and closes no issue; deploys the stack or the page from a clean checkout, records each deployment in progress, then success or failure; "
           f"records a rollout that declined before the play and dropped its own lock as inactive with no halt and retries it, opening or updating one non-blocking deploy-plan notice after three declines in a row of a head, while a failure at or after the play still halts; "
           f"keeps the full log on the runner and only scrubbed step lines in the Actions log; a failure, a breach or a log that could not be written opens a halt with the rollout id, the step, a reason code, the run link and the log path and nothing more; "
-          f"deploy-pilot.yml runs only for main with no accept input; and it deploys a reviewed real unit and chrony change with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
+          f"deploy-pilot.yml runs only for main with no accept input; and unit, chrony and sign-up setting changes deploy with notes through the real auto_input.py and needs-snapshots ({len(CASES)} case families)")
 
 
 if __name__ == "__main__":
