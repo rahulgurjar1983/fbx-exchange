@@ -239,7 +239,7 @@ BREAKS = {
     "a route group missing from the API index": index_without_group,
     "a route in the API index that openapi.json does not have": index_with_extra_path,
     "an API index link that points elsewhere": index_link_changed,
-    "the docs page link to the API index removed": docs_without("/api-index.json"),
+    "the docs page link to the API index removed": docs_without('every route group is listed in <a href="/api-index.json">'),
     "a path missing from the description": without_path("/v1/orders/open"),
     "a method missing from the description": without_method("/v1/orders", "delete"),
     "a key route missing from the description": without_path("/v1/keys/{id}/addresses"),

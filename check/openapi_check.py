@@ -555,7 +555,7 @@ def problems_of_discovery(t, desc):
             problems.append(f"llms.txt does not name the public route {path}")
     if "/api-index.json" not in t["llms"]:
         problems.append("llms.txt does not link /api-index.json")
-    if "/api-index.json" not in t["docs"]:
+    if not re.search(r"every route group is listed in <a href=\"/api-index\.json\">", t["docs"]):
         problems.append("the docs page does not link /api-index.json")
     index = json.loads(t["index"])
     for name, target in INDEX_LINKS.items():
