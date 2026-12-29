@@ -1055,6 +1055,7 @@ async fn markets_say_whether_sign_up_is_open_or_by_invitation() {
     for body in [&mut invited, &mut open] {
         let fields = body.as_object_mut().expect("an object");
         fields.remove("sign_up");
+        fields.remove("server_time").expect("a server time");
         fields.remove("watermark").expect("a watermark");
     }
     assert_eq!(invited, open, "the setting changes nothing else");
@@ -1893,7 +1894,13 @@ async fn assert_market_read_blocks(
 async fn the_trades_read_skips_empty_batches_between_clears() {
     let (_db, client) = sparse_trade_journal().await;
     let query = market_read_sql("TRADES_SQL");
-    assert_market_read_blocks(&client, "two trades", &query, &[&40_006_i64, &2_i64]).await;
+    assert_market_read_blocks(
+        &client,
+        "two trades",
+        &query,
+        &[&40_006_i64, &2_i64, &None::<&str>],
+    )
+    .await;
     for (upper, fetch, expected) in [
         (40_008_i64, 1_i64, vec![40_006_i64]),
         (40_006, 2, vec![40_006, 2]),
