@@ -15,7 +15,7 @@ FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
 RUNS = f"{REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
 SNAPSHOT_RUNS = f"{REPO}/actions/workflows/upgrade-snapshots.yml/runs?branch=main&status=completed&per_page=100"
-FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "ci-gate"]
+FULL_JOBS = sorted(set(ev.ALWAYS) | set(ev.ci_classes.load()[0][ev.ci_classes.FULL]))
 DEEP_JOBS = ["page-main", "page-funds", "deploy-play", "upgrade-rehearsal"]
 TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
@@ -84,15 +84,13 @@ def jobs(run_id, sha, change=None):
     return {"total_count": len(listed), "jobs": listed}
 
 
-def hosted_jobs(run_id, sha, change=None):
-    listed = [dict(j, run_id=run_id, head_sha=sha, conclusion="success") for j in copy.deepcopy(HOSTED_JOBS["jobs"])]
+def hosted_jobs(run_id, sha, change=None, *, recorded=False, with_mcp=True):
+    fixture = HOSTED_FULL_JOBS if recorded else HOSTED_JOBS
+    listed = [dict(j, run_id=run_id, head_sha=sha, conclusion=j["conclusion"] if recorded else "success") for j in fixture["jobs"]]
+    if with_mcp:
+        listed.append(dict(listed[0], id=951, name="mcp", conclusion="success"))
     if change:
         listed = change(listed)
-    return {"total_count": len(listed), "jobs": listed}
-
-
-def recorded_hosted_full(run_id, sha):
-    listed = [dict(j, run_id=run_id, head_sha=sha) for j in copy.deepcopy(HOSTED_FULL_JOBS["jobs"])]
     return {"total_count": len(listed), "jobs": listed}
 
 
@@ -201,10 +199,12 @@ def cases():
         recorded_with(full_run(11, TARGET, event="schedule")), {11: jobs(11, TARGET)}, {(TARGET, TARGET): compare("identical")})
     yield "a green FULL run on hosted runners, whose check job is a matrix of named legs", "yes", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
-    yield "the recorded jobs answer of hosted FULL run 51975655245, every job and check leg green as it ended", "yes", answers(
-        recorded_with(green), {1: recorded_hosted_full(1, TARGET)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded hosted FULL run predates the required MCP job", "no", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, recorded=True, with_mcp=False)}, {(TARGET, TARGET): compare("identical")})
+    yield "the recorded hosted FULL job set with a successful MCP job", "yes", answers(
+        recorded_with(green), {1: hosted_jobs(1, TARGET, recorded=True)}, {(TARGET, TARGET): compare("identical")})
     yield "the recorded hosted FULL run with its walk skipped", "no", answers(
-        recorded_with(green), {1: (lambda a: dict(a, jobs=[dict(j, conclusion="skipped") if j["name"] == "page-walk" else j for j in a["jobs"]]))(recorded_hosted_full(1, TARGET))},
+        recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="skipped") if j["name"] == "page-walk" else j for j in js], recorded=True)},
         {(TARGET, TARGET): compare("identical")})
     yield "a hosted FULL run with one check leg failed", "no", answers(
         recorded_with(green), {1: hosted_jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "check (fbx-journal)" else j for j in js])},

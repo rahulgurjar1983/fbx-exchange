@@ -1,11 +1,12 @@
 [classes]
 docs = []
+mcp = ["mcp"]
 page = ["page-walk", "page-main", "page-funds"]
 page-pilot = ["page-walk", "page-main", "page-funds", "deploy-host"]
 page-stack = ["page-walk", "page-main", "page-funds", "docker-smoke", "deploy-identity"]
 rust = ["check"]
 core = ["check", "docker-smoke", "page-walk", "fuzz-smoke"]
-cargo = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "lint-deep"]
+cargo = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp", "lint-deep"]
 runbook = ["check", "deploy-records", "deploy-host", "deploy-rollout"]
 fuzz = ["fuzz-smoke"]
 deploy-records = ["deploy-records"]
@@ -27,14 +28,14 @@ aws = ["deploy-records", "deploy-production", "deploy-rollout", "deploy-host", "
 aws-terraform = ["deploy-records", "deploy-production", "deploy-cert"]
 aws-play = ["deploy-records", "deploy-host", "deploy-rollout", "deploy-play", "deploy-cert", "deploy-pipeline", "page-walk"]
 aws-rollout = ["deploy-host", "deploy-rollout", "deploy-pipeline"]
-ci-rule = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "deploy-pipeline"]
-ci-tool = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "selftests-tools"]
-stack = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "deploy-records", "deploy-host", "deploy-play", "deploy-identity", "deploy-cert"]
+ci-rule = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp", "deploy-pipeline"]
+ci-tool = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp", "selftests-tools"]
+stack = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp", "deploy-records", "deploy-host", "deploy-play", "deploy-identity", "deploy-cert"]
 deploy-identity = ["deploy-identity"]
 scheduled = ["upgrade-rehearsal"]
 main = ["quick"]
 deep = ["page-main", "page-funds", "deploy-records", "deploy-production", "deploy-rollout", "deploy-host", "deploy-play", "recovery", "deploy-identity", "deploy-node", "deploy-cert", "deploy-pipeline", "lint-deep", "journal-tools", "selftests-tools"]
-full = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke"]
+full = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp"]
 
 [paths]
 ".github" = "ci-rule"
@@ -44,6 +45,7 @@ full = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke"
 "docs/pilot-runbook.md" = "runbook"
 "specs" = "docs"
 "specs/001zb-pilot-custody-deploy.md" = "pilot-cert"
+"mcp" = "mcp"
 "fuzz" = "fuzz"
 "clippy.toml" = "rust"
 "crates" = "core"

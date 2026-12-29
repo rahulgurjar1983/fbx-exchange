@@ -15,8 +15,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-tools lint-deep page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
-full_pr="quick check selftests docker-smoke page-walk fuzz-smoke"
+all="check deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-tools lint-deep mcp page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
+full_pr="quick check selftests docker-smoke page-walk fuzz-smoke mcp"
 suites="deploy-records deploy-production deploy-rollout deploy-host deploy-play recovery deploy-identity deploy-node deploy-cert"
 page="page-walk page-main page-funds"
 core_pr="check docker-smoke page-walk fuzz-smoke"
@@ -112,6 +112,9 @@ pr "(b) only specs/x.md: the docs class" ""
 
 fresh; put specs/001a-plan.md changed; put README.md changed; put docs/guide.md changed; head="$(commit docs-more)"
 pr "specs, README and docs: the docs class" ""
+
+fresh; put mcp/src/fbatchex_mcp.py; head="$(commit mcp)"
+pr "an MCP server change runs the MCP suite" "mcp"
 
 fresh; put crates/fbx-api/src/http.rs changed; head="$(commit api)"
 pr "(c) crates/fbx-api/src/http.rs, its deposit and withdrawal routes: the crate jobs and the cert suite" "$core_pr"
