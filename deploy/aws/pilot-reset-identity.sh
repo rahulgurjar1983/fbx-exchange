@@ -77,6 +77,7 @@ print(len(answer["orders"]))
       [ "$open" = 0 ] || { echo "FAIL: account $account has $open open orders; the tester sends DELETE /v1/orders first" >&2; exit 1; }
     fi
     expect "$(admin DELETE "/admin/identities/$id")" 204 "deleting the identity"
+    docker exec -i "$(container postgres)" psql -q -U postgres -d identity -v ON_ERROR_STOP=1 -c "DELETE FROM competition_mail WHERE identity = '$id'" >/dev/null
     echo "identity $id deleted; ${account:+account $account keeps its balance with no open order; }the address stays invited and registers a new account"
     ;;
 esac

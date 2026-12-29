@@ -24647,7 +24647,9 @@ async fn normalised_mail_and_used_key_ranges_link_accounts_transitively() {
     let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let admin = connect(&s.parts.identity_admin).await;
     for account in [A, B, C] {
-        s.app.open_account(account).await.expect("provisioned");
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
     }
     for (account, identity) in [A, B].into_iter().zip([
         "00000000-0000-4000-8000-000000000001",
