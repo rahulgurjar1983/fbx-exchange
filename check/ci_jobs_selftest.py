@@ -713,6 +713,7 @@ IDENTITY = f"""name: pilot-images
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 permissions: {{}}
 defaults:
   run:
@@ -744,8 +745,11 @@ IDENTITY_PLANTS = {
     "a second job of the images workflow with an identity token": ("pilot-images", IDENTITY + IDENTITY[IDENTITY.index("  images:\n"):].replace("  images:\n", "  second:\n"), IDENTITY_ONLY),
     "an identity token for every job of the images workflow": ("pilot-images", IDENTITY.replace("permissions: {}\n", "permissions:\n  id-token: write\n"), IDENTITY_ONLY),
     "write-all in a hosted workflow": ("ci", GOOD.replace("jobs:\n", "permissions: write-all\njobs:\n", 1), IDENTITY_ONLY),
-    "the images job on pull requests": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n    branches: [main]\n  pull_request:\n"), "not on a push to main alone"),
-    "the images job on every branch": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n"), "not on a push to main alone"),
+    "the images job on pull requests": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n    branches: [main]\n  pull_request:\n"), "not on a push to main and a manual start alone"),
+    "the images job on every branch": ("pilot-images", IDENTITY.replace("  push:\n    branches: [main]\n", "  push:\n"), "not on a push to main and a manual start alone"),
+    "the images job on a push to main alone, without a manual start": ("pilot-images", IDENTITY.replace("  workflow_dispatch:\n", ""), "not on a push to main and a manual start alone"),
+    "the images job with a manual start configured by inputs": ("pilot-images", IDENTITY.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n    inputs:\n      ref:\n        type: string\n"), "not on a push to main and a manual start alone"),
+    "the images job on a schedule too": ("pilot-images", IDENTITY.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n"), "not on a push to main and a manual start alone"),
     "the images job without its switch": ("pilot-images", IDENTITY.replace(" && vars.FBX_PILOT_IMAGES == 'hosted'", ""), "its if is"),
     "the images job with contents: write": ("pilot-images", IDENTITY.replace("      contents: read\n", "      contents: write\n"), "are not exactly"),
     "the images job with deployments: write too": ("pilot-images", IDENTITY.replace("      id-token: write\n", "      id-token: write\n      deployments: write\n"), "are not exactly"),

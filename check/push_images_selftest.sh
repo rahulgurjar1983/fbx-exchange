@@ -97,7 +97,7 @@ git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exc
 git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 other="$(printf 'e%.0s' {1..40})"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" ${running:+FBX_PILOT_RELEASE="$running"} bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 label_digest() { echo "sha256:$(printf '%s' "fbx-$1:$2" | sha256sum | cut -c1-64)"; }
@@ -242,6 +242,40 @@ for service in minio chrony postgres; do
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c2")" "$fake/out" || reuse_fail "it did not keep the unchanged front image's digest from the commit that last changed it"
 echo "PASS $reused: deploy/aws/push-images.sh builds and pushes only the images whose inputs changed from the previous release's pointer, tags the unchanged images with the release commit pointing at their previous digest, keeps that digest and revision label, and accepts a rerun of those reused tags"
+
+running_name=push_images_reuses_the_release_that_runs_not_the_stale_pointer
+running_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $running_name: $1" >&2; exit 1; }
+printf '\n' >> "$fake/repo/deploy/front/Caddyfile"
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m front-again
+c4="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$c4"
+: > "$fake/log"
+running="$c3" pushed="$c4" run > "$fake/out" 2>&1 || running_fail "it refused a commit that changed only the front image after the running release c3: $(tail -n 1 "$fake/out")"
+for service in minio chrony postgres; do
+  if grep -qxF "docker-compose-line   $service:" "$fake/log"; then running_fail "it rebuilt the unchanged $service image"; fi
+done
+if grep -qxF "docker-compose-line   install:" "$fake/log"; then running_fail "it rebuilt the exchange image, whose inputs the running release already has"; fi
+grep -qE '^docker compose .* build front$' "$fake/log" || running_fail "it did not build the changed front image alone"
+grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || running_fail "it did not keep the exchange digest of the running release"
+for service in minio chrony postgres; do
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
+done
+printf 'notes\n' > "$fake/repo/docs-note.txt"
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m docs
+c5="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$c5"
+: > "$fake/log"
+running="$c4" pushed="$c5" run > "$fake/out" 2>&1 || running_fail "it refused a commit that changed no image input: $(tail -n 1 "$fake/out")"
+if grep -q '^docker compose .* build ' "$fake/log"; then running_fail "it built an image for a commit that changed no image input"; fi
+for service in exchange minio chrony postgres; do
+  want="$commit"
+  [ "$service" = exchange ] && want="$c3"
+  grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$want")" "$fake/out" || running_fail "it did not keep the $service digest of the running release"
+done
+grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out" || running_fail "it did not keep the front digest of the running release"
+echo "PASS $running_name: deploy/aws/push-images.sh takes the previous release from FBX_PILOT_RELEASE, the release the pilot runs, when it is set, so a stale deploy/aws/pilot-release does not make it rebuild; a front-only commit builds only the front and a commit with no image input builds nothing and keeps all five digests"
 
 modes=push_images_pushes_only_images_whose_user_runs_their_helpers
 real_docker="$(command -v docker)"
