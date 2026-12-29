@@ -283,8 +283,10 @@ async fn every_read_stays_bounded_on_a_large_journal() {
             format!("{path}?{}", query.replace("{gen}", &s.generation))
         };
         if path == "/v1/leaderboard" {
-            let warmed = tokio::time::timeout(Duration::from_secs(300), async {
+            let warmed = tokio::time::timeout(Duration::from_mins(5), async {
+                let mut every = tokio::time::interval(Duration::from_millis(200));
                 loop {
+                    every.tick().await;
                     let (status, _, body) = s
                         .http
                         .send_with_headers(s.addr, "GET", path, &[], Vec::new())
@@ -293,7 +295,6 @@ async fn every_read_stays_bounded_on_a_large_journal() {
                     if status == 200 && board["warming"] == false {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             })
             .await;
