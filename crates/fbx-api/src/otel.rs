@@ -91,13 +91,12 @@ impl AnswerMetrics {
             record.status,
             record.code.clone().unwrap_or_default(),
         );
-        {
-            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-            counts
-                .entry(key)
-                .and_modify(|n| *n = n.saturating_add(1))
-                .or_insert(1);
-        }
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .and_modify(|n| *n = n.saturating_add(1))
+            .or_insert(1);
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(record.clone());
         let mut spans = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
         if spans.len() >= SPAN_BUFFER {
@@ -264,8 +263,9 @@ pub fn endpoint_from_env() -> Option<String> {
     endpoint_of(std::env::var(ENDPOINT_VAR).ok().as_deref())
 }
 
-/// Starts the OTLP/HTTP JSON exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; otherwise does
-/// nothing. Metrics and traces are sent every [`fbx_budget::OTEL_EXPORT_EVERY`], each request
+/// Starts the OTLP/HTTP JSON exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+///
+/// Otherwise it does nothing. Metrics and traces are sent every [`fbx_budget::OTEL_EXPORT_EVERY`], each request
 /// bounded by [`fbx_budget::OTEL_EXPORT_BOUND`].
 pub fn spawn_from_env(metrics: &Arc<AnswerMetrics>) {
     let Some(base) = endpoint_from_env() else {

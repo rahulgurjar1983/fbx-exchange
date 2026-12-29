@@ -2109,6 +2109,7 @@ def price_hints(run, page):
 
 
 def csrf(run, page):
+    page.wait_for_timeout(1500)
     token = session(page)["csrf"]
     origin = BASE
     cases = [({"Origin": origin}, "no token"), ({"Origin": origin, "X-CSRF-Token": "0" * 64}, "a wrong token"),
@@ -2164,6 +2165,7 @@ def csrf(run, page):
         route.abort()
 
     page.route(target, lose_retry)
+    page.wait_for_timeout(1500)
     write(page, row.get_by_role("button", name="Cancel"))
     expect(status_line(page)).to_contain_text("outcome unknown")
     polls = len([r for r in run.requests if r.url == BASE + "/v1/orders/open"])
