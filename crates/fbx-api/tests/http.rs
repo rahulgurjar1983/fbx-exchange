@@ -24309,14 +24309,14 @@ async fn the_leaderboard_is_public_answers_no_store_and_refuses_a_bad_query() {
     let v: Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(v["period"], json!("all"), "{v}");
     assert_eq!(v["ranked"], json!([]), "{v}");
-    for target in [
-        "/v1/leaderboard?period=year",
-        "/v1/leaderboard?sort=luck",
-        "/v1/leaderboard?limit=x",
+    for (target, code) in [
+        ("/v1/leaderboard?period=year", "body"),
+        ("/v1/leaderboard?sort=luck", "body"),
+        ("/v1/leaderboard?limit=x", "range"),
     ] {
         let (status, v) = s.call_unsigned("GET", target).await;
         assert_eq!(status, 400, "{target}: {v}");
-        assert_eq!(v["code"], json!("body"), "{target}: {v}");
+        assert_eq!(v["code"], json!(code), "{target}: {v}");
     }
 }
 
