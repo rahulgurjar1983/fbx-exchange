@@ -107,7 +107,7 @@ DEPLOY_HOSTED_GRANTS = {**DEPLOY_JOB_GRANTS["deploy-pilot.yml"], "id-token": "wr
 DEPLOY_HOSTED_IF = "github.ref == 'refs/heads/main' && vars.FBX_RELEASE_RUNNER == 'hosted' && ("
 DEPLOY_HOSTED_ENVIRONMENT = {"name": "pilot", "deployment": False}
 IDENTITY_JOBS = {
-    ("pilot-images.yml", "images"): ("github.ref == 'refs/heads/main' && vars.FBX_PILOT_IMAGES == 'hosted'", {"contents": "read", "id-token": "write"}),
+    ("pilot-images.yml", "images"): ("github.ref == 'refs/heads/main' && vars.FBX_PILOT_IMAGES == 'hosted'", {"contents": "read", "deployments": "read", "id-token": "write"}),
 }
 IDENTITY_ONLY = "only job images of pilot-images.yml and job hosted of deploy-pilot.yml may hold id-token: write"
 CRATE_PATHS = [
