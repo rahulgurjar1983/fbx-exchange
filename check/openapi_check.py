@@ -18,6 +18,8 @@ FILES = {
     "budget": "crates/fbx-budget/src/lib.rs",
     "openapi": f"{SITE}/openapi.json",
     "llms": f"{SITE}/llms.txt",
+    "index": f"{SITE}/api-index.json",
+    "mcp": "mcp/src/fbatchex_mcp.py",
     "docs": f"{SITE}/docs/index.html",
     "quickstart": f"{SITE}/docs/quickstart/index.html",
 }
@@ -525,6 +527,64 @@ def problems_of_llms(t, desc):
     return problems
 
 
+INDEX_LINKS = {"openapi": "/openapi.json", "llms": "/llms.txt", "docs": "/docs/", "quickstart": "/docs/quickstart/", "market": "/market/", "leaderboard": "/leaderboard/", "page": "/"}
+
+
+def group_paths(desc):
+    groups = {}
+    for path, item in desc.get("paths", {}).items():
+        for method, op in item.items():
+            if method in METHODS:
+                groups.setdefault(op["tags"][0], set()).add(path)
+    return groups
+
+
+def problems_of_discovery(t, desc):
+    problems = []
+    tags = [x["name"] for x in desc.get("tags", [])]
+    section = re.search(r"^## Route groups\n(.*?)(?=^## |\Z)", t["llms"], re.M | re.S)
+    if not section:
+        problems.append("llms.txt has no '## Route groups' section")
+    else:
+        for tag in tags:
+            if not re.search(rf"^- \*\*{re.escape(tag)}\*\*", section.group(1), re.M):
+                problems.append(f"llms.txt's route groups do not list {tag!r}, a group of openapi.json")
+    groups = group_paths(desc)
+    for path in sorted(groups.get("Market", set())):
+        if path not in t["llms"]:
+            problems.append(f"llms.txt does not name the public route {path}")
+    if "/api-index.json" not in t["llms"]:
+        problems.append("llms.txt does not link /api-index.json")
+    if "/api-index.json" not in t["docs"]:
+        problems.append("the docs page does not link /api-index.json")
+    index = json.loads(t["index"])
+    for name, target in INDEX_LINKS.items():
+        if index.get("links", {}).get(name) != target:
+            problems.append(f"api-index.json links {name} to {index.get('links', {}).get(name)!r}, not {target!r}")
+    if not str(index.get("links", {}).get("mcp", "")).startswith("https://") or "uvx fbatchex-mcp" not in str(index.get("mcp_start", "")):
+        problems.append("api-index.json does not link the MCP server and give its start command 'uvx fbatchex-mcp'")
+    listed = {g.get("name"): set(g.get("paths", [])) for g in index.get("groups", [])}
+    for name in sorted(set(listed) | set(groups)):
+        if name not in listed:
+            problems.append(f"api-index.json does not list the route group {name!r}")
+        elif name not in groups:
+            problems.append(f"api-index.json lists {name!r}, which openapi.json has no routes for")
+        elif listed[name] != groups[name]:
+            problems.append(f"api-index.json's group {name!r} lists {sorted(listed[name] ^ groups[name])} differently from openapi.json")
+    for g in index.get("groups", []):
+        if len(str(g.get("about", "")).split()) < 3:
+            problems.append(f"api-index.json's group {g.get('name')!r} has no one-line description")
+    tools = re.findall(r"@server\.tool\(.*?\)\s*\n\s*async def (\w+)", t["mcp"], re.S)
+    if not tools:
+        problems.append("the MCP server source lists no tool")
+    for tool in tools:
+        if tool not in t["llms"]:
+            problems.append(f"llms.txt does not name the MCP tool {tool}")
+    if "Not in the MCP server" not in t["llms"]:
+        problems.append("llms.txt does not say which features the MCP server leaves out ('Not in the MCP server')")
+    return problems
+
+
 LIQUIDITY_WORDS = ("the operator runs a bot that quotes both sides on test funds", "liquidity is never guaranteed")
 STALE_LIQUIDITY = ("trades need other testers", "while few people are testing")
 
@@ -546,6 +606,7 @@ def check(t):
     problems += problems_of_tables(t, desc)
     problems += problems_of_docs(t, desc, router, code)
     problems += problems_of_llms(t, desc)
+    problems += problems_of_discovery(t, desc)
     problems += problems_of_liquidity(t)
     return problems, router, code
 
@@ -576,6 +637,7 @@ def main():
     print(f"PASS: openapi.json describes the {len(code)} refusal codes the code can answer, each with its status, and no other")
     print("PASS: docs/index.html shows every route and code, and each signed example request carries the signature the scheme gives")
     print("PASS: llms.txt follows llmstxt.org, links the description and the docs, and rules out real money")
+    print("PASS: llms.txt lists every route group and public route, the MCP tools and what the server leaves out, and api-index.json lists the same groups and routes as openapi.json")
     print("PASS: llms.txt and the quickstart say the operator runs a bot that quotes both sides on test funds, and liquidity is never guaranteed")
     return 0
 

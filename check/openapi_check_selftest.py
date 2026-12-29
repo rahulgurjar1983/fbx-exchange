@@ -208,7 +208,38 @@ def llms_real_money(t, d):
     t["llms"] += "\nTrade with real money today.\n"
 
 
+def index_without_group(t, d):
+    index = json.loads(t["index"])
+    index["groups"] = [g for g in index["groups"] if g["name"] != "Market"]
+    t["index"] = json.dumps(index)
+
+
+def index_with_extra_path(t, d):
+    index = json.loads(t["index"])
+    index["groups"][0]["paths"].append("/v1/made-up")
+    t["index"] = json.dumps(index)
+
+
+def index_link_changed(t, d):
+    index = json.loads(t["index"])
+    index["links"]["llms"] = "/llms.md"
+    t["index"] = json.dumps(index)
+
+
+def mcp_tool_added(t, d):
+    t["mcp"] += "\n    @server.tool(description=\"x\")\n    async def get_candles_made_up() -> CallToolResult:\n        return None\n"
+
+
 BREAKS = {
+    "a route group of the description missing from llms.txt": llms_without("- **Market**"),
+    "a public route missing from llms.txt": llms_without("/v1/book"),
+    "the llms.txt link to the API index removed": llms_without("/api-index.json"),
+    "the llms.txt line on what the MCP server leaves out removed": llms_without("Not in the MCP server"),
+    "an MCP tool llms.txt does not name": mcp_tool_added,
+    "a route group missing from the API index": index_without_group,
+    "a route in the API index that openapi.json does not have": index_with_extra_path,
+    "an API index link that points elsewhere": index_link_changed,
+    "the docs page link to the API index removed": docs_without("/api-index.json"),
     "a path missing from the description": without_path("/v1/orders/open"),
     "a method missing from the description": without_method("/v1/orders", "delete"),
     "a key route missing from the description": without_path("/v1/keys/{id}/addresses"),
