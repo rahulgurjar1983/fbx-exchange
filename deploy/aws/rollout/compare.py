@@ -226,6 +226,9 @@ def names(text, key):
     return None if v is None else set(v.split(","))
 
 
+KRATOS_FILES = ("kratos.yml", "compose.identity.yaml", "compose.pilot-identity.yaml")
+
+
 def judge(directory, spec, budget):
     j = Judge()
     rec_b, rec_a = read(directory, "before", "record"), read(directory, "after", "record")
@@ -237,6 +240,23 @@ def judge(directory, spec, budget):
         or fact(fac_a, "watch_done") == "1"
     bound = budget_seconds(budget)
     serve = fact(fac_a, "serve_seconds")
+    config_b, config_a = fact(fac_b, "exchange_config"), fact(fac_a, "exchange_config")
+    if config_a is None:
+        j.fail("restarts", "the exchange's image and settings fingerprint is unreadable after W8, so whether it had to restart is unknown")
+    elif config_b is not None and restarted and config_b == config_a:
+        j.fail("restarts", "the exchange started again though neither its image nor its settings changed")
+    elif config_b is not None and not restarted and config_b != config_a:
+        j.fail("restarts", "the exchange's image or settings changed but it did not start again")
+    postgres_b, postgres_a = fact(fac_b, "started fbx-postgres-1"), fact(fac_a, "started fbx-postgres-1")
+    if postgres_a is None:
+        j.fail("restarts", "the start time of fbx-postgres-1 is unreadable after W8")
+    elif postgres_b is not None and postgres_b != postgres_a and fact(fac_b, "running fbx-postgres-1") == fact(fac_a, "running fbx-postgres-1"):
+        j.fail("restarts", f"fbx-postgres-1 started again ({postgres_b} -> {postgres_a}) though its image did not change")
+    kratos_b, kratos_a = fact(fac_b, "started fbx-kratos-1"), fact(fac_a, "started fbx-kratos-1")
+    if kratos_a is None:
+        j.fail("restarts", "the start time of fbx-kratos-1 is unreadable after W8")
+    elif kratos_b is not None and kratos_b != kratos_a and not any(value(set_b, f"FILE_SHA {f}") != value(set_a, f"FILE_SHA {f}") for f in KRATOS_FILES):
+        j.fail("restarts", f"fbx-kratos-1 started again ({kratos_b} -> {kratos_a}) though none of its files changed")
     if not restarted:
         if not fact(fac_b, "exchange_started") or not fact(fac_a, "exchange_started"):
             j.fail("restarts", "the exchange start time is unreadable before or after W8, so whether it restarted is unknown")

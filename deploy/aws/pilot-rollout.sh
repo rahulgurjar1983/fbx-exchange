@@ -247,24 +247,7 @@ poll_live() {
   done
 }
 outage() {
-  python3 -I - "$1" <<'PY' | tee -a "$1"
-import sys
-from datetime import datetime
-rows = []
-for line in open(sys.argv[1]).read().splitlines():
-    when, _, state = line.partition(" live=")
-    if state:
-        rows.append((when, datetime.strptime(when, "%Y-%m-%dT%H:%M:%S.%fZ"), state))
-down = next((r for r in rows if r[2] != "200"), None)
-if down is None:
-    print("OUTAGE /v1/live none seen from this box")
-else:
-    back = [r for r in rows if r[2] == "200" and r[1] > down[1]]
-    if back:
-        print(f"OUTAGE /v1/live seconds {(back[-1][1] - down[1]).total_seconds():.2f} from {down[0]} to {back[-1][0]}")
-    else:
-        print(f"OUTAGE /v1/live not back by the end of W8 from {down[0]}")
-PY
+  python3 -I "$here/rollout/outage.py" "$1" | tee -a "$1"
 }
 w8() {
   local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=() input="${2:-}" from="" facts volumes
