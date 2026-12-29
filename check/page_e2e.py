@@ -699,6 +699,11 @@ def main_check():
     open_page()
 
 
+def walk_check():
+    tools()
+    main_page(only="walk")
+
+
 def funds_check():
     tools()
     funds_page()
@@ -766,6 +771,8 @@ if __name__ == "__main__":
         main()
     elif sys.argv[1:] == ["main-check"]:
         main_check()
+    elif sys.argv[1:] == ["walk-check"]:
+        walk_check()
     elif sys.argv[1:] == ["funds-check"]:
         funds_check()
     elif sys.argv[1:] == ["password-check"]:
@@ -802,4 +809,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [walk-check | main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")

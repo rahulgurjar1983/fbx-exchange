@@ -13,10 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_classes
 
 REPO = "repos/{owner}/{repo}"
-FULL_EVENTS = {"push", "schedule", "workflow_dispatch"}
+FULL_EVENTS = {"push", "workflow_dispatch"}
 ALWAYS = ["changes", "docs", "ci-gate"]
 FOLLOWERS = {"docs", "page"}
 PAGE_JOBS = ("page-main", "page-funds")
+WALK_JOBS = ("page-walk",)
 PAGE_FILES = {f"deploy/front/site/{f}" for f in ("index.html", "app.js", "app.css", "icon.svg", "logo.svg", "logo-dark.svg", "logo-mono.svg", "vendor/qrcode.js")}
 PAGE_INERT = re.compile(r"README\.md|specs/[A-Za-z0-9._-]+\.md|check/page_e2e/[a-z0-9_]+\.py")
 JOB_ROOT = {"crates", "Cargo.lock", "Cargo.toml", "Dockerfile", ".dockerignore", "rust-toolchain.toml"}
@@ -506,7 +507,7 @@ def full_verdict(target):
         return False, [f"{target} is not on main"]
     full = completed("ci.yml")
     if not full:
-        return False, ["no completed FULL run (push, schedule or workflow_dispatch) of ci.yml on main among the last 100 completed runs"]
+        return False, ["no completed FULL run (push or workflow_dispatch) of ci.yml on main among the last 100 completed runs"]
     run = latest_on(full, target)
     if run is None:
         return False, [f"none of the {len(full)} completed FULL runs is on {target} or an ancestor of it"]
@@ -516,7 +517,8 @@ def full_verdict(target):
     ended = job_ends(run)
     present = {job_of(name) for name in ended}
     missing = [name for name in required if name not in present]
-    not_green = sorted(f"{name} {c}" for name, c in ended.items() if c != "success")
+    optional = ci_classes.every(classes) - set(classes[ci_classes.FULL])
+    not_green = sorted(f"{name} {c}" for name, c in ended.items() if c != "success" and not (c == "skipped" and job_of(name) in optional))
     if missing or not_green:
         return False, why + [f"it is not a whole FULL run: missing jobs {missing}, jobs not green {not_green}"]
     why.append(f"all {len(required)} jobs of the FULL class succeeded")
@@ -587,12 +589,17 @@ def page_verdict(target, running):
         why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all files a page release may change")
     want = job_inputs(target)
     for run in page_runs(target):
-        said = f"ci.yml run {run['id']} ({run.get('event')}) on {run.get('head_sha')}"
+        event = run.get("event")
+        said = f"ci.yml run {run['id']} ({event}) on {run.get('head_sha')}"
+        if event != "pull_request" and event not in FULL_EVENTS:
+            why.append(f"{said} is neither a pull request nor a release run")
+            continue
         if run.get("conclusion") != "success":
             why.append(f"{said} ended {run.get('conclusion')!r}, not success")
             continue
         ended = job_ends(run)
-        not_green = [f"{j} {ended.get(j)}" for j in PAGE_JOBS if ended.get(j) != "success"]
+        wanted = PAGE_JOBS if event == "pull_request" else WALK_JOBS
+        not_green = [f"{j} {ended.get(j)}" for j in wanted if ended.get(j) != "success"]
         if not_green:
             why.append(f"{said} did not pass the page jobs: {', '.join(not_green)}")
             continue
@@ -601,8 +608,8 @@ def page_verdict(target, running):
         if other:
             why.append(f"{said} tested other page job inputs than {target}: {', '.join(other[:20])}")
             continue
-        return "yes", why + [f"{said} passed {' and '.join(PAGE_JOBS)} on the same page job inputs as {target} (crates, the Rust build files, deploy/ but aws, pilot, pilot-cert, staging and recovery, and the page checks)"]
-    return "no", why + [f"neither the pull request that made {target} nor a FULL run on it passed {' and '.join(PAGE_JOBS)} on the page job inputs {target} holds; start a FULL run on it (docs/pilot-runbook.md)"]
+        return "yes", why + [f"{said} passed {' and '.join(wanted)} on the same page job inputs as {target} (crates, the Rust build files, deploy/ but aws, pilot, pilot-cert, staging and recovery, and the page checks)"]
+    return "no", why + [f"neither the pull request that made {target} (with {' and '.join(PAGE_JOBS)}) nor a FULL run on it (with {' and '.join(WALK_JOBS)}) passed on the page job inputs {target} holds; start a FULL run on it (docs/pilot-runbook.md)"]
 
 
 def main():

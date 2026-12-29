@@ -214,14 +214,14 @@ def wiring():
     need("upgrade-rehearsal" in gate.split("steps:")[0], "ci-gate needs the job")
     classes, paths = ci_classes.load()
     need(classes.get("scheduled") == ["upgrade-rehearsal"], "class scheduled names the job and only it")
-    need("upgrade-rehearsal" in classes["full"], "class full runs the job")
-    others = sorted(c for c, jobs in classes.items() if "upgrade-rehearsal" in jobs and c not in ("full", "scheduled"))
+    need("upgrade-rehearsal" not in classes["full"], "a push to main leaves the planted breaks to the nightly run; upgrade-snapshots upgrades the pilot's release before each deploy")
+    need("python3 -I check/upgrade_rehearsal_selftest.py" in ci[ci.index("\n  selftests:\n"):ci.index("\n  journal-tools:\n")] and "selftests" in classes["full"], "a FULL run tests the rehearsal's judge")
+    others = sorted(c for c, jobs in classes.items() if "upgrade-rehearsal" in jobs and c != "scheduled")
     need(not others, f"no other class runs the job on a pull request: {others}")
     chosen, selected, skip, why = ci_classes.decide("pull_request", ["crates/fbx-core/src/lib.rs"], classes, paths)
     need("upgrade-rehearsal" in skip, "a FULL pull request skips the rehearsal")
-    for event in ("schedule", "workflow_dispatch"):
-        chosen, selected, skip, why = ci_classes.decide(event, [], classes, paths)
-        need("upgrade-rehearsal" in selected and "upgrade-rehearsal" not in skip, f"a {event} run runs the rehearsal")
+    chosen, selected, skip, why = ci_classes.decide("schedule", [], classes, paths)
+    need("upgrade-rehearsal" in selected and not skip, "the nightly run runs the rehearsal, and skips nothing")
     text = (ROOT / "deploy" / "aws" / "pilot-release").read_text() if (ROOT / "deploy" / "aws" / "pilot-release").exists() else ""
     need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
 
@@ -497,7 +497,7 @@ def the_release_check_is_the_rollback_alone():
     readme = (ROOT / "README.md").read_text()
     copied = [i for i in ur.ROLLBACK_CHECK_IDS if re.search(rf"\b{i}\b", wf + readme)]
     need(not copied, f"the rollback check's ids are listed in ROLLBACK_NAMES alone, so a new one leaves no stale range in the workflow or the README: {copied}")
-    need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's upgrade-rehearsal job, so ci.yml is not a snapshot input")
+    need("upgrade_rehearsal_selftest.py" not in wf, "the workflow leaves this selftest to ci.yml's selftests job, so ci.yml is not a snapshot input")
     need('python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"' in job, "ci.yml's upgrade-rehearsal job upgrades from the release the pilot's last stack deployment names")
     notice = 'echo "::notice title=upgrade-from::$from"'
     for where, text in (("upgrade-snapshots.yml", wf), ("ci.yml's upgrade-rehearsal job", job)):

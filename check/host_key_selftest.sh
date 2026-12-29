@@ -31,6 +31,10 @@ STUB
 cat > "$work/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 sleep "${STUB_SSH_SLEEP:-0}"
+if [ -n "${STUB_SSH_KEY:-}" ] && [[ "$*" == *"-o ProxyCommand=tunnel to the host "* ]] && [[ "$*" == *"-o ControlPath=none "* ]]; then
+  file="$(sed -nE 's/.*-o UserKnownHostsFile=([^ ]+) .*/\1/p' <<<"$*")"
+  printf 'cert.example %s\n' "$(cut -d' ' -f1,2 "$STUB_SSH_KEY")" >> "$file"
+fi
 exit 255
 STUB
 chmod 755 "$work/bin/ssh-keyscan" "$work/bin/aws" "$work/bin/ssh"
@@ -100,5 +104,11 @@ start=$(date +%s)
 rc=0; FBX_TRY_SSH_PROXY="relay %h %p" STUB_SSH_SLEEP=30 STUB_CONSOLE_FP="$real_fp" FBX_TRY_KEY_WAIT=3 "$script" cert.example i-1 "$work/known" xx-test-1 >/dev/null 2>"$work/err" || rc=$?
 took=$(( $(date +%s) - start ))
 [ "$rc" = 1 ] && grep -q "gave no SSH host key" "$work/err" && [ "$took" -le 6 ] || { echo "FAIL: a relayed scan that hangs ran past the 3 s wait ($rc, ${took}s)" >&2; exit 1; }
+
+printf 'cert.example %s\n' "$(cut -d' ' -f1,2 "$work/real.pub")" > "$work/known"
+echo "tunnel to the host" > "$work/ssh-proxy"
+STUB_SSH_KEY="$work/real.pub" FBX_TRY_KEY_WAIT=3 "$script" cert.example i-1 "$work/known" xx-test-1 >/dev/null 2>"$work/err" || { echo "FAIL: a pinned host was not checked through the proxy the file beside its known_hosts names: $(cat "$work/err")" >&2; exit 1; }
+if STUB_SSH_KEY="$work/other.pub" FBX_TRY_KEY_WAIT=3 "$script" cert.example i-1 "$work/known" xx-test-1 >/dev/null 2>"$work/err"; then echo "FAIL: another key seen through the proxy was taken" >&2; exit 1; fi
+grep -q "not the one pinned" "$work/err" || { echo "FAIL: another key seen through the proxy was not named: $(cat "$work/err")" >&2; exit 1; }
 
 echo "PASS: host-key.sh waits out a booting host and a failed console call, pins the console's key owner-only, refuses another key, fails by name within its wait even when a scan, a relayed scan or a console call hangs, reads the console in the region it is given, names a console call that keeps failing and only then, and checks a pinned host without the console"
