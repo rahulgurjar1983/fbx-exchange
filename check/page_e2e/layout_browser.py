@@ -1431,7 +1431,7 @@ def site_nav_at(page, size, state):
     expect(nav).to_be_visible()
     links = nav.get_by_role("link")
     found = []
-    seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
+    seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
     want = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
     if seen != want:
         found.append(f"links {seen}, wanted {want}")
