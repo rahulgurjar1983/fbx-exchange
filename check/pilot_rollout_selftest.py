@@ -1099,6 +1099,7 @@ def canned(phase, commit):
                  + f"FACT lease {lease}|holder-{lease}\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
                  + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\nFACT compressed_snapshots unset\n"
                  + "FACT pruned_snapshots unset\nFACT backup_position primary\nFACT newest_snapshot_format 4\n"
+                 + f"FACT exchange_config {'cfg-after' if after else 'cfg-before'}\nFACT started fbx-postgres-1 {STARTED_AFTER if after else STARTED_BEFORE}\nFACT started fbx-kratos-1 {STARTED_AFTER if after else STARTED_BEFORE}\n"
                  + image_lines(commit if after else FROM_SHA) + running_lines(commit if after else FROM_SHA) + "DONE\n",
         "backup": "T0 x\nBACKUP_PLAN previous /var/backups/fbx-p9/journal-rows-from-1481000.copy last 3020000 from 3020000 head 3030045 previous_matches yes\n"
                   "BACKUP_CHECK identity_dump ok tables 7\nBACKUP_CHECK kratos_dump ok tables 9\n"
@@ -1631,6 +1632,10 @@ def roll_w8_and_compare(rig):
         ("listener-setting", 28, "after", "facts", "FACT listen_settings none", "FACT listen_settings FBX_OPERATOR_LISTEN"),
         ("registration-open", 28, "after", "facts", "FACT open_registration false", "FACT open_registration true"),
         ("lease", 29, "after", "settings", "LEASE 13|holder-13", "LEASE 14|holder-14"),
+        ("exchange-started-though-nothing-it-runs-changed", 21, "after", "facts", "FACT exchange_config cfg-after", "FACT exchange_config cfg-before"),
+        ("exchange-config-unread", 21, "after", "facts", "FACT exchange_config cfg-after\n", ""),
+        ("postgres-started-though-its-image-did-not-change", 21, "taken", "facts", f"fbx-postgres@{{pg_from}} yes", f"fbx-postgres@{{pg_commit}} yes"),
+        ("kratos-started-though-nothing-it-runs-changed", 21, "after", "settings", "FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", "FILE_SHA compose.pilot-identity.yaml 209668fa11223344"),
         ("images", 29, "after", "facts", "{commit}", "{from}"),
         ("running-image-old", 29, "after", "facts", exch_now, exch_now.replace("{commit}", "{from}")),
         ("running-image-not-the-ref", 29, "after", "facts", exch_now, exch_now[:-3] + "no"),
@@ -1673,7 +1678,8 @@ def roll_w8_and_compare(rig):
     rc, out, err = p.go(step="W8")
     if rc != 0:
         problems.append(f"plants: W8 exited {rc}: {(out + err)[-200:]}")
-    fill = {"{commit}": digest("fbx-exchange", p.commit), "{from}": digest("fbx-exchange", FROM_SHA)}
+    fill = {"{commit}": digest("fbx-exchange", p.commit), "{from}": digest("fbx-exchange", FROM_SHA),
+            "{pg_commit}": digest("fbx-postgres", p.commit), "{pg_from}": digest("fbx-postgres", FROM_SHA)}
 
     def filled(text):
         for k, v in fill.items():
@@ -1681,12 +1687,14 @@ def roll_w8_and_compare(rig):
         return text
 
     for n, (name, code, phase, file, old, new) in enumerate(plants):
-        target = p.fake / file if phase == "fake" else p.fake / "host" / ("after" if phase == "both" else phase) / f"{file}.txt"
-        kept = target.read_text() if target.exists() else None
         taken = p.config / "pilot-rollout-r" / "before" / f"{file}.txt"
+        target = p.fake / file if phase == "fake" else taken if phase == "taken" else p.fake / "host" / ("after" if phase == "both" else phase) / f"{file}.txt"
+        kept = target.read_text() if target.exists() else None
         taken_kept = taken.read_text() if phase == "both" else None
         if phase == "fake":
             target.write_text(new + "\n")
+        elif phase == "taken":
+            target.write_text(swap(kept, filled(old), filled(new)))
         else:
             p.host("after" if phase == "both" else phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
         if phase == "both":
@@ -2494,14 +2502,29 @@ def roll_outage_measured(rig):
     rc, out, err = r.go(step="W8")
     f = r.config / "pilot-rollout-r" / "w8-outage.txt"
     body = text(f)
-    m = re.search(r"^OUTAGE /v1/live seconds ([0-9.]+) from \S+ to \S+$", body, re.M)
-    if rc != 0 or not m or float(m.group(1)) <= 0 or "live=000" not in body or "live=502" not in body:
-        problems.append(f"W8 should poll /v1/live from this box through the play and record the outage: {rc} {body[-300:]} {(out + err)[-200:]}")
+    m = re.search(r"^OUTAGE /v1/live downtime ([0-9.]+) s in (\d+) gaps?, span ([0-9.]+) s from \S+ to \S+$", body, re.M)
+    if rc != 0 or not m or float(m.group(1)) <= 0 or m.group(2) != "1" or float(m.group(3)) < float(m.group(1)) or "live=000" not in body or "live=502" not in body:
+        problems.append(f"W8 should poll /v1/live from this box through the play and record the outage as downtime, gaps and span: {rc} {body[-300:]} {(out + err)[-200:]}")
+    measured = r.tmp / "pilot-rollout-evidence-outage.txt"
+    measured.write_text("2026-12-29T13:57:24.653Z live=200\n2026-12-29T14:00:02.683Z live=000\n2026-12-29T14:00:04.193Z live=200\n"
+                        "2026-12-29T14:03:37.722Z live=000\n2026-12-29T14:03:48.589Z live=200\n2026-12-29T14:03:52.296Z live=000\n2026-12-29T14:03:58.522Z live=200\n")
+    said = subprocess.run(["python3", "-I", str(AWS / "rollout" / "outage.py"), str(measured)], capture_output=True, text=True)
+    want = "OUTAGE /v1/live downtime 18.60 s in 3 gaps, span 235.84 s from 2026-12-29T14:00:02.683Z to 2026-12-29T14:03:58.522Z"
+    if said.returncode != 0 or said.stdout.strip() != want:
+        problems.append(f"the three gaps of release auto-20261229-133747 (1.51 s, 10.87 s, 6.23 s of 235.84 s) should read as downtime 18.60 s in 3 gaps: {said.returncode} {said.stdout!r} {said.stderr[-200:]}")
+    measured.write_text("2026-12-29T14:00:00.000Z live=200\n2026-12-29T14:00:02.000Z live=000\n")
+    said = subprocess.run(["python3", "-I", str(AWS / "rollout" / "outage.py"), str(measured)], capture_output=True, text=True)
+    if said.returncode != 0 or said.stdout.strip() != "OUTAGE /v1/live not back by the end of W8 from 2026-12-29T14:00:02.000Z":
+        problems.append(f"an outage with no answer by the end of W8 should say so: {said.stdout!r}")
+    measured.write_text("2026-12-29T14:00:00.000Z live=200\n")
+    said = subprocess.run(["python3", "-I", str(AWS / "rollout" / "outage.py"), str(measured)], capture_output=True, text=True)
+    if said.returncode != 0 or said.stdout.strip() != "OUTAGE /v1/live none seen from this box":
+        problems.append(f"a W8 with no gap should say none was seen: {said.stdout!r}")
     (r.fake / "play-waits-live").unlink()
     rc, out, err = through(r)
     (r.fake / "clock").write_text("5006000\n")
     rc, out, err = r.go()
-    if rc != 0 or "OUTAGE /v1/live seconds" not in text(r.config / "rollout-r.txt"):
+    if rc != 0 or "OUTAGE /v1/live downtime" not in text(r.config / "rollout-r.txt"):
         problems.append(f"the record file should carry the outage W8 measured: {rc} {(out + err)[-200:]}")
     check("R.20", "w8_measures_the_outage_of_v1_live_and_the_record_keeps_it", problems)
 
@@ -3058,7 +3081,7 @@ class HostRig:
         self.state = {
             "containers": {"fbx-exchange-1": {"env": ["FBX_LISTEN=127.0.0.1:8080", "FBX_OPEN_REGISTRATION=false"], "ref": refs["fbx-exchange"], "id": "sha256:e1"},
                            "fbx-front-1": {"ref": refs["fbx-front"], "id": "sha256:f1"}, "fbx-net-1": {"ref": refs["fbx-front"], "id": "sha256:f1", "pid": 0},
-                           "fbx-postgres-1": {}, "fbx-install-1": {}},
+                           "fbx-postgres-1": {}, "fbx-kratos-1": {}, "fbx-install-1": {}},
             "images": {refs["fbx-exchange"]: "sha256:e1", refs["fbx-front"]: "sha256:f1"},
             "logs": {"fbx-exchange-1": "listening FBX_LISTEN 127.0.0.1:8080\n",
                      "fbx-install-1": "journal: already installed; migrations applied, writer role fbx_writer brought up to date\n"},
@@ -3111,6 +3134,7 @@ def host_facts(tmp, tag, after=True):
         "fbx-front-1": {"ref": refs["fbx-front"], "id": "sha256:f1"},
         "fbx-net-1": {"ref": refs["fbx-front"], "id": "sha256:f1", "pid": 0},
         "fbx-postgres-1": {"ref": refs["fbx-postgres"], "id": "sha256:p1"},
+        "fbx-kratos-1": {},
         "fbx-install-1": {},
     }
     h.state["images"] = {refs["fbx-exchange"]: "sha256:e1", refs["fbx-front"]: "sha256:f1", refs["fbx-postgres"]: "sha256:p1"}
@@ -3156,8 +3180,11 @@ def host_facts_read_the_host(rig):
     want = ["FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080", "FACT migrations_applied 1",
             "FACT sqlstate_25p04 0", "FACT identity_migrations 1,9,10", "FACT lease 13|holder-13", "FACT open_registration false", "FACT listen_settings none",
             f"FACT running fbx-exchange-1 {REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)} yes",
-            f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} yes"]
+            f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} yes",
+            "FACT started fbx-postgres-1 2026-12-08T22:42:27.294Z", "FACT started fbx-kratos-1 2026-12-08T22:42:27.294Z"]
     lines = out.splitlines()
+    if not any(re.fullmatch(r"FACT exchange_config [0-9a-f]{16}", l) for l in lines):
+        problems.append(f"facts.sh names no 16 hex digit FACT exchange_config: {out[-300:]}")
     if rc != 0 or lines[-1:] != ["DONE"] or [w for w in want if w not in lines]:
         problems.append(f"facts.sh on a healthy fake host: {rc} missing {[w for w in want if w not in lines]} {err[-200:]}")
     h.state["tcp"] = TCP + "   1: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1 0 6 1\n"
