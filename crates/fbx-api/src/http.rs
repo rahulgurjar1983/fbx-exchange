@@ -2720,6 +2720,18 @@ impl App {
         let _ = beat.wait_for(|(beaten, _)| *beaten >= at).await;
     }
 
+    /// Sets the reader's archive watermark before serving a synthetic SQL fixture.
+    ///
+    /// # Panics
+    ///
+    /// Panics once the app's state is shared with its router.
+    #[cfg(feature = "test-util")]
+    pub fn set_read_watermark_for_test(&mut self, position: Position) {
+        Arc::get_mut(&mut self.state)
+            .expect("before serving the router")
+            .acknowledged = watch::channel(Some(position)).1;
+    }
+
     /// Serves the routes on `listener` until it fails. The routes read each client's address
     /// from the connection, so they must be served this way, with connect info.
     ///
