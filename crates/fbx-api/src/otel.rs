@@ -297,8 +297,10 @@ async fn export_loop(
     traces_url: reqwest::Url,
     metrics: Arc<AnswerMetrics>,
 ) {
+    let mut every = tokio::time::interval(fbx_budget::OTEL_EXPORT_EVERY);
     loop {
-        tokio::time::sleep(fbx_budget::OTEL_EXPORT_EVERY).await;
+        every.reset();
+        every.tick().await;
         if !metrics.counts().is_empty() {
             let body = metrics.metrics_document(unix_nanos()).to_string();
             if let Err(why) = post_json(&client, &metrics_url, &body).await {

@@ -2702,7 +2702,10 @@ impl App {
             .route("/v1/fills", get(fills))
             .route("/v1/history", get(history));
         let routes = routes.route("/v1/feedback", post(feedback));
-        let routes = routes.route("/v1/page-error", post(page_error));
+        let routes = routes.route(
+            "/v1/page-error",
+            post(page_error).layer(axum::middleware::map_response(uncached_response)),
+        );
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
         } else {
