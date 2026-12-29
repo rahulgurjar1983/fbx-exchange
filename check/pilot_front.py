@@ -235,7 +235,8 @@ def fingerprinted(index):
 def caddy_checks(run, tmp, front_image):
     names = [("2.3", "pilot_caddy_serves_page_and_sends_v1_and_auth_to_the_exchange"),
              ("2.4", "pilot_caddy_sends_hsts_and_page_headers"),
-             ("2.5", "pilot_caddy_refuses_admin_paths")]
+             ("2.5", "pilot_caddy_refuses_admin_paths"),
+             ("2.6", "pilot_caddy_keeps_redacted_access_and_serves_without_the_counter")]
     caddyfile = tmp / "Caddyfile.pilot"
     render(AWS / "Caddyfile.pilot.j2", caddyfile, CADDY_DOMAIN)
     network, net, front = f"{run}-front", f"{run}-net", f"{run}-caddy"
@@ -338,6 +339,23 @@ def caddy_checks(run, tmp, front_image):
         if any(line.split()[1] == path for line in sent):
             problems.append(f"{path} reached the exchange")
     check(*names[2], problems)
+
+    status, headers, body = fetch(ip, 8443, "/docs/?ref=private-query", tls,
+                                  "User-Agent: private-agent\r\nReferer: https://private.test/path\r\n")
+    conditional = fetch(ip, 8443, "/docs/", tls, f"If-None-Match: {headers.get('etag', '')}\r\n")
+    kept = docker("exec", front, "cat", "/config/front-access.log", check=False)
+    rows = [json.loads(line) for line in kept.stdout.splitlines()]
+    problems = []
+    if status != 200 or not body or headers.get("cache-control") != "no-cache":
+        problems.append("the page or its headers changed when the local visitor counter was absent")
+    if conditional[0] != 200 or conditional[2] != body:
+        problems.append("the fallback did not serve a complete page on a conditional request")
+    if not any(row.get("route") == "/docs/" and row.get("status") == 200 for row in rows):
+        problems.append("the front access file did not retain the docs page and status")
+    if any("request" in row for row in rows) or any(value in kept.stdout + logs(front)
+            for value in ("private-query", "private-agent", "private.test")):
+        problems.append("the front wrote private request data")
+    check(*names[3], problems)
 
 
 def build_front(run):
