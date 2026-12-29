@@ -1608,6 +1608,7 @@ body:has(.trading) > .site-links {
 }
 
 .sitemenu[open] summary {
+  color: var(--color-text);
   background: var(--color-surface-2);
 }
 
@@ -1626,6 +1627,7 @@ body:has(.trading) > .site-links {
   padding: var(--space-2);
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius-md);
+  color: var(--color-text);
   background: var(--color-bg);
 }
 
