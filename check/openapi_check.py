@@ -19,6 +19,7 @@ FILES = {
     "openapi": f"{SITE}/openapi.json",
     "llms": f"{SITE}/llms.txt",
     "docs": f"{SITE}/docs/index.html",
+    "quickstart": f"{SITE}/docs/quickstart/index.html",
 }
 METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 STATUS = {
@@ -524,6 +525,19 @@ def problems_of_llms(t, desc):
     return problems
 
 
+LIQUIDITY_WORDS = ("the operator runs a bot that quotes both sides on test funds", "liquidity is never guaranteed")
+STALE_LIQUIDITY = ("trades need other testers", "while few people are testing")
+
+
+def problems_of_liquidity(t):
+    problems = []
+    for name in ("llms", "quickstart"):
+        text = " ".join(t[name].split()).lower()
+        problems += [f"{name} does not say {word!r}" for word in LIQUIDITY_WORDS if word not in text]
+        problems += [f"{name} still says {word!r}" for word in STALE_LIQUIDITY if word in text]
+    return problems
+
+
 def check(t):
     desc = json.loads(t["openapi"])
     problems, router, code = compare(t, desc)
@@ -532,6 +546,7 @@ def check(t):
     problems += problems_of_tables(t, desc)
     problems += problems_of_docs(t, desc, router, code)
     problems += problems_of_llms(t, desc)
+    problems += problems_of_liquidity(t)
     return problems, router, code
 
 
@@ -561,6 +576,7 @@ def main():
     print(f"PASS: openapi.json describes the {len(code)} refusal codes the code can answer, each with its status, and no other")
     print("PASS: docs/index.html shows every route and code, and each signed example request carries the signature the scheme gives")
     print("PASS: llms.txt follows llmstxt.org, links the description and the docs, and rules out real money")
+    print("PASS: llms.txt and the quickstart say the operator runs a bot that quotes both sides on test funds, and liquidity is never guaranteed")
     return 0
 
 
