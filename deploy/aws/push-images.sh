@@ -140,8 +140,15 @@ done
     service="$build_service"
     [ "$build_service" = install ] && service=exchange
     printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$build_service" "${revision[$service]}"
+    if [ -n "${FBX_BUILD_CACHE:-}" ]; then
+      printf '      cache_from: ["%s,name=%s"]\n      cache_to: ["%s,name=%s,mode=max,ignore-error=true"]\n' "$FBX_BUILD_CACHE" "$build_service" "$FBX_BUILD_CACHE" "$build_service"
+    fi
   done
 } > "$labels"
+if [ "${#to_build[@]}" -gt 0 ] && [ -n "${FBX_BUILD_CACHE:-}" ]; then
+  printf '[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]\n' > "$work/buildkitd.toml"
+  docker buildx create --driver docker-container --config "$work/buildkitd.toml" --use >/dev/null
+fi
 if [ "${#to_build[@]}" -gt 0 ]; then
   FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   FBX_DATABASE_BACKUP_BUCKET=unused FBX_DATABASE_BACKUP_REGION=unused FBX_DATABASE_BACKUP_ENDPOINT=unused \

@@ -1,0 +1,35 @@
+name: pilot-images
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: pilot-images-${{ github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+jobs:
+  images:
+    if: github.ref == 'refs/heads/main' && vars.FBX_PILOT_IMAGES == 'hosted'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        timeout-minutes: 5
+        run: check/ci_docker_mirror.sh
+      - name: build the five images of this merge and push them to the pilot's registry, so a release only pulls them
+        run: deploy/aws/pilot-images.sh "$GITHUB_SHA"

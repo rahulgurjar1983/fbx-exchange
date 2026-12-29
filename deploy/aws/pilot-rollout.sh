@@ -296,6 +296,7 @@ w8() {
   hold
   if [ "$signup" = open ]; then
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
+    no_custody_listeners "$facts"
     open_args+=(invites_enforced=false)
   fi
   records_outage
@@ -797,6 +798,11 @@ digest_of() {
 }
 sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
+no_custody_listeners() {
+  local listeners
+  listeners="$(fact_of "$1" listen_settings)"
+  [ "$listeners" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${listeners:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
+}
 readers_marker=SNAPSHOT_COMPRESSED_BYTES_MAX
 holds_readers() { git -C "$root" grep -qE "^pub const $readers_marker:" "$1" -- crates/fbx-budget/src/lib.rs 2>/dev/null; }
 readers_first() {
@@ -923,7 +929,7 @@ page_kept() {
   echo "$step: the pilot's page runs $page (a page release); $commit holds it, so the play's own front image replaces it with a page at least as new"
 }
 u1() {
-  local facts line said
+  local facts said
   roll_args "$@"
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
   [ "$(git -C "$root" rev-parse HEAD)" = "$commit" ] || refuse "HEAD is not $commit; check it out first"
@@ -945,13 +951,8 @@ u1() {
   readers_first "$facts"
   rules_first "$facts" "$from"
   page_kept "$facts"
-  if [ "$(python3 -I "$here/rollout/input.py" "$input" sign_up_kept)" = True ]; then
-    case "$(fact_of "$facts" open_registration)" in true) line=open ;; false | unset) line=invited ;; *) line=unknown ;; esac
-    [ "$line" = "$(sign_up_of "$input")" ] || refuse "sign-up on the host is $line and this automatic input says $(sign_up_of "$input"): opening or closing sign-up is a hand rollout; the owner decides"
-  fi
   if [ "$(sign_up_of "$input")" = open ]; then
-    line="$(fact_of "$facts" listen_settings)"
-    [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
+    no_custody_listeners "$facts"
   fi
   runs_from "$facts"
   while read -r tag excepted; do

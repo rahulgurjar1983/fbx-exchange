@@ -97,7 +97,7 @@ git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exc
 git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 other="$(printf 'e%.0s' {1..40})"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 label_digest() { echo "sha256:$(printf '%s' "fbx-$1:$2" | sha256sum | cut -c1-64)"; }
@@ -122,6 +122,22 @@ for service in exchange minio chrony front postgres; do
   grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(label_digest "$service" "$commit")$" "$fake/log" || fail "it did not read fbx-$service's revision label"
   grep -qxF "fbx-$service $registry/fbx-$service@$(label_digest "$service" "$commit")" "$fake/out" || fail "it did not print fbx-$service's digest for the tag already in ECR"
 done
+
+rm -f "$fake/store/"*
+: > "$fake/log"
+cache="type=s3,region=us-east-1,bucket=b,prefix=cache/" run > "$fake/out" 2>&1 || fail "it refused a first push with a build cache"
+grep -qE '^docker buildx create --driver docker-container --config [^ ]+ --use$' "$fake/log" || fail "with a build cache it made no builder that can use one"
+for service in minio chrony install front postgres; do
+  grep -qxF "docker-compose-line       cache_from: [\"type=s3,region=us-east-1,bucket=b,prefix=cache/,name=$service\"]" "$fake/log" || fail "it did not read the $service build's cache"
+  grep -qxF "docker-compose-line       cache_to: [\"type=s3,region=us-east-1,bucket=b,prefix=cache/,name=$service,mode=max,ignore-error=true\"]" "$fake/log" || fail "it did not keep the $service build's cache, or lets a failed cache fail the build"
+done
+: > "$fake/log"
+cache="type=s3,region=us-east-1,bucket=b,prefix=cache/" run > "$fake/out" 2>&1 || fail "it refused tags already in ECR with a build cache"
+if grep -q '^docker buildx ' "$fake/log"; then fail "it made a builder though nothing is to build"; fi
+rm -f "$fake/store/"*
+: > "$fake/log"
+run > "$fake/out" 2>&1 || fail "it refused a push without a build cache"
+if grep -q '^docker buildx \|cache_from\|cache_to' "$fake/log"; then fail "it uses a build cache nobody named"; fi
 
 for stored in "label=$other" "label=" "label=${commit:0:12}"; do
   echo "$stored" > "$fake/store/fbx-front"

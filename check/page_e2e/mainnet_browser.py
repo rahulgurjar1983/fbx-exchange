@@ -47,8 +47,9 @@ LEGACY_1 = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
 SIZES = {"desktop": {"width": 1440, "height": 900}, "phone": {"width": 390, "height": 844}}
 CHECKPOINT_EVERY_S = 20
 SEAL_WAIT_MS = 150_000
-OPERATOR_NOTE = ("No operator test liquidity is running now. The operator may add some in future, clearly labelled as the operator's. "
-                 "Liquidity is never guaranteed.")
+OPERATOR_NOTE = ("The exchange's operator runs a bot that places test orders on both sides, priced from Coinbase and checked against Kraken. "
+                 "It trades as an ordinary account on test funds, can set the batch price, and may trade with you. "
+                 "It can stop at any time; liquidity is never guaranteed.")
 OUTSIDE_LINE = re.compile(r"^Outside price( \d+\.\d\d USDT, \d seconds? ago| not current|: none now)\.$")
 
 

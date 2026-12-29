@@ -574,12 +574,15 @@ def classify(frm, to, page_live=False):
     settings = settings_change(frm, to, before, after, settings_before, settings_after, deployed_before, deployed_after, stops)
     files = files_change(frm, to, deployed_before, deployed_after, stops)
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
-            "expected_changed_files": files, **settings_after, "sign_up_kept": True}
+            "expected_changed_files": files, **settings_after}
+    notes = []
+    if settings_before["sign_up"] != settings_after["sign_up"]:
+        notes.append(("sign-up", f"{SETTINGS} changes sign_up from {settings_before['sign_up']} to {settings_after['sign_up']}"))
     r = git("diff", "--name-status", "--no-renames", frm, to)
     if r.returncode != 0:
         fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")
     rows = [line.split("\t", 1) for line in r.stdout.splitlines()]
-    return (spec, table), stops, bool(rows) and all(status in ("A", "M") and page_only(path) for status, path in rows)
+    return (spec, table, notes), stops, bool(rows) and all(status in ("A", "M") and page_only(path) for status, path in rows)
 
 
 def unique(stops):
@@ -648,10 +651,10 @@ def main():
     blocking = [(name, detail) for name, detail in stops if not reviewed(name)]
     if blocking:
         plan(blocking)
-    spec, table = computed
+    spec, table, notes = computed
     write(spec, table, to, args[2])
-    print(f"AUTO {'page' if page and not stops else 'stack'}")
-    for name, detail in stops:
+    print(f"AUTO {'page' if page and not (stops or notes) else 'stack'}")
+    for name, detail in stops + notes:
         print(f"NOTE {name}: {' '.join(detail.split())}")
 
 
