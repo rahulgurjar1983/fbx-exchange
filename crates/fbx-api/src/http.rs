@@ -56,10 +56,23 @@ pub const OPENED_SQL: &str = "SELECT seq, generation, kind FROM journal \
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
     AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
-/// The public trades page: clears at or before the public cap and an exclusive upper sequence.
-const TRADES_SQL: &str = "SELECT seq, line FROM journal WHERE kind = 'outcome' \
-    AND seq <= $1 AND (line::jsonb -> 'body' ->> 'result') = 'clear' \
-    ORDER BY seq DESC LIMIT $2";
+/// The public trades page: one backward fill seek and one outcome seek per clear.
+///
+/// A clear's first fill immediately follows its outcome in the same transaction. The initial
+/// seek includes `upper + 1` so a clear exactly at `upper` is visible. Each subsequent seek
+/// starts below the outcome just read, skipping all of its other fills.
+/// The `(kind, seq)` ranges and ordering let `journal_kind_seq` answer both seeks directly.
+const TRADES_SQL: &str = "WITH RECURSIVE page(seq, line, n) AS ( \
+    VALUES ($1::bigint + 2, NULL::text, 0::bigint) \
+    UNION ALL \
+    SELECT o.seq, o.line, p.n + 1 FROM page p \
+    JOIN LATERAL (SELECT seq FROM journal WHERE kind >= 'fill' AND (kind, seq) < ('fill', p.seq) \
+    ORDER BY kind DESC, seq DESC LIMIT 1) f ON true \
+    JOIN LATERAL (SELECT seq, line FROM journal \
+    WHERE kind >= 'outcome' AND (kind, seq) < ('outcome', f.seq) \
+    ORDER BY kind DESC, seq DESC LIMIT 1) o ON true \
+    WHERE p.n < $2) \
+    SELECT seq, line FROM page WHERE n > 0 ORDER BY seq DESC";
 /// One chunk of the public candles read.
 ///
 /// It takes the newest fills at or before an upper sequence, each
@@ -82,6 +95,7 @@ pub const CANDLES_SQL: &str = "WITH page AS (SELECT seq FROM journal WHERE kind 
 const CANDLE_CHUNK_FILLS: i64 = 500;
 const CANDLE_CHUNKS_MAX: usize = 40;
 /// The signed-in account's fills page, with each fill's liquidity against its joining seal.
+/// The outcome seek uses the kind index even for a fill near the end of a large clear.
 const FILLS_SQL: &str = "WITH page AS (SELECT seq, line FROM journal \
     WHERE kind = 'fill' AND (line::jsonb ->> 'account') = $1 AND seq <= $2 \
     ORDER BY seq DESC LIMIT $3) \
@@ -90,16 +104,17 @@ const FILLS_SQL: &str = "WITH page AS (SELECT seq, line FROM journal \
     AND s.seq > (p.line::jsonb -> 'body' ->> 'order')::bigint \
     AND s.seq < ((o.line::jsonb -> 'body') ->> 'batch_seq')::bigint) AS arriving \
     FROM page p JOIN LATERAL (SELECT line FROM journal \
-    WHERE kind = 'outcome' AND seq < p.seq ORDER BY seq DESC LIMIT 1) o ON true \
+    WHERE kind >= 'outcome' AND (kind, seq) < ('outcome', p.seq) \
+    ORDER BY kind DESC, seq DESC LIMIT 1) o ON true \
     ORDER BY p.seq DESC";
-/// The signed-in account's order-history page, newest first.
+/// The signed-in account's order-history page, with the same outcome seek for its fills.
 const ORDERS_HISTORY_SQL: &str = "SELECT j.seq, j.line, \
     CASE WHEN j.kind = 'fill' THEN COALESCE((\
     SELECT NOT EXISTS (SELECT 1 FROM journal s WHERE s.kind = 'seal' \
     AND s.seq > (j.line::jsonb -> 'body' ->> 'order')::bigint \
     AND s.seq < ((o.line::jsonb -> 'body') ->> 'batch_seq')::bigint) \
-    FROM journal o WHERE o.kind = 'outcome' AND o.seq < j.seq \
-    ORDER BY o.seq DESC LIMIT 1), false) ELSE NULL END AS arriving \
+    FROM journal o WHERE o.kind >= 'outcome' AND (o.kind, o.seq) < ('outcome', j.seq) \
+    ORDER BY o.kind DESC, o.seq DESC LIMIT 1), false) ELSE NULL END AS arriving \
     FROM journal j WHERE (j.line::jsonb ->> 'account') = $1 AND j.seq <= $2 \
     AND j.kind IN ('order_accepted','order_rejected','order_modified','order_replaced', \
     'order_cancelled','order_expired','cancel_all','request_queued','request_refused', \
