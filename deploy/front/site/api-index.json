@@ -15,12 +15,13 @@
   "groups": [
     {
       "name": "Market",
-      "about": "Public reads: the market, trades, candles, the book and the leaderboard. No key needed.",
+      "about": "Public reads: the market settings, ticker, trades, candles, the book and the leaderboard. No key needed.",
       "paths": [
         "/v1/book",
         "/v1/candles",
         "/v1/leaderboard",
         "/v1/markets",
+        "/v1/ticker",
         "/v1/trades"
       ]
     },

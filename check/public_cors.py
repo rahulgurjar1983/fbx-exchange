@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ROUTES = ROOT / "crates/fbx-api/src/http.rs"
 PATHS = ROOT / "deploy/front/cors.d/public-paths.conf"
 
-PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/trades", "/v1/candles", "/v1/book", "/v1/leaderboard"}
+PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/ticker", "/v1/trades", "/v1/candles", "/v1/book", "/v1/leaderboard"}
 SIGNED_IN = {
     "/v1/backup-position", "/v1/balance", "/v1/deposit-address", "/v1/rails", "/v1/deposits",
     "/v1/withdrawals", "/v1/orders/open", "/v1/orders/history", "/v1/fills", "/v1/history",
@@ -52,7 +52,7 @@ def selftest():
     missing = problems(new_route, conf)
     if len(missing) != 1 or "/v1/newreads" not in missing[0]:
         sys.exit(f"FAIL: an unclassified new GET route was not refused: {missing}")
-    for path in ("/v1/trades", "/v1/candles", "/v1/book"):
+    for path in ("/v1/ticker", "/v1/trades", "/v1/candles", "/v1/book"):
         gone = problems(source, conf.replace(f" {path}", ""))
         if len(gone) != 1 or path not in gone[0]:
             sys.exit(f"FAIL: {path} missing from the CORS list was not refused: {gone}")

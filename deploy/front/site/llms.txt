@@ -39,8 +39,9 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ### Market data and private history
 
-- Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes, as of the last clear, never the orders of the open batch.
+- Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes and the resting book after the last public batch, with its `as_of` time.
 - Leaderboard (test money, no prizes; only where the faucet exists): `GET /v1/leaderboard?period=all|day|week&limit=&sort=return|risk` ranks accounts by profit and loss in USDT, after deducting faucet claims and deposits. Linked accounts share one score and only one ranked row. Concentrated execution profits from two-party batches can be excluded. `GET /v1/leaderboard/me` shows your rank, and `POST /v1/leaderboard/me` with `{"name": ..., "hidden": ...}` picks a public name or hides you.
+- `GET /v1/ticker` gives the latest public clear and its time, and the rolling day through `as_of`: high, low, lots, micro-USDT, traded batches and the price at or before the window. The next scheduled seal and the exchange time are `next_batch_at` and `server_time` in `GET /v1/markets`.
 - Signed-in reads: `GET /v1/fills` and `GET /v1/orders/history` show your own fills (with fee and `arriving` or `resting` liquidity) and order events, newest first and paged by sequence.
 
 ### Limits
@@ -63,7 +64,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## Route groups
 
-- **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
+- **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/ticker`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
 - **Trading**: `POST /v1/orders`, `DELETE /v1/orders`, `PATCH` and `DELETE /v1/orders/{id}`, `GET /v1/orders/open`, `GET /v1/orders/history` and `GET /v1/fills`. Needs a trade or read key.
 - **Account**: `GET /v1/balance`, `GET /v1/history`, `POST /v1/faucet`, `GET` and `POST /v1/leaderboard/me`, `POST /v1/feedback` and `POST /v1/page-error`.
 - **Keys and session**: `GET /v1/session` and `/v1/keys`; keys are made on the page, in Account.
@@ -74,7 +75,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## MCP server
 
-Run `uvx fbatchex-mcp`. Tools: get_market, get_live, get_leaderboard, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
+Run `uvx fbatchex-mcp`. Tools: get_market, get_ticker, get_live, get_leaderboard, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
 
 ## API
 

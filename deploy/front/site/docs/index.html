@@ -29,7 +29,7 @@
 
 <h2 id="start">Start here</h2>
 <h3>Cross-origin requests (CORS)</h3>
-<p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
+<p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/ticker</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
 <h3>Get an API key</h3>
 <ol>
 <li>Open the exchange page and sign up with an email, a password and the code we email you.</li>
@@ -42,7 +42,7 @@
 <p>To go from a key to a first order with one script, use the <a href="/docs/quickstart/">Python quickstart</a>.</p>
 <p>To read the market or trade test money from an AI agent, run the <a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">FbatchEx MCP server</a> locally over stdio.</p>
 
-<h3>How the market works</h3>
+<h3 id="batches">How the market works</h3>
 <ul>
 <li><strong>Batches.</strong> The exchange collects orders and seals a batch every <code>seal_interval_ms</code> (read it from <code>GET /v1/markets</code>). If buys and sells cross, everything in the batch trades at one price. Arriving first inside a batch earns no better price.</li>
 <li><strong>Accepted is not traded.</strong> <code>accepted</code> means your order is on the book for the next seal. Read what happened from <code>GET /v1/orders/open</code> and <code>GET /v1/history</code>.</li>
@@ -238,6 +238,10 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <li>A 401 <code>nonce</code> means the nonce was not above the last one. Sign again with a larger one.</li>
 </ul>
 
+<h2 id="ticker">The rolling day</h2>
+<p><code>GET /v1/ticker</code> gives the last public clearing price and its time, with high, low, cleared lots, cleared micro-USDT and the count of batches that traded in the 24 hours through <code>as_of</code>. Each clearing batch counts once. For the 24-hour change, compare the latest clear with <code>day.previous_price</code>, the last clear at or before <code>since</code>. With no earlier clear, change is unavailable. A null <code>day</code> means the bounded read could not cover the window.</p>
+<p><code>GET /v1/book?depth=2</code> gives the resting ladder after the public batch at its <code>as_of</code> time. For the next scheduled batch, compare <code>next_batch_at</code> with <code>server_time</code> in <code>GET /v1/markets</code>.</p>
+
 <h2 id="routes">Routes</h2>
 <p>Every public route, from <a href="/openapi.json">/openapi.json</a>. "Session" means the page's signed-in session; an agent uses a key.</p>
 <div class="scroll">
@@ -248,6 +252,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>GET /v1/status</code></td><td>anyone</td><td>Is this process serving?</td></tr>
 <tr><td><code>GET /v1/live</code></td><td>anyone</td><td>Does this process answer?</td></tr>
 <tr><td><code>GET /v1/markets</code></td><td>anyone</td><td>The market, its rules and the price band</td></tr>
+<tr><td><code>GET /v1/ticker</code></td><td>anyone</td><td>Last clearing price and rolling 24-hour statistics</td></tr>
 <tr><td><code>GET /v1/trades</code></td><td>anyone</td><td>Public clearing trades, newest first</td></tr>
 <tr><td><code>GET /v1/candles</code></td><td>anyone</td><td>Public clearing candles</td></tr>
 <tr><td><code>GET /v1/book</code></td><td>anyone</td><td>The resting book after the last public outcome</td></tr>

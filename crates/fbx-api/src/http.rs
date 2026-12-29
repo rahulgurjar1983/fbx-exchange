@@ -57,7 +57,7 @@ pub const OPENED_SQL: &str = "SELECT seq, generation, kind FROM journal \
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
     AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
-/// The public trades page: one backward fill seek and one outcome seek per clear.
+/// One backward fill seek and one outcome seek per clear, with an optional time stop.
 ///
 /// A clear's first fill immediately follows its outcome in the same transaction. The initial
 /// seek includes `upper + 1` so a clear exactly at `upper` is visible. Each subsequent seek
@@ -72,7 +72,8 @@ const TRADES_SQL: &str = "WITH RECURSIVE page(seq, line, n) AS ( \
     JOIN LATERAL (SELECT seq, line FROM journal \
     WHERE kind >= 'outcome' AND (kind, seq) < ('outcome', f.seq) \
     ORDER BY kind DESC, seq DESC LIMIT 1) o ON true \
-    WHERE p.n < $2) \
+    WHERE p.n < $2 AND ($3::text IS NULL OR p.n = 0 \
+        OR p.line::jsonb ->> 'time' > $3)) \
     SELECT seq, line FROM page WHERE n > 0 ORDER BY seq DESC";
 /// One chunk of the public candles read.
 ///
@@ -93,6 +94,7 @@ pub const CANDLES_SQL: &str = "WITH page AS (SELECT seq FROM journal WHERE kind 
     WHERE (line::jsonb -> 'body' ->> 'result') = 'clear') \
     SELECT c.seq, c.t, c.price, c.volume, stats.n, stats.low \
     FROM stats LEFT JOIN clears c ON true ORDER BY c.seq DESC NULLS LAST";
+const TICKER_CLEAR_LIMIT: i64 = 10_000;
 const CANDLE_CHUNK_FILLS: i64 = 500;
 const CANDLE_CHUNKS_MAX: usize = 40;
 /// The signed-in account's fills page, with each fill's liquidity against its joining seal.
@@ -2773,6 +2775,7 @@ impl App {
             .route("/v1/status", get(status))
             .route("/v1/live", get(live))
             .route("/v1/markets", get(markets))
+            .route("/v1/ticker", get(ticker))
             .route("/v1/trades", get(trades))
             .route("/v1/candles", get(candles))
             .route("/v1/book", get(book))
@@ -3047,6 +3050,7 @@ type Band = (
     fbx_core::Collar,
     Venue,
     Option<crate::feed::Quote>,
+    Option<fbx_journal::UtcMicros>,
 );
 
 /// Whether the journal is mainnet, whether its houses cover the faucet's credits, and its BTC
@@ -3155,6 +3159,7 @@ fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
         service.writer().engine().config().collar,
         venue_of(service),
         service.outside_quote(),
+        service.next_seal(),
     )
 }
 
@@ -6326,7 +6331,8 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, faucet, rails), quote) = st.band.rx.borrow().clone();
+    let (reference, collar, (mainnet, faucet, rails), quote, next_batch) =
+        st.band.rx.borrow().clone();
     let (now, fault) = (st.band.wall)();
     let (outside, outside_reason) = outside_json(quote, now, fault);
     let mut body = markets_json(&latest);
@@ -6369,6 +6375,11 @@ async fn markets_answer(st: &AppState) -> Response {
             ("tick".to_owned(), json!("0.01")),
             ("lot".to_owned(), json!("0.0001")),
             ("seal_interval_ms".to_owned(), json!(st.seal_interval_ms)),
+            ("server_time".to_owned(), json!(crate::internal_protocol::time_text(now))),
+            (
+                "next_batch_at".to_owned(),
+                json!(next_batch.filter(|_| !fault).map(crate::internal_protocol::time_text)),
+            ),
             (
                 "taker_fee_micros".to_owned(),
                 json!(u64::try_from(EngineConfig::spec1().taker_fee).unwrap_or(u64::MAX)),
@@ -8474,7 +8485,8 @@ async fn trades_answer(
     let rows = st
         .bounded(
             "the journal is unavailable",
-            st.journal.query(TRADES_SQL, &[&upper, &fetch]),
+            st.journal
+                .query(TRADES_SQL, &[&upper, &fetch, &None::<&str>]),
         )
         .await?;
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -8518,6 +8530,89 @@ async fn trades_answer(
     Ok(json!({
         "trades": trades,
         "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+async fn ticker(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap) -> Response {
+    match ticker_answer(&st, &headers, peer.ip()).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn ticker_answer(st: &AppState, headers: &HeaderMap, ip: IpAddr) -> Result<Value, ApiError> {
+    st.gate()?;
+    public_limit(st, headers, ip)?;
+    let (now, fault) = (st.band.wall)();
+    if fault {
+        return Err(ApiError::down(Unavailable::Clock, "clock"));
+    }
+    let day = u64::try_from(fbx_budget::CANDLE_1D_MICROS).expect("a positive day");
+    let since = crate::internal_protocol::time_text(fbx_journal::UtcMicros::new(
+        now.get().saturating_sub(day),
+    ));
+    let as_of = crate::internal_protocol::time_text(now);
+    let rows = match upper_bound(st.public_cap_seq(), None) {
+        Some(upper) => {
+            let fetch = TICKER_CLEAR_LIMIT + 1;
+            st.bounded(
+                "the journal is unavailable",
+                st.journal.query(TRADES_SQL, &[&upper, &fetch, &since]),
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    let unavailable = || ApiError::unavailable("the journal is unavailable");
+    let mut last = Value::Null;
+    let mut previous_price = None;
+    let mut high = None;
+    let mut low = None;
+    let mut volume_lots = 0_u128;
+    let mut volume_microusdt = 0_u128;
+    let mut batches = 0_u64;
+    for row in &rows {
+        let line: String = row.get(1);
+        let record: Value = serde_json::from_str(&line).map_err(|_e| unavailable())?;
+        let time = record["time"].as_str().ok_or_else(unavailable)?;
+        if time > as_of.as_str() {
+            continue;
+        }
+        let price = record["body"]["price"].as_u64().ok_or_else(unavailable)?;
+        if last.is_null() {
+            last = json!({"price": price, "time": time});
+        }
+        if time <= since.as_str() {
+            previous_price = Some(price);
+            break;
+        }
+        let lots = record["body"]["volume"]
+            .as_str()
+            .ok_or_else(unavailable)?
+            .parse::<u128>()
+            .map_err(|_e| unavailable())?;
+        high = Some(high.map_or(price, |p: u64| p.max(price)));
+        low = Some(low.map_or(price, |p: u64| p.min(price)));
+        batches += 1;
+        volume_lots = volume_lots.saturating_add(lots);
+        volume_microusdt = volume_microusdt.saturating_add(lots.saturating_mul(u128::from(price)));
+    }
+    let complete = previous_price.is_some()
+        || i64::try_from(rows.len()).is_ok_and(|count| count <= TICKER_CLEAR_LIMIT);
+    Ok(json!({
+        "as_of": as_of,
+        "since": since,
+        "last": last,
+        "day": complete.then(|| json!({
+            "high": high,
+            "low": low,
+            "volume_lots": volume_lots.to_string(),
+            "volume_microusdt": volume_microusdt.to_string(),
+            "batches": batches,
+            "previous_price": previous_price,
+        })),
         "watermark": position_json(st.acknowledged(), &st.generation),
         "generation": st.generation,
     }))
@@ -8735,6 +8830,9 @@ fn book_answer(
         _ => return Err(bad_body("depth is 1, 2 or 3")),
     };
     let view = st.book.borrow().clone();
+    let as_of = view
+        .as_ref()
+        .map(|view| crate::internal_protocol::time_text(view.time));
     let resting = view.map_or_else(Vec::new, |view| view.resting);
     let (bids, asks) = if depth == 3 {
         let mut bids: Vec<_> = resting
@@ -8790,6 +8888,7 @@ fn book_answer(
     Ok(json!({
         "bids": bids,
         "asks": asks,
+        "as_of": as_of,
         "watermark": position_json(st.acknowledged(), &st.generation),
         "generation": st.generation,
     }))
