@@ -5,7 +5,7 @@ FROM (
         '{"kind":"outcome","account":null,"time":"' ||
         to_char(timestamp '2026-12-01' + (n / 5000) * interval '1 hour', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ||
         '","body":{"result":"no_trade"}}' AS line
-    FROM generate_series(500, 1000499) AS batches(n)
+    FROM generate_series(500, 1001499) AS batches(n)
     WHERE n % 10000 NOT IN (500, 501, 502)
     UNION ALL
     SELECT n * 2 + slot,
@@ -24,6 +24,6 @@ FROM (
                 ELSE jsonb_build_object('order', n * 2 + slot - 4, 'price', 10000000, 'lots', 1, 'fee', 0)
             END
         )::text
-    FROM generate_series(500, 1000499, 10000) AS batches(n)
+    FROM generate_series(500, 1001499, 10000) AS batches(n)
     CROSS JOIN (VALUES (0), (1), (2), (3), (4), (5)) AS slots(slot)
 ) AS records;
