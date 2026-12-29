@@ -745,6 +745,45 @@ def main_flow(run):
     return ctx, page, email, password, secret, step, opened
 
 
+def leaderboard_journey(run, page):
+    page.goto("/leaderboard/")
+    expect(page.locator("#lb-how")).to_contain_text("ranked after")
+    fills_needed = int(re.search(r"ranked after (\d+) fills", page.locator("#lb-how").inner_text())[1])
+    page.goto("/")
+    for n in range(1, fills_needed):
+        status, result = signed(run.seller, "POST", "/v1/orders",
+                                {"client_id": n + 1, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+        if status != 200 or result.get("reply") != "accepted":
+            fail(f"leaderboard seller's order answered {status}: {result}")
+        place(page, "buy", "100000.00", "0.0001")
+        expect(history_items(page, "Fill of order")).to_have_count(n + 1)
+    page.goto("/leaderboard/")
+    expect(page.locator("#lb-how")).to_contain_text("only one ranked place")
+    expect(page.locator("#lb-how")).to_contain_text("two-party")
+    expect(page.locator("#lb-ranked-body tr").first).to_be_visible(timeout=65_000)
+    own = page.locator("#lb-ranked-body tr[aria-current=true]")
+    expect(own).to_have_count(1)
+    name = own.locator("td").nth(1).inner_text()
+    expect(page.locator("#lb-me-line")).to_contain_text(name)
+    with page.expect_response(lambda r: "/v1/leaderboard/me?" in r.url and "sort=risk" in r.url):
+        page.get_by_role("button", name="Risk-adjusted").click()
+    expect(page.locator("#lb-ranked-head")).to_contain_text("Risk score")
+    expect(own.locator("td").nth(1)).to_have_text(name)
+    page.get_by_label("Hide me from the leaderboard").check()
+    page.locator("#lb-form button").click()
+    expect(page.locator("#lb-form-status")).to_have_text("Saved.")
+    expect(page.locator("#lb-ranked-body").get_by_text(name, exact=True)).to_have_count(0)
+    expect(page.locator("#lb-me-line")).to_contain_text(name)
+    expect(page.locator("#lb-me-line")).to_contain_text("not ranked")
+    ctx, visitor = run.context()
+    visitor.goto("/leaderboard/")
+    expect(visitor.locator("#lb-ranked-body tr").first).to_be_visible()
+    expect(visitor.locator("#lb-ranked-body").get_by_text(name, exact=True)).to_have_count(0)
+    expect(visitor.locator("#lb-me")).to_be_hidden()
+    ctx.close()
+    passed("the leaderboard ranks trades, highlights the signed-in trader and removes the row after opt-out")
+
+
 def lost_places(run, page, opened):
     seen = {"history": True, "held": [], "dropped": []}
 
@@ -3945,6 +3984,13 @@ def main():
             browser.close()
             return
         ctx, page, email, password, secret, step, opened = main_flow(run)
+        if os.environ.get("FBX_PAGE_ONLY") == "leaderboard":
+            leaderboard_journey(run, page)
+            origins(run)
+            no_csp_violation(run)
+            ctx.close()
+            browser.close()
+            return
         history_download(run, page, opened)
         receipt_of_a_filled_order_by_keyboard(page, opened)
         receipt_of_an_order_with_no_fills(page, opened)

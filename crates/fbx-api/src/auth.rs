@@ -136,6 +136,16 @@ pub trait Holdings: Send + Sync + std::fmt::Debug {
     /// read.
     fn monotonic(&self) -> std::time::Duration;
 
+    /// The private identity observations for a test-money exchange, when it has a store.
+    fn competition_keys(&self) -> Option<&crate::keys::Keys> {
+        None
+    }
+
+    /// Whether the existing mailboxes have been imported for a competition.
+    fn competition_ready(&self) -> bool {
+        true
+    }
+
     /// Whether this process still holds its lease; without it the proxy answers only 503
     /// `stopped` (plan 1zg rule 3).
     fn leased(&self) -> bool {
@@ -172,7 +182,13 @@ enum Route {
 
 enum Session {
     Aal1(String),
-    Aal2,
+    Aal2(String),
+}
+
+struct CompetitionSubmission {
+    email: String,
+    identity: Option<String>,
+    client: IpAddr,
 }
 
 struct Halt(Box<Response>);
@@ -275,6 +291,22 @@ impl Proxy {
         let clock = MonoClock(Arc::new(move || holdings.monotonic()));
         inner.open = Some(sign_up::State::new(open, &clock));
         Ok(self)
+    }
+
+    /// Imports existing Kratos mailboxes for test-money signup and faucet admission.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the identity service or the identity store cannot supply a page.
+    pub async fn import_competition_mailboxes(&self) -> Result<(), ProxyError> {
+        if let Some(keys) = self.inner.holdings.competition_keys() {
+            self.inner.import_mailboxes(keys).await.map_err(|_halt| {
+                ProxyError(
+                    "the competition mailbox import could not read or store the identities".into(),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// The `/auth/` routes; everything else under `/auth/` is 404 and reaches nothing.
@@ -687,20 +719,34 @@ impl Inner {
         if let Login::Password(identifier) = Tables::login(ticket)
             && let Some(new) = new_session_cookie(&answer.headers)
         {
-            if answer.status == StatusCode::OK {
+            let identity = if answer.status == StatusCode::OK {
                 let v: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
-                if let Some(id) = v["session"]["identity"]["id"]
+                v["session"]["identity"]["id"]
                     .as_str()
                     .filter(|id| is_uuid(id))
-                {
-                    self.tables.remember(&new, id);
-                }
+                    .map(str::to_owned)
             } else if answer.status == StatusCode::UNPROCESSABLE_ENTITY
                 && error_id(&answer.body).as_deref() == Some("browser_location_change_required")
             {
-                let id = self.identity_of(identifier).await?;
+                Some(self.identity_of(identifier).await?)
+            } else {
+                None
+            };
+            if let Some(id) = identity {
                 self.tables.remember(&new, &id);
             }
+        }
+        if matches!(Tables::login(ticket), Login::Totp)
+            && let (Some(id), Some(keys)) = (ticket.identity(), self.holdings.competition_keys())
+            && (answer.status.is_success()
+                || (answer.status == StatusCode::UNPROCESSABLE_ENTITY
+                    && error_id(&answer.body).as_deref()
+                        == Some("browser_location_change_required")
+                    && new_session_cookie(&answer.headers).is_some()))
+        {
+            keys.observe_network(id, client)
+                .await
+                .map_err(|_failed| unavailable())?;
         }
         Ok(into_response(answer))
     }
@@ -842,7 +888,7 @@ impl Inner {
             return Err(none());
         }
         match v["authenticator_assurance_level"].as_str() {
-            Some("aal2") => Ok(Session::Aal2),
+            Some("aal2") => Ok(Session::Aal2(id)),
             Some("aal1") => Ok(Session::Aal1(id)),
             _ => Err(none()),
         }
@@ -950,8 +996,8 @@ impl Inner {
                 }
                 Ok(())
             }
-            Session::Aal2 if method == "totp" && unlinks => Err(aal()),
-            Session::Aal2 => Ok(()),
+            Session::Aal2(_) if method == "totp" && unlinks => Err(aal()),
+            Session::Aal2(_) => Ok(()),
         }
     }
 
@@ -1007,6 +1053,165 @@ impl Inner {
         taken.map(Some).map_err(open_refusal)
     }
 
+    async fn import_mailboxes(&self, keys: &crate::keys::Keys) -> Result<(), Halt> {
+        let mut target = "/admin/identities?page_size=250".to_owned();
+        let mut pages = std::collections::HashSet::new();
+        while pages.insert(target.clone()) {
+            let page = self
+                .send(Method::GET, &self.kratos.admin, &target, None, None)
+                .await?;
+            if !page.status.is_success() {
+                return Err(unavailable());
+            }
+            let identities: Vec<Value> =
+                serde_json::from_slice(&page.body).map_err(|_unparsed| unavailable())?;
+            let mail: Vec<_> = identities
+                .iter()
+                .filter_map(|identity| {
+                    let id = identity["id"].as_str().filter(|id| is_uuid(id))?;
+                    let address = identity["traits"]["email"].as_str()?;
+                    Some((address.to_owned(), id.to_owned()))
+                })
+                .collect();
+            keys.import_mailboxes(&mail)
+                .await
+                .map_err(|_store| unavailable())?;
+            let next = page
+                .headers
+                .get_all(header::LINK)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .filter_map(|value| value.trim().split_once('>'))
+                .find(|(_, properties)| {
+                    properties
+                        .split(';')
+                        .any(|part| matches!(part.trim(), "rel=next" | "rel=\"next\""))
+                });
+            let Some((url, _)) = next else { return Ok(()) };
+            let url = self
+                .kratos
+                .admin
+                .join(url.trim_start_matches('<'))
+                .map_err(|_invalid| unavailable())?;
+            if url.path() != "/admin/identities" {
+                return Err(unavailable());
+            }
+            target = format!("/admin/identities?{}", url.query().ok_or_else(unavailable)?);
+        }
+        Err(unavailable())
+    }
+
+    async fn competition_submit(
+        &self,
+        target: &str,
+        cookie: Option<&HeaderValue>,
+        form: Option<Vec<u8>>,
+        entry: CompetitionSubmission,
+    ) -> Result<Reply, Halt> {
+        if entry.email.len() > 320 {
+            return Err(halt(
+                StatusCode::BAD_REQUEST,
+                "signup_address",
+                "the email address is too long",
+            ));
+        }
+        if crate::competition::disposable(&entry.email) {
+            return Err(halt(
+                StatusCode::BAD_REQUEST,
+                "disposable_email",
+                "use an email provider that keeps your mailbox",
+            ));
+        }
+        let Some(keys) = self.holdings.competition_keys() else {
+            return self.public(Method::POST, target, cookie, form).await;
+        };
+        if !self.holdings.competition_ready() {
+            return Err(unavailable());
+        }
+        let Some(ticket) = keys
+            .reserve_signup(&entry.email, entry.identity.as_deref())
+            .await
+            .map_err(|_failed| unavailable())?
+        else {
+            return Err(halt(
+                StatusCode::BAD_REQUEST,
+                "signup_address",
+                "that email address cannot be used here",
+            ));
+        };
+        let answer = self.public(Method::POST, target, cookie, form).await;
+        if let Ok(reply) = &answer {
+            if reply.status.is_success() {
+                let response: Value =
+                    serde_json::from_slice(&reply.body).map_err(|_failed| unavailable())?;
+                let owner = entry
+                    .identity
+                    .as_deref()
+                    .or_else(|| response["identity"]["id"].as_str())
+                    .filter(|id| is_uuid(id))
+                    .ok_or_else(unavailable)?;
+                keys.finish_signup(&ticket, Some(owner), entry.client)
+                    .await
+                    .map_err(|_failed| unavailable())?;
+            } else if reply.status.is_client_error() {
+                keys.finish_signup(&ticket, None, entry.client)
+                    .await
+                    .map_err(|_failed| unavailable())?;
+            }
+        }
+        answer
+    }
+
+    async fn guard_settings(
+        &self,
+        cookie: Option<&HeaderValue>,
+        form: Option<&[u8]>,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+    ) -> Result<(Option<Held>, Option<CompetitionSubmission>), Halt> {
+        let parsed = read_form(form);
+        let method = settings_method(&parsed)?;
+        let session = self.session(cookie).await?;
+        let email = parsed["traits"]
+            .get("email")
+            .filter(|_| method == "profile");
+        if let Some(email) = email {
+            self.check_invite(Some(email)).await?;
+        }
+        if let Err(refused) = self.settings_allowed(&session, method, &parsed).await {
+            if matches!(session, Session::Aal1(_)) && refused.0.status() == StatusCode::FORBIDDEN {
+                return Err(Halt::new(self.step_up(cookie).await));
+            }
+            return Err(refused);
+        }
+        let Some(email) = email.and_then(Value::as_str) else {
+            return Ok((None, None));
+        };
+        if self.open.is_none() && self.holdings.competition_keys().is_none() {
+            return Ok((None, None));
+        }
+        let client = self.client(headers, peer)?;
+        let held = if let Some(open) = &self.open {
+            Some(
+                open.tester_email(client, email)
+                    .await
+                    .map_err(open_refusal)?,
+            )
+        } else {
+            None
+        };
+        let entry = match session {
+            Session::Aal2(identity) => Some(CompetitionSubmission {
+                email: email.to_owned(),
+                identity: Some(identity),
+                client,
+            }),
+            Session::Aal1(_) => None,
+        };
+        Ok((held, entry))
+    }
+
     async fn serve(
         self: &Arc<Self>,
         method: Method,
@@ -1041,6 +1246,7 @@ impl Inner {
             None
         };
         let mut held: Option<Held> = None;
+        let mut competition = None;
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
@@ -1067,6 +1273,16 @@ impl Inner {
                     self.check_invite(Some(email)).await?;
                 }
             }
+            if path == "/self-service/registration"
+                && (self.open.is_some() || self.holdings.competition_keys().is_some())
+                && let Some(email) = parsed["traits"]["email"].as_str()
+            {
+                competition = Some(CompetitionSubmission {
+                    email: email.to_owned(),
+                    identity: None,
+                    client,
+                });
+            }
         }
         match kind {
             Route::Flow | Route::Logout => {}
@@ -1075,31 +1291,25 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                let parsed = read_form(form.as_deref());
-                let named = settings_method(&parsed)?;
-                let session = self.session(cookie).await?;
-                if named == "profile"
-                    && let Some(email) = parsed.get("traits").and_then(|traits| traits.get("email"))
-                {
-                    self.check_invite(Some(email)).await?;
-                }
-                if let Err(refused) = self.settings_allowed(&session, named, &parsed).await {
-                    if matches!(session, Session::Aal1(_))
-                        && refused.0.status() == StatusCode::FORBIDDEN
-                    {
-                        return Ok(self.step_up(cookie).await);
-                    }
-                    return Err(refused);
-                }
-                if named == "profile"
-                    && let (Some(open), Some(address)) =
-                        (&self.open, parsed["traits"]["email"].as_str())
-                {
-                    let client = self.client(headers, peer)?;
-                    let taken = open.tester_email(client, address).await;
-                    held = Some(taken.map_err(open_refusal)?);
-                }
+                (held, competition) = self
+                    .guard_settings(cookie, form.as_deref(), headers, peer)
+                    .await?;
             }
+        }
+        if let Some(entry) = competition {
+            let inner = Arc::clone(self);
+            let answer = tokio::spawn(async move {
+                let answer = inner
+                    .competition_submit(&target, joined.as_ref(), form, entry)
+                    .await;
+                if let Some(held) = held {
+                    inner.settle(held, &answer);
+                }
+                answer
+            })
+            .await
+            .map_err(|_failed| unavailable())??;
+            return Ok(into_response(answer));
         }
         let answer = self.public(method, &target, cookie, form).await;
         if let Some(held) = held {
@@ -1111,9 +1321,10 @@ impl Inner {
     /// Gives back the day's places of a submission Kratos refused or emailed nothing for; a lost
     /// answer keeps them, since Kratos may have acted.
     fn settle(self: &Arc<Self>, held: Held, answer: &Result<Reply, Halt>) {
-        let taken = answer.as_ref().map_or(true, |a| {
-            a.status == StatusCode::OK || a.status.is_server_error()
-        });
+        let taken = answer.as_ref().map_or_else(
+            |halt| halt.0.status().is_server_error(),
+            |a| a.status == StatusCode::OK || a.status.is_server_error(),
+        );
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let used = taken && inner.emailed(held.asked()).await;

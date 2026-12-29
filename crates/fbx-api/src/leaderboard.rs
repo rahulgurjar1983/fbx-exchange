@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::keys::{KeyError, Keys};
+use crate::leaderboard_execution::Execution;
 
 /// The fills an account needs before it is ranked.
 pub const MIN_FILLS: u64 = 10;
@@ -24,17 +25,46 @@ pub const REFRESH: Duration = fbx_budget::LEADERBOARD_REFRESH;
 /// The records the fold reads, a page at a time.
 pub const PAGE: i64 = 5_000;
 /// The kinds of journal record the fold reads.
-pub const KINDS: [&str; 5] = [
+pub const KINDS: &[&str] = &[
     "account_opened",
     "faucet_credit",
     "balance",
     "fill",
     "order_accepted",
+    "order_replaced",
+    "order_modified",
+    "order_cancelled",
+    "order_expired",
+    "cancel_all",
+    "seal",
+    "outcome",
+    "deposit_credited",
+    "deposit_suspense",
+    "suspense_credited",
+    "deposit_removed",
 ];
+
+/// The ranking settings used by every period of a board.
+#[derive(Debug, Clone, Copy)]
+pub struct Rules {
+    /// The minimum number of UTC trading days.
+    pub min_days: u64,
+    /// The largest share of positive execution profit allowed from any two-party partner.
+    pub pair_share_bps: u64,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            min_days: MIN_DAYS,
+            pair_share_bps: 5_000,
+        }
+    }
+}
 
 const HOUR: i64 = 3_600_000_000;
 const DAY: i64 = 24 * HOUR;
-const KEEP: i64 = 8 * DAY;
+pub(crate) const KEEP: i64 = 8 * DAY;
 const SATS_PER_LOT: i128 = 10_000;
 const FLOOR: i128 = 1_000_000;
 const NAME_MIN: usize = 3;
@@ -165,6 +195,7 @@ struct Entry {
     hours: BTreeMap<i64, Hour>,
     base: i128,
     dirty: bool,
+    opened: Option<u64>,
 }
 
 fn worth(sats: i128, ticks: u64) -> i128 {
@@ -176,6 +207,67 @@ fn hour_of(time: i64) -> i64 {
 }
 
 impl Entry {
+    fn add_principal(&mut self, priced: i128, unpriced: i128, time: i64) {
+        self.claimed = self.claimed.saturating_add(priced);
+        self.unpriced = self.unpriced.saturating_add(unpriced);
+        self.first_claim.get_or_insert(time);
+        self.dirty = true;
+    }
+
+    fn add_fill(&mut self, time: i64, value: u128, fee: u128) {
+        self.fills = self.fills.saturating_add(1);
+        self.volume = self.volume.saturating_add(value);
+        self.fees = self.fees.saturating_add(fee);
+        self.days.insert(time.div_euclid(DAY));
+        let hour = self.hours.entry(hour_of(time)).or_default();
+        hour.fills = hour.fills.saturating_add(1);
+        hour.volume = hour.volume.saturating_add(value);
+    }
+
+    fn row(
+        &self,
+        account: &str,
+        ticks: u64,
+        cut: Option<i64>,
+        excluded: i128,
+        linked: bool,
+        min_days: u64,
+    ) -> Row {
+        let pnl_all = self.pnl(ticks);
+        let (pnl, period_fills, volume) = cut.map_or((pnl_all, self.fills, self.volume), |cut| {
+            let start = self
+                .hours
+                .range(..cut)
+                .rev()
+                .find_map(|(_, hour)| hour.pnl)
+                .unwrap_or(self.base);
+            let (fills, volume) =
+                self.hours
+                    .range(cut..)
+                    .fold((0u64, 0u128), |(fills, volume), (_, hour)| {
+                        (
+                            fills.saturating_add(hour.fills),
+                            volume.saturating_add(hour.volume),
+                        )
+                    });
+            (pnl_all.saturating_sub(start), fills, volume)
+        });
+        Row {
+            account: account.to_owned(),
+            pnl: pnl.saturating_sub(excluded),
+            claimed: self.claimed,
+            fills: self.fills,
+            period_fills,
+            volume,
+            fees: self.fees,
+            days: u64::try_from(self.days.len()).unwrap_or(u64::MAX),
+            drawdown: self.drawdown,
+            excluded,
+            linked,
+            min_days,
+        }
+    }
+
     fn pnl(&self, ticks: u64) -> i128 {
         self.held[0]
             .saturating_add(worth(self.held[1], ticks))
@@ -219,17 +311,22 @@ pub struct Row {
     pub days: u64,
     /// The worst fall from the highest profit so far, micro-USDT.
     pub drawdown: i128,
+    excluded: i128,
+    linked: bool,
+    min_days: u64,
 }
 
 impl Row {
     fn reason(&self, period: Period) -> Option<&'static str> {
-        if self.claimed <= 0 {
+        if self.linked {
+            Some("shares a network with another account")
+        } else if self.claimed <= 0 {
             Some("no_claim")
         } else if self.fills == 0 {
             Some("never_traded")
         } else if self.fills < MIN_FILLS {
             Some("needs_fills")
-        } else if self.days < MIN_DAYS {
+        } else if self.days < self.min_days {
             Some("needs_days")
         } else if period != Period::All && self.period_fills == 0 {
             Some("inactive")
@@ -266,6 +363,21 @@ pub struct Board {
     at: i64,
     started: bool,
     accounts: BTreeMap<String, Entry>,
+    rules: Rules,
+    groups: BTreeMap<String, Entry>,
+    links: HashMap<String, String>,
+    opening_order: u64,
+    first_reference: Option<u64>,
+    deposits: HashMap<(String, u64), Deposit>,
+    execution: Execution,
+}
+
+#[derive(Debug)]
+struct Deposit {
+    slot: usize,
+    principal: i128,
+    reference: Option<u64>,
+    user: bool,
 }
 
 /// The time of a journal record, in microseconds since 1970.
@@ -300,6 +412,24 @@ const fn asset_slot(asset: &str) -> Option<usize> {
 }
 
 impl Board {
+    /// A fresh fold with the given competition settings.
+    #[must_use]
+    pub fn with_rules(rules: Rules) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
+    /// Installs the linked-account map before folding the journal.
+    pub fn set_links(&mut self, links: HashMap<String, String>) {
+        self.links = links;
+    }
+
+    pub(crate) fn links(&self) -> &HashMap<String, String> {
+        &self.links
+    }
+
     /// Takes in one journal record: its line as JSON, with `kind`, `time`, `account` and `body`.
     /// Records must come in sequence order.
     ///
@@ -317,6 +447,8 @@ impl Board {
             self.at = time;
             self.started = true;
         }
+        self.execution
+            .fold(kind, record, hour_of(time), &self.links);
         let body = &record["body"];
         let account = record["account"].as_str();
         match (kind, account) {
@@ -326,31 +458,24 @@ impl Board {
                 }
             }
             ("account_opened", Some(account)) => {
-                self.accounts.entry(account.to_owned()).or_default();
-            }
-            ("faucet_credit", Some(account)) => self.claim(account, time, body)?,
-            ("balance", Some(account)) => {
-                let slot = asset_slot(body["asset"].as_str().unwrap_or_default());
-                if let (Some(slot), Some(entry)) = (slot, self.accounts.get_mut(account)) {
-                    entry.held[slot] = amount(body, "available")?
-                        .saturating_add(amount(body, "reserved")?)
-                        .saturating_add(amount(body, "held")?);
-                    entry.dirty = true;
+                self.opening_order = self.opening_order.saturating_add(1);
+                self.accounts
+                    .entry(account.to_owned())
+                    .or_default()
+                    .opened
+                    .get_or_insert(self.opening_order);
+                if let Some(group) = self.links.get(account) {
+                    self.groups.entry(group.clone()).or_default();
                 }
             }
-            ("fill", Some(account)) => {
-                let lots = i128::from(body["lots"].as_u64().ok_or("a fill without lots")?);
-                let price = body["price"].as_u64().ok_or("a fill without a price")?;
-                let fee = body["fee"].as_u64().ok_or("a fill without a fee")?;
-                let entry = self.accounts.entry(account.to_owned()).or_default();
-                let value = u128::try_from(lots.saturating_mul(i128::from(price))).unwrap_or(0);
-                entry.fills = entry.fills.saturating_add(1);
-                entry.volume = entry.volume.saturating_add(value);
-                entry.fees = entry.fees.saturating_add(u128::from(fee));
-                entry.days.insert(time.div_euclid(DAY));
-                let hour = entry.hours.entry(hour_of(time)).or_default();
-                hour.fills = hour.fills.saturating_add(1);
-                hour.volume = hour.volume.saturating_add(value);
+            ("faucet_credit", Some(account)) => self.claim(account, time, body)?,
+            ("balance", Some(account)) => self.balance(account, body)?,
+            ("fill", Some(account)) => self.fill(account, time, body)?,
+            (
+                "deposit_credited" | "deposit_suspense" | "suspense_credited" | "deposit_removed",
+                Some(account),
+            ) => {
+                self.deposit(kind, account, time, body)?;
             }
             _ => {}
         }
@@ -361,37 +486,152 @@ impl Board {
         if self.reference == Some(ticks) {
             return;
         }
+        self.first_reference.get_or_insert(ticks);
         self.reference = Some(ticks);
         self.moved = true;
-        for entry in self.accounts.values_mut() {
+        for (account, entry) in &mut self.accounts {
             if entry.unpriced != 0 {
-                entry.claimed = entry.claimed.saturating_add(worth(entry.unpriced, ticks));
+                let principal = worth(entry.unpriced, ticks);
+                entry.claimed = entry.claimed.saturating_add(principal);
                 entry.unpriced = 0;
                 entry.dirty = true;
+                if let Some(group) = self.links.get(account) {
+                    self.groups
+                        .entry(group.clone())
+                        .or_default()
+                        .add_principal(principal, 0, self.at);
+                }
             }
         }
     }
 
     fn claim(&mut self, account: &str, time: i64, body: &Value) -> Result<(), String> {
-        let reference = self.reference;
-        let entry = self.accounts.entry(account.to_owned()).or_default();
+        let mut amounts = [0i128; 2];
         for credit in body["credits"]
             .as_array()
             .ok_or("a claim without credits")?
         {
-            let sats = amount(credit, "amount")?;
-            match asset_slot(credit["asset"].as_str().unwrap_or_default()) {
-                Some(0) => entry.claimed = entry.claimed.saturating_add(sats),
-                Some(_) => match reference {
-                    Some(ticks) => entry.claimed = entry.claimed.saturating_add(worth(sats, ticks)),
-                    None => entry.unpriced = entry.unpriced.saturating_add(sats),
-                },
-                None => {}
+            if let Some(slot) = asset_slot(credit["asset"].as_str().unwrap_or_default()) {
+                amounts[slot] = amounts[slot].saturating_add(amount(credit, "amount")?);
             }
         }
-        entry.first_claim.get_or_insert(time);
-        entry.dirty = true;
+        let (priced, unpriced) = self.reference.map_or((amounts[0], amounts[1]), |ticks| {
+            (amounts[0].saturating_add(worth(amounts[1], ticks)), 0)
+        });
+        self.principal(account, time, priced, unpriced);
         Ok(())
+    }
+
+    fn principal(&mut self, account: &str, time: i64, priced: i128, unpriced: i128) {
+        self.accounts
+            .entry(account.to_owned())
+            .or_default()
+            .add_principal(priced, unpriced, time);
+        if let Some(group) = self.links.get(account) {
+            self.groups
+                .entry(group.clone())
+                .or_default()
+                .add_principal(priced, 0, time);
+        }
+    }
+
+    fn balance(&mut self, account: &str, body: &Value) -> Result<(), String> {
+        let slot = asset_slot(body["asset"].as_str().unwrap_or_default());
+        if let (Some(slot), Some(entry)) = (slot, self.accounts.get_mut(account)) {
+            let held = amount(body, "available")?
+                .saturating_add(amount(body, "reserved")?)
+                .saturating_add(amount(body, "held")?);
+            let change = held.saturating_sub(entry.held[slot]);
+            entry.held[slot] = held;
+            entry.dirty = true;
+            if let Some(group) = self.links.get(account) {
+                let entry = self.groups.entry(group.clone()).or_default();
+                entry.held[slot] = entry.held[slot].saturating_add(change);
+                entry.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, account: &str, time: i64, body: &Value) -> Result<(), String> {
+        let lots = u128::from(body["lots"].as_u64().ok_or("a fill without lots")?);
+        let price = u128::from(body["price"].as_u64().ok_or("a fill without a price")?);
+        let fee = u128::from(body["fee"].as_u64().ok_or("a fill without a fee")?);
+        let value = lots.saturating_mul(price);
+        self.accounts
+            .entry(account.to_owned())
+            .or_default()
+            .add_fill(time, value, fee);
+        if let Some(group) = self.links.get(account) {
+            self.groups
+                .entry(group.clone())
+                .or_default()
+                .add_fill(time, value, fee);
+        }
+        Ok(())
+    }
+
+    fn deposit(
+        &mut self,
+        kind: &str,
+        account: &str,
+        time: i64,
+        body: &Value,
+    ) -> Result<(), String> {
+        let key = (
+            body["identity"].to_string(),
+            body["occurrence"]
+                .as_u64()
+                .ok_or("a deposit without an occurrence")?,
+        );
+        if matches!(kind, "deposit_credited" | "deposit_suspense") {
+            let asset = body["rail"]
+                .as_str()
+                .and_then(|rail| rail.split_once('/'))
+                .map_or("", |(asset, _)| asset);
+            if let Some(slot) = asset_slot(asset) {
+                let user = kind == "deposit_credited";
+                let deposit = Deposit {
+                    slot,
+                    principal: amount(&body["identity"], "amount")?,
+                    reference: self.reference,
+                    user,
+                };
+                if user {
+                    self.apply_deposit(account, time, &deposit, false);
+                }
+                self.deposits.insert(key, deposit);
+            }
+        } else if let Some(mut deposit) = self.deposits.remove(&key) {
+            if kind == "suspense_credited" {
+                deposit.user = true;
+                deposit.reference = self.reference;
+                self.apply_deposit(account, time, &deposit, false);
+                self.deposits.insert(key, deposit);
+            } else if deposit.user {
+                self.apply_deposit(account, time, &deposit, true);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_deposit(&mut self, account: &str, time: i64, deposit: &Deposit, remove: bool) {
+        let value = if remove {
+            deposit.principal.saturating_neg()
+        } else {
+            deposit.principal
+        };
+        let reference = if remove {
+            deposit.reference.or(self.first_reference)
+        } else {
+            deposit.reference
+        };
+        let (priced, unpriced) = if deposit.slot == 0 {
+            (value, 0)
+        } else {
+            reference.map_or((0, value), |ticks| (worth(value, ticks), 0))
+        };
+        self.principal(account, time, priced, unpriced);
     }
 
     fn settle(&mut self) {
@@ -400,7 +640,7 @@ impl Board {
         };
         let moved = std::mem::take(&mut self.moved);
         let at = self.at;
-        for entry in self.accounts.values_mut() {
+        for entry in self.accounts.values_mut().chain(self.groups.values_mut()) {
             if entry.first_claim.is_some() && (entry.dirty || (moved && entry.held[1] != 0)) {
                 entry.sample(at, ticks);
             }
@@ -418,42 +658,58 @@ impl Board {
     /// ticks, or at the last one the fold saw.
     #[must_use]
     pub fn rows(&self, reference: Option<u64>, period: Period, now: i64) -> Vec<Row> {
+        self.linked_rows(reference, period, now, &HashMap::new())
+    }
+
+    /// Scores each linked group as one portfolio, keeping its other rows apart.
+    #[must_use]
+    pub fn linked_rows(
+        &self,
+        reference: Option<u64>,
+        period: Period,
+        now: i64,
+        profiles: &HashMap<String, Profile>,
+    ) -> Vec<Row> {
         let ticks = reference.or(self.reference).unwrap_or(0);
         let cut = period.span().map(|span| hour_of(now.saturating_sub(span)));
+        let mut first = HashMap::new();
+        for (account, group) in &self.links {
+            if !profiles
+                .get(account)
+                .is_some_and(|profile| profile.operator)
+                && let Some(entry) = self.accounts.get(account)
+            {
+                let candidate = (entry.opened.unwrap_or(u64::MAX), account.as_str());
+                let current = first.entry(group.as_str()).or_insert(candidate);
+                *current = (*current).min(candidate);
+            }
+        }
         self.accounts
             .iter()
             .map(|(account, entry)| {
-                let pnl_all = entry.pnl(ticks);
-                let (pnl, period_fills, volume) =
-                    cut.map_or((pnl_all, entry.fills, entry.volume), |cut| {
-                        let start = entry
-                            .hours
-                            .range(..cut)
-                            .rev()
-                            .find_map(|(_, hour)| hour.pnl)
-                            .unwrap_or(entry.base);
-                        let (fills, volume) = entry.hours.range(cut..).fold(
-                            (0u64, 0u128),
-                            |(fills, volume), (_, hour)| {
-                                (
-                                    fills.saturating_add(hour.fills),
-                                    volume.saturating_add(hour.volume),
-                                )
-                            },
-                        );
-                        (pnl_all.saturating_sub(start), fills, volume)
-                    });
-                Row {
-                    account: account.clone(),
-                    pnl,
-                    claimed: entry.claimed,
-                    fills: entry.fills,
-                    period_fills,
-                    volume,
-                    fees: entry.fees,
-                    days: u64::try_from(entry.days.len()).unwrap_or(u64::MAX),
-                    drawdown: entry.drawdown,
-                }
+                let link = self.links.get(account);
+                let joint = link
+                    .filter(|group| {
+                        first
+                            .get(group.as_str())
+                            .is_some_and(|(_, owner)| *owner == account.as_str())
+                    })
+                    .and_then(|group| self.groups.get(group).map(|entry| (group, entry)));
+                let (scored, id) = joint.map_or((entry, account), |(id, entry)| (entry, id));
+                let excluded = self.execution.excluded(
+                    id,
+                    joint.is_some(),
+                    cut,
+                    i128::from(self.rules.pair_share_bps),
+                );
+                scored.row(
+                    account,
+                    ticks,
+                    cut,
+                    excluded,
+                    link.is_some() && joint.is_none(),
+                    self.rules.min_days,
+                )
             })
             .collect()
     }
@@ -540,7 +796,22 @@ pub fn check_name(name: &str) -> Result<(), NameFault> {
         return Err(NameFault::Reserved);
     }
     let squeezed: String = lower.chars().filter(|c| *c != '-').collect();
-    if BLOCKED.iter().any(|word| squeezed.contains(word)) {
+    let substituted: String = squeezed
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            _ => c,
+        })
+        .collect();
+    if BLOCKED
+        .iter()
+        .any(|word| squeezed.contains(word) || substituted.contains(word))
+    {
         return Err(NameFault::Blocked);
     }
     Ok(())
@@ -612,6 +883,7 @@ fn row_json(l: &Listed<'_>) -> Value {
         "rank": l.rank,
         "name": l.name,
         "pnl": micros(l.row.pnl),
+        "not_counted": micros(l.row.excluded),
         "return_percent": fixed(l.row.return_bp(), 2),
         "risk_score": fixed(l.row.risk_milli(), 3),
         "fills": l.row.period_fills,
@@ -655,7 +927,7 @@ pub fn render<S: BuildHasher>(
     json!({
         "period": period.name(),
         "sort": sort.name(),
-        "rules": {"min_fills": MIN_FILLS, "min_days": MIN_DAYS},
+        "rules": {"min_fills": MIN_FILLS, "min_days": rows.first().map_or(MIN_DAYS, |row| row.min_days)},
         "ranked": ranked,
         "unranked": apart,
         "operator": operator,
@@ -693,6 +965,9 @@ pub fn standing<S: BuildHasher>(
         fees: 0,
         days: 0,
         drawdown: 0,
+        excluded: 0,
+        linked: false,
+        min_days: MIN_DAYS,
     };
     let row = own.map_or(&empty, |l| l.row);
     json!({
@@ -704,6 +979,7 @@ pub fn standing<S: BuildHasher>(
         "ranked": rank.is_some(),
         "reason": reason.or_else(|| own.is_none().then_some("no_claim")),
         "pnl": micros(row.pnl),
+        "not_counted": micros(row.excluded),
         "return_percent": fixed(row.return_bp(), 2),
         "fills": row.period_fills,
     })
@@ -867,6 +1143,7 @@ impl Keys {
 pub struct Cache {
     /// The fold.
     pub board: Board,
+    pub(crate) rules: Rules,
     /// The highest journal sequence folded.
     pub cursor: u64,
     /// When the journal was last read.

@@ -1418,6 +1418,7 @@ struct AppState {
     feedback: crate::sign_up::EndpointLimits,
     answers: Arc<crate::otel::AnswerMetrics>,
     leaderboard: tokio::sync::Mutex<crate::leaderboard::Cache>,
+    competition_pending: std::sync::atomic::AtomicBool,
 }
 
 struct Opening {
@@ -1903,6 +1904,44 @@ fn check_start(writer: &Writer, backup: &BackupSource, config: &AppConfig) -> Re
 }
 
 impl App {
+    /// Starts importing existing mailboxes without delaying the writer or its listeners.
+    /// Competition admission waits for the import to finish.
+    pub fn start_competition_import(&self, proxy: crate::auth::Proxy) {
+        use std::sync::atomic::Ordering;
+        if !self.state.config.faucet {
+            return;
+        }
+        self.state
+            .competition_pending
+            .store(true, Ordering::Release);
+        let state = Arc::clone(&self.state);
+        let mut stop = state.stop.subscribe();
+        tokio::spawn(async move {
+            let mut retry = tokio::time::interval(fbx_budget::KRATOS_BOUND);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.wait_for(|stopped| *stopped) => return,
+                    _ = retry.tick() => {}
+                }
+                if proxy.import_competition_mailboxes().await.is_ok() {
+                    state.competition_pending.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Sets the ranking rules before serving this API.
+    pub async fn configure_leaderboard(&self, rules: crate::leaderboard::Rules) {
+        let mut cache = self.state.leaderboard.lock().await;
+        *cache = crate::leaderboard::Cache {
+            board: crate::leaderboard::Board::with_rules(rules),
+            rules,
+            ..crate::leaderboard::Cache::default()
+        };
+    }
+
     /// Returns the service handle shared with internal listeners.
     #[must_use]
     pub fn service_handle(&self) -> ServiceHandle {
@@ -2332,6 +2371,7 @@ impl App {
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
                 answers: Arc::new(crate::otel::AnswerMetrics::new()),
                 leaderboard: tokio::sync::Mutex::new(crate::leaderboard::Cache::default()),
+                competition_pending: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
@@ -5842,7 +5882,8 @@ impl AppState {
         match self
             .bounded(
                 "the key store is unavailable",
-                self.keys.admit(signed.key, signed.nonce, need, ip),
+                self.keys
+                    .admit_request(signed.key, signed.nonce, need, ip, self.config.faucet),
             )
             .await?
         {
@@ -6430,6 +6471,17 @@ impl crate::sign_up::Ceilings for App {
 }
 
 impl crate::auth::Holdings for App {
+    fn competition_keys(&self) -> Option<&Keys> {
+        self.state.config.faucet.then_some(&self.state.keys)
+    }
+
+    fn competition_ready(&self) -> bool {
+        !self
+            .state
+            .competition_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn leased(&self) -> bool {
         self.state.leased().is_ok()
     }
@@ -7714,6 +7766,27 @@ async fn faucet(
             "too many faucet claims from your network; try again tomorrow",
         ));
     }
+    if st
+        .competition_pending
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return st.error(ApiError::unavailable(
+            "the identity service is loading the competition",
+        ));
+    }
+    let quota =
+        match st
+            .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
+            .await
+        {
+            Ok(Some(quota)) => Some(quota),
+            Ok(None) => return st.error(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "faucet_rate",
+                "too many faucet claims from your network or sign-in address; try again tomorrow",
+            )),
+            Err(e) => return st.error(e),
+        };
     let day = st.config.daily.faucet_claims;
     match st
         .bounded(STORE, st.keys.take_daily(Count::Faucet, day))
@@ -7721,13 +7794,17 @@ async fn faucet(
     {
         Ok(true) => (),
         Ok(false) => {
+            return_faucet_quota_later(&st, quota);
             return st.error(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "faucet_paused",
                 "the faucet has paid its limit for today; try again tomorrow",
             ));
         }
-        Err(e) => return st.error(e),
+        Err(e) => {
+            return_faucet_quota_later(&st, quota);
+            return st.error(e);
+        }
     }
     let answered = st
         .write_after_open(account, Request::Faucet(account, 0))
@@ -7739,10 +7816,22 @@ async fn faucet(
     );
     if !paid && !unknown {
         give_back_later(&st, Count::Faucet);
+        return_faucet_quota_later(&st, quota);
     }
     match answered {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
+    }
+}
+
+fn return_faucet_quota_later(st: &Arc<AppState>, quota: Option<crate::competition::FaucetQuota>) {
+    if let Some(quota) = quota {
+        let state = Arc::clone(st);
+        tokio::spawn(async move {
+            let _ = state
+                .bounded(STORE, state.keys.return_faucet_quota(&quota))
+                .await;
+        });
     }
 }
 
@@ -8866,6 +8955,13 @@ fn period_query(q: &HashMap<String, String>) -> Result<crate::leaderboard::Perio
     crate::leaderboard::Period::parse(text).ok_or_else(|| bad_body("period is all, day or week"))
 }
 
+fn leaderboard_sort(q: &HashMap<String, String>) -> Result<crate::leaderboard::Sort, ApiError> {
+    let Some(text) = q.get("sort") else {
+        return Ok(crate::leaderboard::Sort::Return);
+    };
+    crate::leaderboard::Sort::parse(text).ok_or_else(|| bad_body("sort is return or risk"))
+}
+
 async fn leaderboard_fold(st: &AppState) -> Result<(), ApiError> {
     let mut cache = st.leaderboard.lock().await;
     let fresh = cache
@@ -8873,6 +8969,13 @@ async fn leaderboard_fold(st: &AppState) -> Result<(), ApiError> {
         .is_some_and(|at| at.elapsed() < crate::leaderboard::REFRESH);
     if fresh {
         return Ok(());
+    }
+    let links = st.bounded(STORE, st.keys.competition_links()).await?;
+    if cache.board.links() != &links {
+        cache.board = crate::leaderboard::Board::with_rules(cache.rules);
+        cache.board.set_links(links);
+        cache.cursor = 0;
+        cache.refreshed = None;
     }
     let kinds: Vec<String> = crate::leaderboard::KINDS
         .iter()
@@ -8926,20 +9029,28 @@ async fn leaderboard_read(
     st: &AppState,
     period: crate::leaderboard::Period,
 ) -> Result<Standings, ApiError> {
+    if st
+        .competition_pending
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::unavailable(
+            "the identity service is loading the competition",
+        ));
+    }
     let reference = leaderboard_open(st)?;
     leaderboard_fold(st).await?;
     let (now, _fault) = (st.band.wall)();
     let now = i64::try_from(now.get()).unwrap_or(i64::MAX);
+    let profiles = st.bounded(STORE, st.keys.leaderboard_profiles()).await?;
     let (rows, salt, reference) = {
         let cache = st.leaderboard.lock().await;
         let reference = reference.or(cache.board.reference());
         (
-            cache.board.rows(reference, period, now),
+            cache.board.linked_rows(reference, period, now, &profiles),
             cache.salt.clone(),
             reference,
         )
     };
-    let profiles = st.bounded(STORE, st.keys.leaderboard_profiles()).await?;
     Ok((rows, salt, profiles, reference))
 }
 
@@ -8967,14 +9078,7 @@ async fn leaderboard_answer(
         return Err(bad_body("invalid query"));
     };
     let period = period_query(&q)?;
-    let sort = if let Some(text) = q.get("sort") {
-        let Some(sort) = crate::leaderboard::Sort::parse(text) else {
-            return Err(bad_body("sort is return or risk"));
-        };
-        sort
-    } else {
-        crate::leaderboard::Sort::Return
-    };
+    let sort = leaderboard_sort(&q)?;
     let limit = query_number(&q, "limit")?.map_or(crate::leaderboard::DEFAULT_LIMIT, |n| {
         usize::try_from(n)
             .unwrap_or(crate::leaderboard::MAX_LIMIT)
@@ -9030,13 +9134,14 @@ async fn leaderboard_me_answer(
         return Err(bad_body("invalid query"));
     };
     let period = period_query(&q)?;
+    let sort = leaderboard_sort(&q)?;
     let (rows, salt, profiles, _reference) = leaderboard_read(st, period).await?;
     let mut me = crate::leaderboard::standing(
         &rows,
         &profiles,
         &salt,
         period,
-        crate::leaderboard::Sort::Return,
+        sort,
         &format!("{:032x}", account.get()),
     );
     let changeable = st

@@ -1873,7 +1873,7 @@
       "get": {
         "operationId": "getLeaderboard",
         "summary": "Public leaderboard of profit and loss on test money",
-        "description": "Each account's profit and loss in USDT: its holdings now, BTC at the reference price, minus everything the faucet gave it, each claim's BTC valued at the reference price of that claim, so holding claimed BTC through a price move counts as trading result. An account is ranked once it has the minimum fills on the minimum distinct UTC days; the main table sorts by return on the value claimed and `sort=risk` by profit over the worst drawdown. Others are listed apart with a reason; the operator's bot is shown and never ranked; accounts that hid are not listed. Names are chosen or `trader-` and six hex digits; no account id, key or address is shown. Refreshed at most every 30 seconds from the journal's public part. Test money only, no prizes. Only where the faucet exists (not production).",
+        "description": "Profit and loss in USDT after deducting faucet claims, deposits and excluded two-party execution gains. Linked accounts share one score and only one ranked row. BTC holdings use the current reference price and credits use their recorded valuation. An account is ranked once it has the minimum fills on the minimum distinct UTC days; the main table sorts by return on the value claimed and `sort=risk` by profit over the worst drawdown. Others are listed apart with a reason; the operator's bot is shown and never ranked; accounts that hid are not listed. Names are chosen or `trader-` and six hex digits; no account id, key or address is shown. Refreshed at most every 30 seconds from the journal's public part. Test money only, no prizes. Only where the faucet exists (not production).",
         "tags": [
           "Market"
         ],
@@ -1974,6 +1974,19 @@
                 "all",
                 "day",
                 "week"
+              ]
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "The ranking table, return by default.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "return",
+                "risk"
               ]
             }
           }
@@ -3880,7 +3893,11 @@
           },
           "pnl": {
             "type": "string",
-            "description": "Profit and loss in USDT with six places: held value now minus the value of everything the faucet gave, each claim's BTC valued at the reference price of that claim."
+            "description": "Profit and loss in USDT with six places, after funding and two-party adjustments."
+          },
+          "not_counted": {
+            "type": "string",
+            "description": "Excluded two-party execution profit in USDT with six decimal places."
           },
           "return_percent": {
             "type": "string",
@@ -3916,7 +3933,8 @@
                   "needs_fills",
                   "needs_days",
                   "inactive",
-                  "operator"
+                  "operator",
+                  "shares a network with another account"
                 ]
               },
               {
@@ -3934,6 +3952,7 @@
           "rank",
           "name",
           "pnl",
+          "not_counted",
           "return_percent",
           "risk_score",
           "fills",
@@ -4074,6 +4093,10 @@
           "pnl": {
             "type": "string"
           },
+          "not_counted": {
+            "type": "string",
+            "description": "Excluded two-party execution profit in USDT with six decimal places."
+          },
           "return_percent": {
             "type": "string"
           },
@@ -4107,6 +4130,7 @@
           "ranked",
           "reason",
           "pnl",
+          "not_counted",
           "return_percent",
           "fills",
           "name_changeable_at",

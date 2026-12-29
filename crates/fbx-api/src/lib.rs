@@ -4,6 +4,7 @@
 pub mod auth;
 mod chrony;
 mod clock;
+mod competition;
 mod feed;
 pub mod http;
 /// The isolated internal listener routers.
@@ -13,6 +14,7 @@ pub mod internal_protocol;
 pub mod keys;
 pub mod launch_terms;
 pub mod leaderboard;
+mod leaderboard_execution;
 /// The OTLP/HTTP JSON export of answer metrics and request traces.
 pub mod otel;
 #[cfg(feature = "test-util")]

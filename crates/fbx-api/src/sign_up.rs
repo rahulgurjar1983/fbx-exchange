@@ -355,7 +355,7 @@ impl State {
 
     fn address(&self, email: &str) -> [u8; 32] {
         use hmac::Mac;
-        crate::signing::csrf_mac(&self.secret, plain(email).as_bytes())
+        crate::signing::csrf_mac(&self.secret, crate::competition::mailbox(email).as_bytes())
             .finalize()
             .into_bytes()
             .into()

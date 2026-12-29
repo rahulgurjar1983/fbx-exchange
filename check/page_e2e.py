@@ -583,7 +583,7 @@ def main_page(stage=None, only=None):
         shots.mkdir(parents=True, exist_ok=True)
         chosen += ["-v", f"{shots}:/shots"]
     main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}",
-                *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+                *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"], leaderboard=only == "leaderboard")
 
 
 CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
@@ -699,6 +699,7 @@ def cache_page():
 def main_check():
     tools()
     main_page()
+    main_page(only="leaderboard")
     cache_page()
     invited_page()
     open_page()
@@ -729,7 +730,7 @@ def outage_page(repeat):
     main_stack(["-e", f"FBX_OUTAGE_REPEAT={repeat}", "--entrypoint", "python3", "page-test", "-I", "-u", "/test/outage_browser.py"])
 
 
-def main_stack(page_test):
+def main_stack(page_test, leaderboard=False):
     lost = caddy_lost()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -741,6 +742,8 @@ def main_stack(page_test):
                "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
                "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture),
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+        if leaderboard:
+            env["FBX_LEADERBOARD_MIN_DAYS"] = "1"
         rc = 1
         try:
             r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin",
@@ -786,6 +789,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["keys-check"]:
         tools()
         main_page(only="keys")
+    elif sys.argv[1:] == ["leaderboard-check"]:
+        tools()
+        main_page(only="leaderboard")
     elif sys.argv[1:] == ["layout-check"]:
         tools()
         main_page(only="layout")
@@ -814,4 +820,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [walk-check | main-check | funds-check | mainnet-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [walk-check | main-check | funds-check | mainnet-check | leaderboard-check | layout-check | keys-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")
