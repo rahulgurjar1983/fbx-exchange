@@ -6,6 +6,8 @@ host="${1:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file>
 instance="${2:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
 known="${3:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
 region="${4:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
+proxy="${FBX_TRY_SSH_PROXY:-}"
+if [ -z "$proxy" ] && [ -s "$(dirname "$known")/ssh-proxy" ]; then proxy="$(cat "$(dirname "$known")/ssh-proxy")"; fi
 wait_s="${FBX_TRY_KEY_WAIT:-300}"
 every="${FBX_TRY_KEY_EVERY:-10}"
 end=$(( $(date +%s) + wait_s ))
@@ -17,9 +19,9 @@ bound() {
   [ "$left" -lt "$1" ] && echo "$left" || echo "$1"
 }
 scan_key() {
-  if [ -n "${FBX_TRY_SSH_PROXY:-}" ]; then
+  if [ -n "$proxy" ]; then
     : > "$fresh"
-    timeout "$(bound 60)" ssh -o ProxyCommand="$FBX_TRY_SSH_PROXY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$fresh" -o HashKnownHosts=no -o HostKeyAlgorithms=ssh-ed25519 -o BatchMode=yes -o LogLevel=ERROR -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PreferredAuthentications=none -o IdentitiesOnly=yes -o IdentityFile=none "admin@$host" true </dev/null 2>/dev/null || true
+    timeout "$(bound 60)" ssh -o ProxyCommand="$proxy" -o ControlPath=none -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$fresh" -o HashKnownHosts=no -o HostKeyAlgorithms=ssh-ed25519 -o BatchMode=yes -o LogLevel=ERROR -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PreferredAuthentications=none -o IdentitiesOnly=yes -o IdentityFile=none "admin@$host" true </dev/null 2>/dev/null || true
     cat "$fresh"
   else
     timeout "$(bound 20)" ssh-keyscan -t ed25519 "$host" 2>/dev/null || true

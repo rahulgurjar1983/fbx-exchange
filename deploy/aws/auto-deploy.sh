@@ -9,7 +9,7 @@ root="$(cd "$here/../.." && pwd)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
 if [ -n "${GITHUB_RUN_ID:-}" ]; then run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/$GITHUB_RUN_ID"; else run_url="no GitHub Actions run"; fi
-shown_logs="${logs/#$HOME/\~}"
+shown_logs="${FBX_SHOWN_LOGS:-${logs/#$HOME/\~}}"
 repo="repos/{owner}/{repo}"
 name_rule='^[A-Za-z0-9_.:/=+@()-]+$'
 decline_wait_s=1800
@@ -195,7 +195,7 @@ ci_wait_or_fail() {
   ci="$(api "$repo/actions/workflows/ci.yml/runs?head_sha=$to&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("head_branch") == "main" and r.get("event") in ("push", "schedule", "workflow_dispatch"):
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch"):
         print(r["status"], r.get("conclusion") or "none", r["id"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
   going="$(grep -vE '^completed ' <<<"$ci" | grep . | head -n 1 | sed 's/.* //')" || true
   if [ -n "$going" ]; then waiting "CI run $going on $to is still running; its end starts this workflow again"; fi
@@ -218,7 +218,7 @@ newest_ready() {
   greens="$(api "$repo/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100" | python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin)["workflow_runs"]:
-    if r.get("conclusion") == "success":
+    if r.get("head_branch") == "main" and r.get("event") in ("push", "workflow_dispatch") and r.get("conclusion") == "success":
         print(r["head_sha"])' 2>/dev/null)" || stop "the ci runs answer has no workflow_runs list"
   ! grep -qx "$to" <<<"$greens" || return 0
   for sha in $(git -C "$root" rev-list --first-parent "$last_any..$to^"); do

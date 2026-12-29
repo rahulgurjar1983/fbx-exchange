@@ -152,7 +152,7 @@ def full_jobs():
 
 
 def evidence(green=True, sha=COMMIT, snapshots=True):
-    runs = [{"id": 7, "event": "schedule", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/ci.yml",
+    runs = [{"id": 7, "event": "push", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/ci.yml",
              "status": "completed", "conclusion": "success", "created_at": "2026-12-03T23:17:00Z"}] if green else []
     snapshot_runs = [{"id": 8, "event": "workflow_dispatch", "head_branch": "main", "head_sha": sha, "path": ".github/workflows/upgrade-snapshots.yml",
                       "status": "completed", "conclusion": "success", "created_at": "2026-12-04T10:00:00Z",
@@ -4995,16 +4995,16 @@ def deploy_records_checkout_has_history(rig):
     problems = []
     import yaml
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
-    job = (workflow.get("jobs") or {}).get("deploy-records") or {}
+    job = (workflow.get("jobs") or {}).get("deploy-rollout") or {}
     checkout = next((step for step in job.get("steps") or []
                      if str(step.get("uses", "")).partition("@")[0] == "actions/checkout"), None)
     if checkout is None:
-        problems.append("the deploy-records job has no actions/checkout step")
+        problems.append("the deploy-rollout job has no actions/checkout step")
     else:
         depth = (checkout.get("with") or {}).get("fetch-depth")
         if depth != 0:
-            problems.append(f"the deploy-records checkout has fetch-depth {depth!r}, not 0: this selftest diffs the tree against earlier releases and reads the commit that moved deploy/aws/pilot-release, so it needs the full history")
-    check("L.17", "the_deploy_records_checkout_fetches_the_history_this_selftest_compares_against", problems)
+            problems.append(f"the deploy-rollout checkout has fetch-depth {depth!r}, not 0: this selftest diffs the tree against earlier releases and reads the commit that moved deploy/aws/pilot-release, so it needs the full history")
+    check("L.17", "the_deploy_rollout_checkout_fetches_the_history_this_selftest_compares_against", problems)
 
 
 TASKS_HISTORY = (("p18-20261215", "431560dc8efe5f6056be168fec22f87339803cff"), ("p19-20261216", "50eb643a3ba1cdd424430969fa6db00e9ccfe6b1"),

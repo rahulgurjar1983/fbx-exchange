@@ -300,6 +300,11 @@ pub const FEEDBACK_EXPIRY_BOUND: Duration = ms(2_000);
 /// The client bound on each statement of the feedback expiry, over twice
 /// [`FEEDBACK_EXPIRY_BOUND`] so the server ends a stalled statement first (plan 1zw).
 pub const FEEDBACK_EXPIRY_WAIT: Duration = ms(5_000);
+/// How often the exchange exports its OpenTelemetry metrics and traces when
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+pub const OTEL_EXPORT_EVERY: Duration = ms(60_000);
+/// The bound on one OpenTelemetry export request.
+pub const OTEL_EXPORT_BOUND: Duration = ms(5_000);
 /// The most characters one feedback message holds.
 pub const FEEDBACK_MAX_CHARS: usize = 2_000;
 /// The most characters of a browser's name a feedback message keeps.

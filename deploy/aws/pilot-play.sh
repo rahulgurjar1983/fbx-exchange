@@ -6,7 +6,7 @@ for variable in $(compgen -e); do
     ANSIBLE_*) echo "refused: $variable is set; pilot-play.sh takes no Ansible settings from the environment, unset it" >&2; exit 2 ;;
   esac
 done
-for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in ansible-playbook aws cat date git mktemp ssh tee wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|account_order_max|order_window|compressed_snapshots|pruned_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()

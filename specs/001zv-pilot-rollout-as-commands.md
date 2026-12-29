@@ -268,6 +268,11 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
   identity token gives an hour in the role `fbx-pilot-images`. Bought, not built: GitHub OIDC with an IAM role, and BuildKit's
   S3 cache. Behind the variable `FBX_PILOT_IMAGES` until the role is applied.
 
+- **Releases from GitHub.** The play is some 140 round trips; from Sydney each costs about 2 s. Job `hosted` runs the same scripts
+  near the host, with a role for an hour and a tunnel (EC2 Instance Connect Endpoint: no open port, no agent, no charge) in place of
+  the home address. Its inputs and records live in a private bucket. Rejected: SSM Session Manager (an agent and a wider host
+  role), a security group rule for the runner's address (a public runner's address opens SSH). Behind `FBX_RELEASE_RUNNER`.
+
 What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
 custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.
 

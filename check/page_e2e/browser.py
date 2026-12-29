@@ -71,7 +71,7 @@ FORCE_IDS = """
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
-    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : url.endsWith("/v1/keys") ? "keys" : null;
+    const kind = url.includes("/v1/page-error") ? null : url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : url.endsWith("/v1/keys") ? "keys" : null;
     if (kind && window.__holdSend === kind) {
       window.__holdSend = null;
       window.__sendHeld += 1;
@@ -727,12 +727,12 @@ def main_flow(run):
     if status != 200 or v.get("reply") != "accepted":
         fail(f"the second account's sell answered {status}: {v}")
     place(page, "buy", "100000.00", "0.0001")
-    writes = len([r for r in run.requests if r.method != "GET"])
+    writes = len([r for r in run.requests if r.method != "GET" and r.url != BASE + "/v1/page-error"])
     opened = session(page)["opened"]
     expect(history_items(page, "Fill of order")).to_have_count(1)
     fill = next(e for e in history(page, opened) if e["kind"] == "fill")
     expect(history_items(page, fill_text(fill["body"]))).to_have_count(1)
-    if len([r for r in run.requests if r.method != "GET"]) != writes:
+    if len([r for r in run.requests if r.method != "GET" and r.url != BASE + "/v1/page-error"]) != writes:
         fail("the page wrote again while waiting for the fill")
     passed("a buy met by a second account's sell (through an API key) shows its fill, price, size and fee in the history with no write by the page after the buy")
 
@@ -992,7 +992,7 @@ def recovery_and_throttling(run, page, opened):
         sent = run.requests[start:]
         cut = next((i for i, r in enumerate(sent) if r is state["answered"]), None)
         after = [r.url.removeprefix(BASE) for r in sent[cut + 1:]] if cut is not None else []
-        restart = [u for u in after if u.startswith("/v1/") and not u.startswith("/v1/markets")][:4]
+        restart = [u for u in after if u.startswith("/v1/") and not u.startswith("/v1/markets") and u != "/v1/page-error"][:4]
         if len(restart) == 4:
             break
         if time.monotonic() > deadline:
@@ -1136,7 +1136,7 @@ def keys_section(run, page):
     writes = [r for r in run.requests[start:] if "/v1/keys" in r.url and r.method != "GET"]
     if not writes or any(r.headers.get("x-csrf-token") != token for r in writes):
         fail("a key write was sent without the session's CSRF token")
-    stray = [r.url for r in run.requests[start:] if r.method != "GET" and not re.fullmatch(re.escape(BASE) + r"/v1/keys(/[0-9a-f]{32}(/confirm|/addresses)?)?", r.url)]
+    stray = [r.url for r in run.requests[start:] if r.method != "GET" and r.url != BASE + "/v1/page-error" and not re.fullmatch(re.escape(BASE) + r"/v1/keys(/[0-9a-f]{32}(/confirm|/addresses)?)?", r.url)]
     if stray:
         fail(f"a key write went to a path no key id of 32 hex digits makes: {stray}")
     if any(secret in line for line in logs):
@@ -2303,7 +2303,7 @@ def failures(run, email, password, secret, step):
     place(page, "buy", "100000.005", "0.0001", settle=False)
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
-    if any(r.url.startswith(BASE + "/v1/") for r in run.requests[before:]):
+    if any(r.url.startswith(BASE + "/v1/") and r.url != BASE + "/v1/page-error" for r in run.requests[before:]):
         fail("a trading control clicked after a failed sign-out sent a request")
     page.unroute(re.compile(r".*/auth/self-service/logout\?token=.*"))
     page.reload()
@@ -3906,6 +3906,17 @@ def main():
         if os.environ.get("FBX_PAGE_ONLY") == "password":
             password_change_stale(run, password_change(run))
             origins(run)
+            browser.close()
+            return
+        if os.environ.get("FBX_PAGE_ONLY") == "walk":
+            ctx, page, *_ = main_flow(run)
+            for price in ("95000.00", "94000.00"):
+                place(page, "buy", price, "0.0001")
+                expect(open_rows(page, price)).to_have_count(1)
+            csrf(run, page)
+            origins(run)
+            no_csp_violation(run)
+            ctx.close()
             browser.close()
             return
         if os.environ.get("FBX_PAGE_ONLY") == "keys":
