@@ -23185,17 +23185,25 @@ async fn market_clock(format: RecordFormat, interval: Duration) -> MarketClock {
     MarketClock { s, clock, feed }
 }
 
-async fn until_market_read<F, Fut>(s: &Server, clock: &Arc<ManualClock>, what: &str, mut f: F) -> Value
+async fn until_market_read<F, Fut>(clock: &Arc<ManualClock>, what: &str, mut f: F) -> Value
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
 {
-    ticking(
-        clock,
-        until(what, || async { f().await.map(|v| (200, v)) }),
-    )
+    ticking(clock, async move {
+        for _ in 0..200 {
+            if let Some(v) = f().await {
+                return v;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the 100 ms poll of until_market_read; 200 polls are the failure bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not within 20 s: {what}");
+    })
     .await
-    .1
 }
 
 #[tokio::test]
@@ -23214,7 +23222,7 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     let clears = until_outcomes(&admin, "clear 1 commits", before + 1, seal1).await;
     before += 1;
     archived_to_the_head(&s, &clock).await;
-    let v = until_market_read(&s, &clock, "the first trade is public", || async {
+    let v = until_market_read(&clock, "the first trade is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
         (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
     })
@@ -23245,7 +23253,7 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     let seal3 = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "clear 2 commits", before + 1, seal3).await;
     archived_to_the_head(&s, &clock).await;
-    let v = until_market_read(&s, &clock, "the second trade is public", || async {
+    let v = until_market_read(&clock, "the second trade is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
         (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 2)).then_some(v)
     })
@@ -23295,7 +23303,7 @@ async fn trades_and_candles_wait_for_public(format: RecordFormat) {
     assert_eq!(status, 200, "{book}");
     assert_eq!(book["bids"], json!([]), "not public yet: {book}");
     s.parts.cut.mend();
-    let v = until_market_read(&s, &clock, "the trade is public after the archive mends", || async {
+    let v = until_market_read(&clock, "the trade is public after the archive mends", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
         (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
     })
@@ -23351,7 +23359,7 @@ async fn candles_summarize_clears_into_utc_buckets_and_page_without_splitting_on
     until_outcomes(&admin, "the newer bucket's second clear", before + 1, UtcMicros::new(third)).await;
     archived_to_the_head(&s, &clock).await;
 
-    let v = until_market_read(&s, &clock, "two candles are public", || async {
+    let v = until_market_read(&clock, "two candles are public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/candles?interval=5m").await;
         (status == 200 && v["candles"].as_array().is_some_and(|c| c.len() == 2)).then_some(v)
     })
@@ -23414,7 +23422,7 @@ async fn book_depth_one_two_and_three_show_resting_orders_never_the_open_batch()
     let seal = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the clear leaves resting orders", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
-    let v = until_market_read(&s, &clock, "the resting book is public", || async {
+    let v = until_market_read(&clock, "the resting book is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
         (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
     })
@@ -23493,7 +23501,7 @@ async fn book_three_carries_no_account_or_order_id() {
     let seal = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the resting order stays", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
-    let book = until_market_read(&s, &clock, "the resting order is public", || async {
+    let book = until_market_read(&clock, "the resting order is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=3").await;
         (status == 200 && !v["asks"].as_array().is_some_and(Vec::is_empty)).then_some(v)
     })
@@ -23533,7 +23541,7 @@ async fn book_is_as_of_the_last_public_outcome() {
     let seal1 = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the first clear leaves a resting bid", before + 1, seal1).await;
     archived_to_the_head(&s, &clock).await;
-    let first = until_market_read(&s, &clock, "the first resting book is public", || async {
+    let first = until_market_read(&clock, "the first resting book is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
         (status == 200 && v["bids"].as_array().is_some_and(|b| b.len() == 1)).then_some(v)
     })
@@ -23555,7 +23563,7 @@ async fn book_is_as_of_the_last_public_outcome() {
         "the previous public book is served while the new outcome waits: {during}"
     );
     s.parts.cut.mend();
-    let after = until_market_read(&s, &clock, "the new resting book is public", || async {
+    let after = until_market_read(&clock, "the new resting book is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
         (status == 200 && v["bids"][0]["price"] == 10_050_000).then_some(v)
     })
@@ -23576,13 +23584,13 @@ async fn book_survives_a_restart() {
     let seal = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the resting ask is public", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
-    let first = until_market_read(&s, &clock, "the resting ask is public", || async {
+    let first = until_market_read(&clock, "the resting ask is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=2").await;
         (status == 200 && v["asks"].as_array().is_some_and(|a| a.len() == 1)).then_some(v)
     })
     .await;
     let s = restart_band_server(s, &clock, &feed, false).await;
-    let again = until_market_read(&s, &clock, "the same book after a restart", || async {
+    let again = until_market_read(&clock, "the same book after a restart", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/book?depth=2").await;
         (status == 200 && v["asks"].as_array().is_some_and(|a| a.len() == 1)).then_some(v)
     })
@@ -23614,12 +23622,12 @@ async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
     until_outcomes(&admin, "the resting sell fills", before + 1, seal2).await;
     before += 1;
     archived_to_the_head(&s, &clock).await;
-    let fills_a = until_market_read(&s, &clock, "A sees one resting fill", || async {
+    let fills_a = until_market_read(&clock, "A sees one resting fill", || async {
         let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
     .await;
-    let fills_b = until_market_read(&s, &clock, "B sees one arriving fill", || async {
+    let fills_b = until_market_read(&clock, "B sees one arriving fill", || async {
         let (status, v) = s.call(&keys[1], "GET", "/v1/fills", Value::Null).await;
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
@@ -23637,7 +23645,7 @@ async fn fills_are_the_accounts_own_newest_first_with_fee_and_liquidity() {
     let seal3 = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "A buys arriving", before + 1, seal3).await;
     archived_to_the_head(&s, &clock).await;
-    let fills_a = until_market_read(&s, &clock, "A sees two fills", || async {
+    let fills_a = until_market_read(&clock, "A sees two fills", || async {
         let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 2)).then_some(v)
     })
@@ -23695,7 +23703,7 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
     let seal = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "A's buy fills", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
-    let entries = until_market_read(&s, &clock, "A's order history has its fill", || async {
+    let entries = until_market_read(&clock, "A's order history has its fill", || async {
         let (status, v) = s.call(&keys[0], "GET", "/v1/orders/history", Value::Null).await;
         (status == 200 && v["entries"].as_array().is_some_and(|e| e.len() >= 5)).then_some(v)
     })
@@ -23745,12 +23753,12 @@ async fn private_history_refuses_unsigned_and_isolates_accounts() {
     let seal = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the trade fills", before + 1, seal).await;
     archived_to_the_head(&s, &clock).await;
-    let a = until_market_read(&s, &clock, "A sees its fill", || async {
+    let a = until_market_read(&clock, "A sees its fill", || async {
         let (status, v) = s.call(&keys[0], "GET", "/v1/fills", Value::Null).await;
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
     .await;
-    let b = until_market_read(&s, &clock, "B sees its fill", || async {
+    let b = until_market_read(&clock, "B sees its fill", || async {
         let (status, v) = s.call(&keys[1], "GET", "/v1/fills", Value::Null).await;
         (status == 200 && v["fills"].as_array().is_some_and(|f| f.len() == 1)).then_some(v)
     })
