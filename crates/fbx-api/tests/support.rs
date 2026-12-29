@@ -5,7 +5,8 @@ use std::sync::Arc;
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::sign_up::Count;
 use fbx_api::support::{
-    ExpiryFailed, FeedbackExpiry, NewFeedback, expire_feedback, feedback_expiry,
+    ExpiryFailed, FeedbackExpiry, NewFeedback, NewPageError, code_ok, expire_feedback,
+    feedback_expiry,
 };
 use fbx_api::{ClockHealth, ManualClock};
 use fbx_journal::UtcMicros;
@@ -438,4 +439,83 @@ async fn an_expiry_run_that_cannot_connect_is_logged_and_tried_again_at_the_next
     clock.advance(fbx_budget::FEEDBACK_EXPIRY_EVERY);
     assert_eq!(next_line(&mut lines).await, refused, "tried again");
     assert!(!task.is_finished(), "the task goes on");
+}
+
+#[tokio::test]
+async fn page_errors_are_stored_with_their_view_status_code_identity_and_message() {
+    let (url, _db) = database().await;
+    let keys = keys(&url).await;
+    let admin = connect(&url).await;
+    let first = keys
+        .add_page_error(&NewPageError {
+            identity: Some(IDENTITY),
+            view: "trade",
+            status: Some(503),
+            code: Some("unavailable"),
+            message: "TypeError: boom",
+        })
+        .await
+        .expect("stored");
+    let second = keys
+        .add_page_error(&NewPageError {
+            identity: None,
+            view: "sign-in",
+            status: None,
+            code: None,
+            message: "Error: bad",
+        })
+        .await
+        .expect("stored");
+    assert_eq!((first, second), (1, 2));
+    let rows = admin
+        .query(
+            "SELECT view, status, code, identity, message FROM page_error ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0].get::<_, String>(0),
+            rows[0].get::<_, Option<i32>>(1),
+            rows[0].get::<_, Option<String>>(2),
+            rows[0].get::<_, Option<String>>(3),
+            rows[0].get::<_, String>(4),
+        ),
+        (
+            "trade".to_owned(),
+            Some(503),
+            Some("unavailable".to_owned()),
+            Some(IDENTITY.to_owned()),
+            "TypeError: boom".to_owned()
+        )
+    );
+    assert_eq!(
+        (
+            rows[1].get::<_, String>(0),
+            rows[1].get::<_, Option<i32>>(1),
+            rows[1].get::<_, Option<String>>(2),
+            rows[1].get::<_, Option<String>>(3),
+            rows[1].get::<_, String>(4),
+        ),
+        (
+            "sign-in".to_owned(),
+            None,
+            None,
+            None,
+            "Error: bad".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_page_error_code_is_lower_case_letters_digits_and_underscore_at_most_64() {
+    for good in ["unavailable", "book_full", "rate", "a1_2"] {
+        assert!(code_ok(good), "{good}");
+    }
+    let long = "x".repeat(65);
+    for bad in ["", "Rate", "book full", "a-b", long.as_str()] {
+        assert!(!code_ok(bad), "{bad}");
+    }
 }

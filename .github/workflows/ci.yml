@@ -393,6 +393,8 @@ jobs:
       - name: spec checks and the self-tests of the check scripts
         run: |
           node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
+          python3 -I check/pilot_ops_report_selftest.py
+          python3 -I check/page_error_report_selftest.py
           python3 check/clearing_cases.py
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py

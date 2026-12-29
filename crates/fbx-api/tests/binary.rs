@@ -7342,6 +7342,60 @@ async fn a_failed_feedback_expiry_is_logged_with_its_code_and_the_exchange_keeps
     );
 }
 
+#[tokio::test]
+async fn a_refused_request_logs_one_structured_answer_line_with_no_address_or_body() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let addr = x.addr().await;
+    let err = x.child.stderr.take().expect("stderr");
+    let mut lines = tokio::io::BufReader::new(err).lines();
+    let body = "{\"message\":\"secret-body-marker@example.test\",\"view\":\"trade\"}";
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(
+            format!(
+                "POST /v1/feedback HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("read");
+    let text = String::from_utf8_lossy(&answer);
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert_eq!(status, 415, "{}", text.lines().next().unwrap_or(""));
+    let line = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await.expect("stderr reads") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["kind"] == "answer"
+            {
+                return line;
+            }
+        }
+        panic!("the exchange ended before logging its answer");
+    })
+    .await
+    .expect("an answer line within 10 s");
+    let v: Value = serde_json::from_str(&line).expect("a JSON line");
+    assert_eq!(v["kind"], "answer");
+    assert_eq!(v["route"], "/v1/feedback");
+    assert_eq!(v["method"], "POST");
+    assert_eq!(v["status"], 415);
+    assert_eq!(v["code"], "feedback");
+    assert!(v.get("account").is_none_or(Value::is_null));
+    for banned in ["example.test", "secret-body-marker", "@"] {
+        assert!(!line.contains(banned), "{banned} in {line}");
+    }
+    x.killed().await;
+}
+
 const NEXT_RELEASE_KEYS: &str = "ALTER TABLE api_key ADD COLUMN future_note text; \
      INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
      VALUES (1000, 'future_note', '2026-12-04T00:00:00Z', '1')";
@@ -8312,7 +8366,7 @@ async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
     let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
     let keys = connect(&url).await;
     keys.batch_execute(
-        "DROP TABLE feedback, daily_count; DELETE FROM refinery_schema_history WHERE version = 10",
+        "DROP TABLE feedback, daily_count, page_error; DELETE FROM refinery_schema_history WHERE version >= 10",
     )
     .await
     .expect("restore the key schema from before feedback retention");

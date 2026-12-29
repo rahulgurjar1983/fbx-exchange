@@ -20953,6 +20953,7 @@ async fn a_restored_exchange_closes_every_public_route_feedback_included_until_e
     let public = guard.public(s.app.router());
     for (method, path) in [
         ("POST", "/v1/feedback"),
+        ("POST", "/v1/page-error"),
         ("GET", "/v1/status"),
         ("GET", "/v1/markets"),
         ("GET", "/v1/balance"),
@@ -22588,6 +22589,268 @@ async fn feedback_pauses_at_the_days_ceiling() {
         Some("feedback is paused for today; try again tomorrow")
     );
     assert_eq!(stored_feedback(&s).await.len(), 2);
+}
+
+async fn post_page_error(
+    s: &Server,
+    from: &str,
+    body: &Value,
+    cookie: Option<&str>,
+) -> (u16, Value) {
+    let mut headers = vec![
+        ("content-type", "application/json".to_owned()),
+        ("x-forwarded-for", from.to_owned()),
+        ("user-agent", "Browser/1.0 (test)".to_owned()),
+    ];
+    if let Some(cookie) = cookie {
+        headers.push(("cookie", cookie.to_owned()));
+    }
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/page-error",
+            &headers,
+            serde_json::to_vec(body).expect("json"),
+        )
+        .await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn stored_page_errors(
+    s: &Server,
+) -> Vec<(String, Option<i32>, Option<String>, Option<String>, String)> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "SELECT view, status, code, identity, message FROM page_error ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("page error rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_error_from_a_visitor_and_a_signed_in_one_are_stored_with_their_fields_for_errors() {
+    let page = page_server(false).await;
+    let (status, v) = post_page_error(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "TypeError: boom", "view": "trade", "status": 503, "code": "unavailable"}),
+        None,
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    let (status, v) = post_page_error(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "Error: bad", "view": "account", "status": null, "code": null}),
+        Some(&page.cookie),
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    assert_eq!(
+        stored_page_errors(&page.s).await,
+        [
+            (
+                "trade".to_owned(),
+                Some(503),
+                Some("unavailable".to_owned()),
+                None,
+                "TypeError: boom".to_owned()
+            ),
+            (
+                "account".to_owned(),
+                None,
+                None,
+                Some(IDENTITY_X.to_owned()),
+                "Error: bad".to_owned()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn page_error_refuses_a_bad_body_status_code_or_view_and_stores_nothing() {
+    let s = server().await;
+    let refused = [
+        json!({"message": "ok", "view": "trade", "status": 503}),
+        json!({"message": "ok", "view": "trade", "status": 503, "code": null, "extra": 1}),
+        json!({"message": "", "view": "trade", "status": 503, "code": null}),
+        json!({"message": "   \n", "view": "trade", "status": 503, "code": null}),
+        json!({"message": "x".repeat(fbx_budget::FEEDBACK_MAX_CHARS + 1), "view": "trade", "status": 503, "code": null}),
+        json!({"message": "see <b>this</b>", "view": "trade", "status": 503, "code": null}),
+        json!({"message": "a\u{7}bell", "view": "trade", "status": 503, "code": null}),
+        json!({"message": "ok", "view": "Trade", "status": 503, "code": null}),
+        json!({"message": "ok", "view": "", "status": 503, "code": null}),
+        json!({"message": "ok", "view": "x".repeat(21), "status": 503, "code": null}),
+        json!({"message": "ok", "view": "trade", "status": -1, "code": null}),
+        json!({"message": "ok", "view": "trade", "status": 600, "code": null}),
+        json!({"message": "ok", "view": "trade", "status": "503", "code": null}),
+        json!({"message": "ok", "view": "trade", "status": 1.5, "code": null}),
+        json!({"message": "ok", "view": "trade", "status": 503, "code": "Bad Code"}),
+        json!({"message": "ok", "view": "trade", "status": 503, "code": "x".repeat(65)}),
+        json!({"message": "ok", "view": "trade", "status": 503, "code": 7}),
+    ];
+    for (n, body) in refused.into_iter().enumerate() {
+        let from = format!("203.0.113.{}", 20 + n);
+        let (status, v) = post_page_error(&s, &from, &body, None).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("page_error")),
+            "{body}: {v}"
+        );
+    }
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/page-error",
+            &[("content-type", "text/plain".to_owned())],
+            b"{\"message\":\"ok\",\"view\":\"trade\",\"status\":503,\"code\":null}".to_vec(),
+        )
+        .await;
+    assert_eq!(status, 415, "{}", String::from_utf8_lossy(&bytes));
+    assert!(stored_page_errors(&s).await.is_empty());
+}
+
+#[tokio::test]
+async fn page_errors_hold_feedbacks_limits_per_identity_per_network_and_at_the_days_ceiling() {
+    let page = page_server(false).await;
+    let body =
+        json!({"message": "Repeated error", "view": "trade", "status": 503, "code": "unavailable"});
+    for n in 0..fbx_budget::FEEDBACK_PER_IDENTITY {
+        let from = format!("198.51.100.{}", n + 1);
+        let (status, v) = post_page_error(&page.s, &from, &body, Some(&page.cookie)).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_page_error(&page.s, "198.51.100.200", &body, Some(&page.cookie)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("page_error_rate")),
+        "{v}"
+    );
+    for n in 0..fbx_budget::FEEDBACK_PER_UNIT {
+        let (status, v) = post_page_error(&page.s, "203.0.113.77", &body, None).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_page_error(&page.s, "203.0.113.77", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("page_error_rate")),
+        "{v}"
+    );
+    let p = parts().await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            daily: fbx_api::sign_up::Daily {
+                feedback: 2,
+                ..fbx_api::sign_up::Daily::default()
+            },
+            ..config()
+        },
+    )
+    .await;
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_page_error(&s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_page_error(&s, "203.0.113.60", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("page_error_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("page errors are paused for today; try again tomorrow")
+    );
+    assert_eq!(stored_page_errors(&s).await.len(), 2);
+}
+
+#[tokio::test]
+async fn answers_are_counted_by_route_template_status_and_code_with_the_account_only_when_signed_in()
+ {
+    let s = server().await;
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/feedback",
+            &[
+                ("content-type", "text/plain".to_owned()),
+                ("x-forwarded-for", "203.0.113.9".to_owned()),
+            ],
+            b"secret-body-marker".to_vec(),
+        )
+        .await;
+    assert_eq!(status, 415, "{}", String::from_utf8_lossy(&bytes));
+    let (status, v) = s
+        .http
+        .send(
+            s.addr,
+            "GET",
+            "/v1/markets",
+            &[("x-forwarded-for", "203.0.113.9".to_owned())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&v));
+    let key = trader(&s, A).await;
+    let (status, v) = s.call(&key, "DELETE", "/v1/orders/123", json!({})).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("unknown_order")),
+        "{v}"
+    );
+    let metrics = s.app.answer_metrics_for_test();
+    let counts = metrics.counts();
+    assert_eq!(
+        counts.get(&("/v1/feedback".to_owned(), 415, "feedback".to_owned())),
+        Some(&1)
+    );
+    assert!(
+        counts
+            .get(&("/v1/markets".to_owned(), 200, String::new()))
+            .is_some_and(|n| *n >= 1)
+    );
+    assert_eq!(
+        counts.get(&(
+            "/v1/orders/{id}".to_owned(),
+            409,
+            "unknown_order".to_owned()
+        )),
+        Some(&1)
+    );
+    let last = metrics.last_answer().expect("the last answer");
+    assert_eq!(last.route, "/v1/orders/{id}");
+    assert_eq!(last.method, "DELETE");
+    assert_eq!(last.status, 409);
+    assert_eq!(last.code.as_deref(), Some("unknown_order"));
+    assert_eq!(
+        last.account.as_deref(),
+        Some("00000000000000000000000000000001")
+    );
+    let line = last.log_line();
+    let logged: Value = serde_json::from_str(&line).expect("a JSON line");
+    assert_eq!(logged["kind"], "answer");
+    assert_eq!(logged["route"], "/v1/orders/{id}");
+    assert_eq!(logged["status"], 409);
+    assert_eq!(logged["code"], "unknown_order");
+    assert_eq!(logged["account"], "00000000000000000000000000000001");
+    assert!(!line.contains("203.0.113"));
+    assert!(!line.contains("secret-body-marker"));
 }
 
 #[tokio::test]
