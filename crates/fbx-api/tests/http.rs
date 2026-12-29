@@ -24238,6 +24238,9 @@ async fn orders_history_lists_the_accounts_order_events_newest_first() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let aligned = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
     let (status, v) = s
         .call(&keys[0], "GET", "/v1/orders/history", Value::Null)
         .await;
