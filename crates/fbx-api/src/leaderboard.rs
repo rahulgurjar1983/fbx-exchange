@@ -597,7 +597,7 @@ fn listing<'a, S: BuildHasher>(
     listed.sort_by(|a, b| {
         (a.reason.is_some(), key(a), &a.name).cmp(&(b.reason.is_some(), key(b), &b.name))
     });
-    let mut rank = 0;
+    let mut rank: u64 = 0;
     for l in &mut listed {
         if l.reason.is_none() && !l.hidden {
             rank = rank.saturating_add(1);
