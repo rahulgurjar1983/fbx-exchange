@@ -1917,7 +1917,7 @@ p.line {
 }
 
 .challenge-join {
-  border: var(--border-width) solid currentColor;
+  border: var(--border-width) solid var(--color-border-strong);
   border-radius: var(--radius-md);
   padding-inline: var(--space-3);
 }

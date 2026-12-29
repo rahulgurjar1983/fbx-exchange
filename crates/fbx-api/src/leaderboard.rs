@@ -208,12 +208,12 @@ fn hour_of(time: i64) -> i64 {
 
 pub(crate) fn week_start(now: i64) -> i64 {
     let day = now.div_euclid(DAY);
-    let since_monday = (day + 3).rem_euclid(7);
-    (day - since_monday).saturating_mul(DAY)
+    let since_monday = day.saturating_add(3).rem_euclid(7);
+    day.saturating_sub(since_monday).saturating_mul(DAY)
 }
 
 pub(crate) fn week_text(start: i64) -> Option<String> {
-    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start) * 1_000)
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start).saturating_mul(1_000))
         .ok()?
         .format(TIME_FORMAT)
         .ok()
