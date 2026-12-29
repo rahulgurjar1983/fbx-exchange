@@ -277,6 +277,9 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>PATCH /v1/keys/{id}</code></td><td>a signed-in session only (the page)</td><td>Change an API key&#x27;s permissions and ranges</td></tr>
 <tr><td><code>POST /v1/keys/{id}/confirm</code></td><td>a signed-in session only (the page)</td><td>Confirm a suspended key</td></tr>
 <tr><td><code>DELETE /v1/keys/{id}/addresses</code></td><td>a signed-in session only (the page)</td><td>Forget the addresses a key was used from</td></tr>
+<tr><td><code>GET /v1/leaderboard</code></td><td>anyone</td><td>Public leaderboard of profit and loss on test money</td></tr>
+<tr><td><code>GET /v1/leaderboard/me</code></td><td>a read or trade key, or a session</td><td>The caller&#x27;s own leaderboard standing</td></tr>
+<tr><td><code>POST /v1/leaderboard/me</code></td><td>a trade key, or a session</td><td>Choose a public name or leave the board</td></tr>
 <!-- generated:routes:end -->
 </tbody>
 </table>
@@ -328,6 +331,9 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>ledger_id</code></td><td>409</td><td>An account id may not start with ff: that prefix is the exchange&#x27;s own ledgers.</td></tr>
 <tr><td><code>limit</code></td><td>400, 409</td><td>400: the limit value is not a whole number from 1 to 100. 409: the request would pass a daily or flow limit.</td></tr>
 <tr><td><code>mainnet_unavailable</code></td><td>409</td><td>This kind of request is switched off on this exchange. The pilot does not answer it.</td></tr>
+<tr><td><code>name_changed_today</code></td><td>409</td><td>This account changed its public name less than a day ago.</td></tr>
+<tr><td><code>name_taken</code></td><td>409</td><td>Another account already has that public name.</td></tr>
+<tr><td><code>name_unfit</code></td><td>400</td><td>The public name is not 3 to 20 letters, digits or dashes, starts with trader-, or holds a word that is not allowed.</td></tr>
 <tr><td><code>no_reference</code></td><td>409</td><td>There is no reference price right now, so no order can be priced against the band. Ask again later.</td></tr>
 <tr><td><code>nonce</code></td><td>401</td><td>The nonce is not above this key&#x27;s last one, or the key is not active. Sign again with a larger nonce.</td></tr>
 <tr><td><code>not_enrolled</code></td><td>409</td><td>The account is not enrolled for this kind of request.</td></tr>

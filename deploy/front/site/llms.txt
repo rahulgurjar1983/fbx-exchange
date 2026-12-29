@@ -40,6 +40,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 ### Market data and private history
 
 - Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes, as of the last clear, never the orders of the open batch.
+- Leaderboard (test money, no prizes; only where the faucet exists): `GET /v1/leaderboard?period=all|day|week&limit=&sort=return|risk` ranks accounts by profit and loss in USDT, with everything the faucet gave taken out. Ranking needs 10 fills on 2 trading days. `GET /v1/leaderboard/me` shows your rank, and `POST /v1/leaderboard/me` with `{"name": ..., "hidden": ...}` picks a public name or hides you.
 - Signed-in reads: `GET /v1/fills` and `GET /v1/orders/history` show your own fills (with fee and `arriving` or `resting` liquidity) and order events, newest first and paged by sequence.
 
 ### Limits

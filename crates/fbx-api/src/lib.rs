@@ -12,6 +12,7 @@ pub mod internal;
 pub mod internal_protocol;
 pub mod keys;
 pub mod launch_terms;
+pub mod leaderboard;
 /// The OTLP/HTTP JSON export of answer metrics and request traces.
 pub mod otel;
 #[cfg(feature = "test-util")]

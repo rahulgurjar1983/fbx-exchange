@@ -24403,3 +24403,180 @@ async fn book_depth_requires_a_known_depth() {
         assert_eq!(v["code"], json!("body"), "{target}: {v}");
     }
 }
+
+fn hex_of(bytes: &[u8]) -> String {
+    hex::encode(bytes)
+}
+
+#[tokio::test]
+async fn an_api_without_the_faucet_has_no_leaderboard_route() {
+    let with = server().await;
+    let (status, v) = with.call_unsigned("GET", "/v1/leaderboard").await;
+    assert_eq!(status, 200, "{v}");
+    let without = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            faucet: false,
+            ..config()
+        },
+    )
+    .await;
+    for (method, target) in [
+        ("GET", "/v1/leaderboard"),
+        ("GET", "/v1/leaderboard?period=day"),
+        ("GET", "/v1/leaderboard/me"),
+        ("POST", "/v1/leaderboard/me"),
+    ] {
+        let (status, _) = without.call_unsigned(method, target).await;
+        assert_eq!(status, 404, "{method} {target}: the route does not exist");
+    }
+}
+
+#[tokio::test]
+async fn the_leaderboard_is_public_answers_no_store_and_refuses_a_bad_query() {
+    let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", "/v1/leaderboard", &[], Vec::new())
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(cache_control(&headers), vec!["no-store".to_owned()]);
+    let v: Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(v["period"], json!("all"), "{v}");
+    assert_eq!(v["ranked"], json!([]), "{v}");
+    for (target, code) in [
+        ("/v1/leaderboard?period=year", "body"),
+        ("/v1/leaderboard?sort=luck", "body"),
+        ("/v1/leaderboard?limit=x", "range"),
+    ] {
+        let (status, v) = s.call_unsigned("GET", target).await;
+        assert_eq!(status, 400, "{target}: {v}");
+        assert_eq!(v["code"], json!(code), "{target}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn the_leaderboard_route_leaks_no_account_key_or_address() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the cross clears", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    until_market_read(&clock, "the trade is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
+    })
+    .await;
+    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+    assert_eq!(status, 200, "{board}");
+    let unranked = board["unranked"].as_array().expect("a list");
+    assert_eq!(unranked.len(), 2, "both accounts traded once: {board}");
+    for row in unranked {
+        assert_eq!(row["fills"], json!(1), "{board}");
+        assert_eq!(row["reason"], json!("needs_fills"), "{board}");
+        assert!(
+            row["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("trader-")),
+            "{board}"
+        );
+    }
+    let text = board.to_string();
+    for account in [A, B] {
+        let id = format!("{:032x}", account.get());
+        assert!(!text.contains(&id), "an account id is in {text}");
+    }
+    for key in &keys {
+        assert!(!text.contains(&hex_of(&key.id)), "a key id is in {text}");
+    }
+    assert!(!text.contains('@'), "{text}");
+    assert!(!text.contains("account"), "{text}");
+}
+
+async fn set_name(s: &Server, key: &Key, name: &str) -> (u16, Value) {
+    s.call(key, "POST", "/v1/leaderboard/me", json!({"name": name}))
+        .await
+}
+
+#[tokio::test]
+async fn a_signed_account_names_itself_once_a_day_and_can_hide() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    let (status, v) = set_name(&s, &keys[0], "Alpha-1").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["name"], json!("Alpha-1"), "{v}");
+    let (status, v) = set_name(&s, &keys[0], "alpha-two").await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("name_changed_today")),
+        "{v}"
+    );
+    let (status, v) = set_name(&s, &keys[1], "alpha-1").await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("name_taken")),
+        "{v}"
+    );
+    for bad in ["a", "has space", "trader-abc123", "fbx-admin"] {
+        let (status, v) = set_name(&s, &keys[1], bad).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("name_unfit")),
+            "{bad}: {v}"
+        );
+    }
+    let (status, v) = s
+        .call(&keys[1], "POST", "/v1/leaderboard/me", json!({}))
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+    let (status, v) = s
+        .call(
+            &keys[1],
+            "POST",
+            "/v1/leaderboard/me",
+            json!({"hidden": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["hidden"], json!(true), "{v}");
+    let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+    assert_eq!(status, 200, "{board}");
+    let listed: Vec<&str> = board["unranked"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["Alpha-1"],
+        "the hidden account is not listed: {board}"
+    );
+    let (status, me) = s
+        .call(&keys[0], "GET", "/v1/leaderboard/me", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["name"], json!("Alpha-1"), "{me}");
+    assert_eq!(me["rank"], Value::Null, "{me}");
+    assert_eq!(me["ranked"], json!(false), "{me}");
+    assert!(me["name_changeable_at"].is_string(), "{me}");
+    let (status, me) = s
+        .call(&keys[1], "GET", "/v1/leaderboard/me", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["hidden"], json!(true), "{me}");
+    assert!(
+        me["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("trader-")),
+        "{me}"
+    );
+    let (status, _) = s.call_unsigned("GET", "/v1/leaderboard/me").await;
+    assert_eq!(status, 401, "the caller's row needs a key or a session");
+}

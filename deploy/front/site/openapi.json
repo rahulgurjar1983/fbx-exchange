@@ -1868,6 +1868,207 @@
           }
         }
       }
+    },
+    "/v1/leaderboard": {
+      "get": {
+        "operationId": "getLeaderboard",
+        "summary": "Public leaderboard of profit and loss on test money",
+        "description": "Each account's profit and loss in USDT: its holdings now, BTC at the reference price, minus everything the faucet gave it, each claim's BTC valued at the reference price of that claim, so holding claimed BTC through a price move counts as trading result. An account is ranked once it has the minimum fills on the minimum distinct UTC days; the main table sorts by return on the value claimed and `sort=risk` by profit over the worst drawdown. Others are listed apart with a reason; the operator's bot is shown and never ranked; accounts that hid are not listed. Names are chosen or `trader-` and six hex digits; no account id, key or address is shown. Refreshed at most every 30 seconds from the journal's public part. Test money only, no prizes. Only where the faucet exists (not production).",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The span: `all` (default) from the first claim, `day` or `week`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "day",
+                "week"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most rows in each list (default 50, at most 200).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "`return` (default) or `risk`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "return",
+                "risk"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The board.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Leaderboard"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/leaderboard/me": {
+      "get": {
+        "operationId": "getLeaderboardMe",
+        "summary": "The caller's own leaderboard standing",
+        "description": "The caller's public name, whether it hides, its rank when it has one, why not otherwise, and when its name may change again.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "description": "The span: `all` (default) from the first claim, `day` or `week`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "day",
+                "week"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The caller's standing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaderboardMe"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "setLeaderboardProfile",
+        "summary": "Choose a public name or leave the board",
+        "description": "Sets the account's public name (3 to 20 letters, digits or dashes; unique without regard to case; not starting with `trader-`; a short list of words is not allowed; changeable once a day) and whether it hides from the board. A taken name is `name_taken`, an unfit one `name_unfit`, a second change within a day `name_changed_today`.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaderboardProfileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaderboardProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2379,6 +2580,9 @@
               "ledger_id",
               "limit",
               "mainnet_unavailable",
+              "name_changed_today",
+              "name_taken",
+              "name_unfit",
               "no_reference",
               "nonce",
               "not_enrolled",
@@ -3655,6 +3859,309 @@
         "required": [
           "received"
         ]
+      },
+      "LeaderboardRow": {
+        "type": "object",
+        "properties": {
+          "rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The place on the main table, or null when the row is listed apart."
+          },
+          "name": {
+            "type": "string",
+            "description": "The public name the account chose, or `trader-` and six hex digits."
+          },
+          "pnl": {
+            "type": "string",
+            "description": "Profit and loss in USDT with six places: held value now minus the value of everything the faucet gave, each claim's BTC valued at the reference price of that claim."
+          },
+          "return_percent": {
+            "type": "string",
+            "description": "The profit and loss as a percent of the value claimed, two places, rounded toward zero."
+          },
+          "risk_score": {
+            "type": "string",
+            "description": "The profit and loss over the worst drawdown since the first claim (at least 1% of the value claimed, and at least 1 USDT), three places."
+          },
+          "fills": {
+            "type": "integer",
+            "description": "Fills in the period."
+          },
+          "volume": {
+            "type": "string",
+            "description": "USDT traded in the period, six places."
+          },
+          "fees": {
+            "type": "string",
+            "description": "USDT of fees paid, six places."
+          },
+          "days": {
+            "type": "integer",
+            "description": "Distinct UTC days with a fill."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "no_claim",
+                  "never_traded",
+                  "needs_fills",
+                  "needs_days",
+                  "inactive",
+                  "operator"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the row is not ranked, or null."
+          },
+          "operator": {
+            "type": "boolean",
+            "description": "True for the operator's bot, which is shown and never ranked."
+          }
+        },
+        "required": [
+          "rank",
+          "name",
+          "pnl",
+          "return_percent",
+          "risk_score",
+          "fills",
+          "volume",
+          "fees",
+          "days",
+          "reason",
+          "operator"
+        ]
+      },
+      "Leaderboard": {
+        "type": "object",
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "all",
+              "day",
+              "week"
+            ]
+          },
+          "sort": {
+            "type": "string",
+            "enum": [
+              "return",
+              "risk"
+            ]
+          },
+          "rules": {
+            "type": "object",
+            "properties": {
+              "min_fills": {
+                "type": "integer"
+              },
+              "min_days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_fills",
+              "min_days"
+            ],
+            "description": "The fills and distinct trading days an account needs to be ranked."
+          },
+          "ranked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaderboardRow"
+            }
+          },
+          "unranked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaderboardRow"
+            },
+            "description": "Accounts listed apart, each with its reason."
+          },
+          "operator": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LeaderboardRow"
+            }
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reference price BTC was valued at, in USDT."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "period",
+          "sort",
+          "rules",
+          "ranked",
+          "unranked",
+          "operator",
+          "reference",
+          "watermark",
+          "generation"
+        ]
+      },
+      "LeaderboardMe": {
+        "type": "object",
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "all",
+              "day",
+              "week"
+            ]
+          },
+          "sort": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ranked": {
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the account has no rank, or null; `hidden` when it opted out."
+          },
+          "pnl": {
+            "type": "string"
+          },
+          "return_percent": {
+            "type": "string"
+          },
+          "fills": {
+            "type": "integer"
+          },
+          "name_changeable_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the name may change again, or null when it may now."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "period",
+          "sort",
+          "name",
+          "hidden",
+          "rank",
+          "ranked",
+          "reason",
+          "pnl",
+          "return_percent",
+          "fills",
+          "name_changeable_at",
+          "watermark",
+          "generation"
+        ]
+      },
+      "LeaderboardProfileRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "A public name of 3 to 20 letters, digits or dashes, not starting with `trader-`, unique without regard to case, changeable once a day."
+          },
+          "hidden": {
+            "type": "boolean",
+            "description": "True to leave the board, false to come back."
+          }
+        },
+        "additionalProperties": false,
+        "description": "Send a name, `hidden`, or both."
+      },
+      "LeaderboardProfile": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "name_changeable_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "hidden",
+          "name_changeable_at",
+          "watermark",
+          "generation"
+        ]
       }
     }
   },
@@ -3891,6 +4398,24 @@
         409
       ],
       "meaning": "This kind of request is switched off on this exchange. The pilot does not answer it."
+    },
+    "name_changed_today": {
+      "status": [
+        409
+      ],
+      "meaning": "This account changed its public name less than a day ago."
+    },
+    "name_taken": {
+      "status": [
+        409
+      ],
+      "meaning": "Another account already has that public name."
+    },
+    "name_unfit": {
+      "status": [
+        400
+      ],
+      "meaning": "The public name is not 3 to 20 letters, digits or dashes, starts with trader-, or holds a word that is not allowed."
     },
     "no_reference": {
       "status": [
