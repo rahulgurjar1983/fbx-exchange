@@ -43,11 +43,7 @@ https://{{ pilot_domain }} {
 		/terms/index.html /terms/
 		default other
 	}
-	map "{method} {path}" {signup_route} {
-		"POST /auth/self-service/registration" sign-up-submit
-		default {access_route}
-	}
-	log_append route {signup_route}
+	log_append route {access_route}
 	@view {
 		method GET
 		expression {access_route} != "other"

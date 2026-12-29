@@ -94,7 +94,7 @@
   function reportEvent(event, view) {
     const allowed = event === "sign_up_opened" ? view === "sign-up"
       : event === "sign_up_left" ? SIGN_UP_STEPS.has(view)
-      : (event === "first_order_placed" || event === "navigation_used") && EVENT_VIEWS.has(view);
+      : event === "first_order_placed" && EVENT_VIEWS.has(view);
     if (allowed) send({ message: event, view, status: null, code: "visitor_event" }, true);
   }
 
@@ -125,15 +125,6 @@
     const reason = event && event.reason;
     reportPageError(describe(reason, reason == null ? "unhandled rejection" : String(reason)), null, null);
   });
-
-  const page = document.currentScript && document.currentScript.dataset.view;
-  window.addEventListener("click", (event) => {
-    const entry = event.target?.closest("nav a, .sitemenu > summary");
-    if (entry && !(entry.matches("summary") && entry.parentElement.open)) {
-      const view = page || currentView();
-      reportEvent("navigation_used", EVENT_VIEWS.has(view) ? view : "page");
-    }
-  }, true);
 
   window.fbxPageErrors = { reportPageError, requestFailed, reportEvent };
 })();

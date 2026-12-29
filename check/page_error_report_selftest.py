@@ -78,7 +78,7 @@ try {
   for (const [event, view] of [
     ["sign_up_opened", "sign-up"], ["sign_up_left", "signup-email"],
     ["sign_up_left", "signup-code"], ["sign_up_left", "signup-authenticator"],
-    ["first_order_placed", "trade"], ["navigation_used", "funds"],
+    ["first_order_placed", "trade"],
   ]) {
     sandbox.window.fbxPageErrors.reportEvent(event, view);
     const sent = last();
@@ -89,11 +89,8 @@ try {
   }
   const afterEvents = calls.length;
   sandbox.window.fbxPageErrors.reportEvent("free text", "trade");
-  sandbox.window.fbxPageErrors.reportEvent("navigation_used", "private-view");
+  sandbox.window.fbxPageErrors.reportEvent("first_order_placed", "private-view");
   check(calls.length === afterEvents, "visitor events reject unknown names and views");
-  listeners.click({ target: { closest: () => ({ matches: () => false }) } });
-  check(calls.length === afterEvents + 1 && last().body.message === "navigation_used" &&
-    last().body.view === "funds", "activated navigation reports the view it started from");
   console.log("PASS: visitor events use the anonymous page-error path with fixed data and keepalive");
   sandbox.fetch = async () => { throw new Error("offline"); };
   var threw = false;

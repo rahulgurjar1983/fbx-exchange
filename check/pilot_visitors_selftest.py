@@ -48,12 +48,11 @@ def main():
                 "2026-12-29|sign_up_left|signup-code|1\n"
                 "2026-12-29|sign_up_left|signup-authenticator|1\n"
                 "2026-12-30|first_order_placed|trade|1\n"
-                "2026-12-30|navigation_used|not-a-known-view|9\n"
             ),
         }.items():
             (work / name).write_text(data)
         (root / "front-access.log.1").write_text(json.dumps({
-            "ts": at(29, 23), "status": 400, "route": "sign-up-submit",
+            "ts": at(29, 23), "status": 200, "route": "/",
         }) + "\n")
         access.write_text(json.dumps({"ts": at(30, 0), "status": 502, "route": "other"}) + "\n")
         report = api["report"](db, access, work, at(29, 23), at(30, 2))
@@ -63,7 +62,6 @@ def main():
         assert first["referrer"] == {"(none)": 2, "(other)": 1}, first
         assert second["distinct"] == {"browser": 1}, second
         assert report["total"]["distinct"] == {"browser": 2, "known-bot": 1}, report
-        assert first["funnel"]["sign-up submitted"] == 1, first
         assert first["funnel"]["Create an account opened"] == 2, first
         assert first["funnel"]["first fill"] == 1 and first["stops"]["sign-up accepted"] == 1, first
         assert first["events"] == {"sign_up_left/signup-code": 1, "sign_up_left/signup-authenticator": 1,

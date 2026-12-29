@@ -376,7 +376,7 @@ visitors() {
   read_only identity "SELECT (received_at AT TIME ZONE 'UTC')::date, message, view, count(*)
     FROM page_error WHERE received_at >= to_timestamp($start) AND received_at < to_timestamp($end)
     AND identity IS NULL AND status IS NULL AND code = 'visitor_event'
-    AND message IN ('sign_up_opened', 'sign_up_left', 'first_order_placed', 'navigation_used')
+    AND message IN ('sign_up_opened', 'sign_up_left', 'first_order_placed')
     GROUP BY 1, 2, 3" > "$work/visitor-events"
   python3 -I "$deploy/pilot-visitors.py" report "$start" "$end" "$work" "${options[@]}"
 }

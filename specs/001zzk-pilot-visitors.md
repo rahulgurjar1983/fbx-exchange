@@ -18,9 +18,9 @@ known-bot versus other-client split, referrer host only, and short plain words f
 `utm_source` and `ref`, counted by page view. It groups missing, unsuitable or excess labels.
 The page works if the counter is down. It sets no visitor cookie or browser storage.
 
-The page sends four anonymous events to the existing page-error endpoint under its
+The page sends three anonymous events to the existing page-error endpoint under its
 existing limits: sign-up opened, sign-up left (email, code or authenticator), first
-accepted order observed by the page, and menu or navigation used. The page sends a fixed
+accepted order observed by the page. The page sends a fixed
 event name and view with no credentials, free text, or identifier. Leaving the page is
 reported when the browser delivers the event.
 
@@ -29,7 +29,7 @@ reported when the browser delivers the event.
 `deploy/aws/pilot-ops.sh visitors [hours]` defaults to 24 and takes 1 to 720 UTC hour buckets,
 including the current partial hour. It prints per UTC day and total page views, distinct
 visitors, acquisition counts, and a funnel table from front page through first fill.
-Totals add daily distinct counts. Open-form events and submitted HTTP requests are
+Totals add daily distinct counts. Open-form events are
 counts of actions. Accepted sign-ups and subsequent stages use the existing identity
 and journal cohort by sign-up day. The anonymous steps share a date with that cohort
 and have no person-level link. The report shows gaps between the early counts, anonymous

@@ -36,7 +36,6 @@ EVENT_VIEWS = {
     "sign_up_opened": {"sign-up"},
     "sign_up_left": {"signup-email", "signup-code", "signup-authenticator"},
     "first_order_placed": VIEWS,
-    "navigation_used": VIEWS,
 }
 STAGES = ("sign-up accepted", "email code verified", "authenticator enrolled", "account opened",
           "test money claimed", "first order", "first fill")
@@ -261,8 +260,6 @@ def report(database, access, work, start, end):
         db.close()
     for row in access_rows(access, start, end):
         day = days[utc_day(row["ts"])]
-        if row.get("route") == "sign-up-submit":
-            day["funnel"]["sign-up submitted"] += 1
         if row.get("counter_unavailable"):
             day["coverage"]["counter-unavailable-views"] += 1
     for day, event, view, n in rows(work, "visitor-events"):
@@ -287,12 +284,12 @@ def show(data):
         for date, counts in days.items():
             values = ", ".join(f"{label} {n}" for label, n in sorted(counts[dimension].items()))
             print(f"  {date}  {values or 'none'}")
-    labels = ("front page seen", "Create an account opened", "sign-up submitted", *STAGES)
+    labels = ("front page seen", "Create an account opened", *STAGES)
     print("\nFunnel by UTC day (visitors and actions above sign-up accepted, identity cohorts thereafter)")
     print(f"{'stage':<27}  {'measure':<12} " + " ".join(f"{day:>10}" for day in days))
     for i, label in enumerate(labels):
         print(f"{label:<27}  {'reached':<12} " + " ".join(f"{day['funnel'][label]:>10}" for day in days.values()))
-        if i < 3:
+        if i < 2:
             following = labels[i + 1]
             print(f"{'':27}  {'gap to next':<12} " + " ".join(
                 f"{day['funnel'][label] - day['funnel'][following]:>10}" for day in days.values()))
