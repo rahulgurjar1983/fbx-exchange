@@ -269,6 +269,14 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
   commit whose evidence is green goes first.
 - **Images ahead.** The push that starts CI starts a run that pushes the images to the registry; W1 then finds them and builds nothing.
 
+- **Image reuse.** The newest successful stack deployment supplies the prior images. For the front,
+  `pilot-running-release.sh front` takes the newest successful page or stack deployment. The automatic
+  rollout passes its live page commit to the image push. `auto_input.py --registry` compares a tag
+  already published for the target with the stack's digest. When the target tag is absent, it checks
+  whether the push can reuse the prior digest. An absent reuse tag means a build and an expected
+  stack reload, even with the same inputs. U1 requires proof of the running stack and its rollback
+  release. The push, release lookup and input selftests cover these cases.
+
 - **Images from GitHub.** A home build of a changed engine took 12 to 40 minutes, and the upload is slow. `pilot-images.yml`
   builds the five images of each merge on a hosted runner and pushes them; a release pulls them. No key is stored: GitHub's
   identity token gives an hour in the role `fbx-pilot-images`. Bought, not built: GitHub OIDC with an IAM role, and BuildKit's
@@ -281,6 +289,24 @@ The owner ordered: no daily backup window, releases first. Measured on rollout `
 
 What stays: U1's proof of the running release, the backup, the journal and format rules, the host lock, one release at a time,
 custody listeners off with open sign-up, W8's check that the exchange serves, U7's comparison and the smoke.
+
+### 7a.1 Restart evidence for image reuse
+
+`python3 -I check/rollout_play_truth.py from-rollout check/fixtures/rollout-play /tmp/fbx-rollout-play`
+extracts `The stack's settings` and `Restart the stack` among the changed tasks. The captured
+`check/fixtures/rollout-p14-w8/w8.log` also records both as changed. These are mixed changes and
+record play tasks. The isolated outcomes below come from the selftest cases and the Compose commands.
+
+| Release | Restart outcome | Offline check |
+| --- | --- | --- |
+| Page only | The page switch recreates the front alone. | `python3 -I check/pilot_rollout_selftest.py`, case G.1 records the front switch by digest. `rollout/host/page.sh` uses `up --no-deps` and checks the other container IDs. |
+| Exchange image only | The stack handler reloads Compose. The exchange is recreated and the front keeps its digest. The front shares the exchange's network namespace, so the unchanged digest alone cannot prove the front stays running. | `bash check/push_images_selftest.sh` checks the exchange build and the reused front. `python3 -I check/auto_input_selftest.py` checks the settings task and stack handler. |
+| Nothing changed | With all digests held and no page override, no restart handler runs. | `python3 -I check/auto_input_selftest.py` expects an empty changed-task list. |
+
+The stack unit uses `ExecReload` to run `docker compose up -d --no-build --remove-orphans`.
+[Docker's `compose up` reference](https://docs.docker.com/reference/cli/docker/compose/up/) describes
+recreation on image or configuration changes. The fixtures do not give container-by-container restart
+timestamps for these three releases.
 
 ## 8. Issue #380: the stack's networks, and closing a W8 recovered by hand
 
