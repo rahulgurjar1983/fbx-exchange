@@ -14,7 +14,7 @@
 /v1/orders/history	key	limit=10	journal	entries
 /v1/fills	key	limit=10	journal	fills
 /v1/history	key	from_gen={gen}&from_seq=1&limit=10	journal	entries
-/v1/leaderboard	public	-	journal	unranked
+/v1/leaderboard	public	period=week&limit=5	journal	unranked
 /v1/leaderboard/me	key	-	journal	-
 /v1/session	cookie	-	journal	-
 /v1/keys	cookie	-	-	keys

@@ -759,6 +759,13 @@ def main_stack(page_test, leaderboard=False):
             line = r.stdout.strip()
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
+            if leaderboard:
+                account = json.loads(line)["account"]
+                if not re.fullmatch(r"[0-9a-f]{32}", account):
+                    fail("the seller account is not a hex ID")
+                compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1",
+                        "-U", "postgres", "-d", "identity", "-c",
+                        f"INSERT INTO leaderboard_profile (account, name, operator) VALUES (decode('{account}', 'hex'), 'house-bot', true)")
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)
