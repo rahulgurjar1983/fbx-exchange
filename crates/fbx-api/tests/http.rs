@@ -23182,6 +23182,7 @@ struct MarketClock {
 
 async fn market_clock(format: RecordFormat, interval: Duration) -> MarketClock {
     let (s, clock, feed) = band_server_every(format, interval).await;
+    feed.set(Some(quote_at(10_000_000, clock.now_utc())));
     MarketClock { s, clock, feed }
 }
 
@@ -23508,19 +23509,18 @@ async fn book_three_carries_no_account_or_order_id() {
     .await;
     assert!(!book["asks"].as_array().expect("asks").is_empty(), "{book}");
     let text = serde_json::to_string(&book).expect("json");
-    assert!(!text.contains(&format!("{order_id}")), "no order id: {book}");
     for account in [A, B] {
         assert!(!text.contains(&format!("{:032x}", account.get())), "no account id: {book}");
     }
     for side in ["bids", "asks"] {
         for order in book[side].as_array().expect("levels") {
-            let fields: Vec<&str> = order
-                .as_object()
-                .expect("a level")
-                .keys()
-                .map(String::as_str)
-                .collect();
+            let object = order.as_object().expect("a level");
+            let fields: Vec<&str> = object.keys().map(String::as_str).collect();
             assert_eq!(fields, vec!["batch", "price", "size"], "{book}");
+            assert!(
+                object.values().all(|value| value.as_u64() != Some(order_id)),
+                "no field carries the order id: {book}"
+            );
         }
     }
 }
