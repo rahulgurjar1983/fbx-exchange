@@ -201,8 +201,10 @@ impl Keys {
         Ok(())
     }
 
-    pub(crate) async fn competition_links(&self) -> Result<HashMap<String, String>, KeyError> {
-        let rows = self.store().lock().await.query(
+    pub(crate) async fn competition_links_on(
+        client: &tokio_postgres::Client,
+    ) -> Result<HashMap<String, String>, KeyError> {
+        let rows = client.query(
             "WITH sources AS ( \
                SELECT DISTINCT a.account, 'mail' AS kind, c.mailbox AS signal, NULL::inet AS network \
                  FROM competition_mail c JOIN account a USING (identity) \

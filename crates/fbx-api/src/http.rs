@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, Once, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -29,6 +31,7 @@ use tokio_postgres::Client;
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
+use crate::leaderboard::{Board, KINDS, PAGE, Period, Profile, Row, Rules, Sort};
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::sign_up::Count;
 use crate::signing::{self, Headers, SignError};
@@ -1417,7 +1420,7 @@ struct AppState {
     opening: Mutex<std::collections::HashSet<String>>,
     feedback: crate::sign_up::EndpointLimits,
     answers: Arc<crate::otel::AnswerMetrics>,
-    leaderboard: tokio::sync::Mutex<crate::leaderboard::Cache>,
+    leaderboard: Leaderboard,
     competition_pending: std::sync::atomic::AtomicBool,
 }
 
@@ -1932,14 +1935,13 @@ impl App {
         });
     }
 
-    /// Sets the ranking rules before serving this API.
-    pub async fn configure_leaderboard(&self, rules: crate::leaderboard::Rules) {
-        let mut cache = self.state.leaderboard.lock().await;
-        *cache = crate::leaderboard::Cache {
-            board: crate::leaderboard::Board::with_rules(rules),
+    /// Sets the ranking rules and the background reader's database URLs before serving this API.
+    pub fn configure_leaderboard(&self, rules: Rules, journal: String, identity: String) {
+        let _ = self.state.leaderboard.settings.set(LeaderboardSettings {
             rules,
-            ..crate::leaderboard::Cache::default()
-        };
+            journal,
+            identity,
+        });
     }
 
     /// Returns the service handle shared with internal listeners.
@@ -2370,7 +2372,7 @@ impl App {
                 opening: Mutex::new(std::collections::HashSet::new()),
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
                 answers: Arc::new(crate::otel::AnswerMetrics::new()),
-                leaderboard: tokio::sync::Mutex::new(crate::leaderboard::Cache::default()),
+                leaderboard: Leaderboard::default(),
                 competition_pending: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -2770,6 +2772,9 @@ impl App {
             post(page_error).layer(axum::middleware::map_response(uncached_response)),
         );
         let routes = if self.state.config.faucet {
+            self.state.leaderboard.worker.call_once(|| {
+                tokio::spawn(leaderboard_worker(Arc::clone(&self.state)));
+            });
             routes
                 .route("/v1/faucet", post(faucet))
                 .route("/v1/leaderboard", get(leaderboard))
@@ -8934,7 +8939,270 @@ async fn orders_history_page(
 
 /// The records the leaderboard folds, in sequence order, after the last one it has.
 const LEADERBOARD_SQL: &str = "SELECT seq, line FROM journal WHERE kind = ANY($1::text[]) \
-    AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
+    AND seq > $2 AND seq <= $2 + LEAST($4, $3::bigint - $2) ORDER BY seq LIMIT $4";
+
+#[derive(Default)]
+struct Leaderboard {
+    settings: OnceLock<LeaderboardSettings>,
+    worker: Once,
+    view: RwLock<LeaderboardView>,
+    profile_update: tokio::sync::Mutex<()>,
+}
+
+struct LeaderboardSettings {
+    rules: Rules,
+    journal: String,
+    identity: String,
+}
+
+#[derive(Default)]
+struct LeaderboardView {
+    rows: [Vec<Row>; 3],
+    profiles: HashMap<String, Profile>,
+    salt: Vec<u8>,
+    reference: Option<u64>,
+    watermark: Option<Position>,
+    rebuilding: bool,
+}
+
+impl Leaderboard {
+    fn view(&self) -> RwLockReadGuard<'_, LeaderboardView> {
+        self.view.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn view_mut(&self) -> RwLockWriteGuard<'_, LeaderboardView> {
+        self.view.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LeaderboardView {
+    fn rows(&self, period: Period) -> &[Row] {
+        &self.rows[match period {
+            Period::All => 0,
+            Period::Day => 1,
+            Period::Week => 2,
+        }]
+    }
+
+    fn warming(&self) -> bool {
+        self.watermark.is_none() || self.rebuilding
+    }
+}
+
+#[derive(Default)]
+struct LeaderboardReaders {
+    journal: Option<Client>,
+    identity: Option<tokio::sync::Mutex<Client>>,
+}
+
+async fn leaderboard_connect(url: &str) -> Result<Client, &'static str> {
+    let open = async {
+        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        let bound = fbx_budget::LEADERBOARD_STATEMENT_BOUND.as_millis();
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout = '{bound}ms'; SET lock_timeout = '{bound}ms'"
+            ))
+            .await?;
+        Ok::<_, tokio_postgres::Error>(client)
+    };
+    tokio::time::timeout(fbx_budget::CONNECT_BOUND, open)
+        .await
+        .map_err(|_e| "connection timed out")?
+        .map_err(|_e| "connection failed")
+}
+
+impl LeaderboardReaders {
+    async fn get<'a>(
+        &'a mut self,
+        st: &'a AppState,
+    ) -> Result<(&'a Client, &'a tokio::sync::Mutex<Client>), &'static str> {
+        if let Some(settings) = st.leaderboard.settings.get() {
+            if self.journal.as_ref().is_none_or(Client::is_closed) {
+                self.journal = Some(leaderboard_connect(&settings.journal).await?);
+            }
+            if self
+                .identity
+                .as_mut()
+                .is_none_or(|client| client.get_mut().is_closed())
+            {
+                self.identity = Some(tokio::sync::Mutex::new(
+                    leaderboard_connect(&settings.identity).await?,
+                ));
+            }
+        }
+        Ok((
+            self.journal.as_ref().unwrap_or(&st.journal),
+            self.identity.as_ref().unwrap_or_else(|| st.keys.store()),
+        ))
+    }
+}
+
+async fn leaderboard_db<T, E>(call: impl Future<Output = Result<T, E>>) -> Result<T, &'static str> {
+    tokio::time::timeout(fbx_budget::LEADERBOARD_STATEMENT_BOUND, call)
+        .await
+        .map_err(|_e| "read timed out")?
+        .map_err(|_e| "read failed")
+}
+
+struct LeaderboardFold {
+    board: Board,
+    rules: Rules,
+    kinds: Vec<String>,
+    cursor: i64,
+    target: Option<Position>,
+    refresh_at: Duration,
+    salt: Vec<u8>,
+}
+
+impl LeaderboardFold {
+    async fn step(
+        &mut self,
+        st: &AppState,
+        journal: &Client,
+        identity: &tokio::sync::Mutex<Client>,
+    ) -> Result<(), &'static str> {
+        if self.target.is_none() {
+            let Some(ack) = st.acknowledged() else {
+                return Ok(());
+            };
+            let cap = st.public_cap_seq().min(ack.seq());
+            let links = leaderboard_db(async {
+                let client = identity.lock().await;
+                Keys::competition_links_on(&client).await
+            })
+            .await?;
+            if self.board.links() != &links {
+                st.leaderboard.view_mut().rebuilding = true;
+                self.board = Board::with_rules(self.rules);
+                self.board.set_links(links);
+                self.cursor = 0;
+            }
+            self.target = Some(Position::new(ack.generation(), cap));
+            self.refresh_at = (st.mono)().saturating_add(fbx_budget::LEADERBOARD_REFRESH);
+        }
+        let target = self.target.ok_or("no public watermark")?;
+        let upper = i64::try_from(target.seq()).unwrap_or(i64::MAX);
+        if self.cursor < upper {
+            self.page(journal, upper).await?;
+        }
+        if self.cursor >= upper && target.seq() <= st.public_cap_seq() {
+            self.publish(st, identity, target).await?;
+            self.target = None;
+        }
+        Ok(())
+    }
+
+    async fn page(&mut self, journal: &Client, upper: i64) -> Result<(), &'static str> {
+        let rows = leaderboard_db(
+            journal.query(LEADERBOARD_SQL, &[&self.kinds, &self.cursor, &upper, &PAGE]),
+        )
+        .await?;
+        let mut board = std::mem::take(&mut self.board);
+        let folded = tokio::task::spawn_blocking(move || {
+            for row in rows {
+                let record = serde_json::from_str(row.get::<_, &str>(1)).ok()?;
+                board.fold(&record).ok()?;
+            }
+            Some(board)
+        })
+        .await;
+        let Ok(Some(board)) = folded else {
+            self.board = Board::with_rules(self.rules);
+            self.target = None;
+            self.cursor = 0;
+            return Err("journal record could not be folded");
+        };
+        self.board = board;
+        self.cursor = self.cursor.saturating_add(PAGE).min(upper);
+        Ok(())
+    }
+
+    async fn publish(
+        &mut self,
+        st: &AppState,
+        identity: &tokio::sync::Mutex<Client>,
+        watermark: Position,
+    ) -> Result<(), &'static str> {
+        let _update = st.leaderboard.profile_update.lock().await;
+        let profiles = leaderboard_db(async {
+            let client = identity.lock().await;
+            if self.salt.is_empty() {
+                self.salt = Keys::leaderboard_salt_on(&client).await?;
+            }
+            Keys::leaderboard_profiles_on(&client).await
+        })
+        .await?;
+        let reference = leaderboard_open(st)
+            .ok()
+            .flatten()
+            .or(self.board.reference());
+        let (now, _) = (st.band.wall)();
+        let now = i64::try_from(now.get()).unwrap_or(i64::MAX);
+        let rows = [Period::All, Period::Day, Period::Week]
+            .map(|period| self.board.linked_rows(reference, period, now, &profiles));
+        *st.leaderboard.view_mut() = LeaderboardView {
+            rows,
+            salt: self.salt.clone(),
+            profiles,
+            reference,
+            watermark: Some(watermark),
+            rebuilding: false,
+        };
+        Ok(())
+    }
+}
+
+async fn leaderboard_worker(st: Arc<AppState>) {
+    let rules = st
+        .leaderboard
+        .settings
+        .get()
+        .map_or_else(Rules::default, |s| s.rules);
+    let mut fold = LeaderboardFold {
+        board: Board::with_rules(rules),
+        rules,
+        kinds: KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
+        cursor: 0,
+        target: None,
+        refresh_at: Duration::ZERO,
+        salt: Vec::new(),
+    };
+    let mut readers = LeaderboardReaders::default();
+    let mut stop = st.stop.subscribe();
+    let mut ended = st.ended.clone();
+    let mut tick = tokio::time::interval(fbx_budget::LEADERBOARD_PAGE_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut retry_at = Duration::ZERO;
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            _ = ended.wait_for(Option::is_some) => return,
+            _ = tick.tick() => {}
+        }
+        let now = (st.mono)();
+        if now < retry_at
+            || (fold.target.is_none() && now < fold.refresh_at)
+            || !*st.recovered.borrow()
+            || st
+                .competition_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            continue;
+        }
+        let result = match readers.get(&st).await {
+            Ok((journal, identity)) => fold.step(&st, journal, identity).await,
+            Err(why) => Err(why),
+        };
+        if let Err(why) = result {
+            st.leaderboard.view_mut().rebuilding = true;
+            eprintln!("fbx-exchange: leaderboard refresh failed: {why}");
+            retry_at = (st.mono)().saturating_add(fbx_budget::LEADERBOARD_REFRESH);
+        }
+        tick.reset();
+    }
+}
 
 fn leaderboard_gone() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", "no leaderboard here")
@@ -8948,110 +9216,18 @@ fn leaderboard_open(st: &AppState) -> Result<Option<u64>, ApiError> {
     Ok(band.0.as_ref().map(|(price, _)| price.ticks()))
 }
 
-fn period_query(q: &HashMap<String, String>) -> Result<crate::leaderboard::Period, ApiError> {
+fn period_query(q: &HashMap<String, String>) -> Result<Period, ApiError> {
     let Some(text) = q.get("period") else {
-        return Ok(crate::leaderboard::Period::All);
+        return Ok(Period::All);
     };
-    crate::leaderboard::Period::parse(text).ok_or_else(|| bad_body("period is all, day or week"))
+    Period::parse(text).ok_or_else(|| bad_body("period is all, day or week"))
 }
 
-fn leaderboard_sort(q: &HashMap<String, String>) -> Result<crate::leaderboard::Sort, ApiError> {
+fn leaderboard_sort(q: &HashMap<String, String>) -> Result<Sort, ApiError> {
     let Some(text) = q.get("sort") else {
-        return Ok(crate::leaderboard::Sort::Return);
+        return Ok(Sort::Return);
     };
-    crate::leaderboard::Sort::parse(text).ok_or_else(|| bad_body("sort is return or risk"))
-}
-
-async fn leaderboard_fold(st: &AppState) -> Result<(), ApiError> {
-    let mut cache = st.leaderboard.lock().await;
-    let fresh = cache
-        .refreshed
-        .is_some_and(|at| at.elapsed() < crate::leaderboard::REFRESH);
-    if fresh {
-        return Ok(());
-    }
-    let links = st.bounded(STORE, st.keys.competition_links()).await?;
-    if cache.board.links() != &links {
-        cache.board = crate::leaderboard::Board::with_rules(cache.rules);
-        cache.board.set_links(links);
-        cache.cursor = 0;
-        cache.refreshed = None;
-    }
-    let kinds: Vec<String> = crate::leaderboard::KINDS
-        .iter()
-        .map(|kind| (*kind).to_owned())
-        .collect();
-    let upper = i64::try_from(st.public_cap_seq()).unwrap_or(i64::MAX);
-    let unavailable = || ApiError::unavailable("the journal is unavailable");
-    loop {
-        let after = i64::try_from(cache.cursor).unwrap_or(i64::MAX);
-        if after >= upper {
-            break;
-        }
-        let rows = st
-            .bounded(
-                "the journal is unavailable",
-                st.journal.query(
-                    LEADERBOARD_SQL,
-                    &[&kinds, &after, &upper, &crate::leaderboard::PAGE],
-                ),
-            )
-            .await?;
-        for row in &rows {
-            let seq = u64::try_from(row.get::<_, i64>(0)).map_err(|_e| unavailable())?;
-            let line: String = row.get(1);
-            let record: Value = serde_json::from_str(&line).map_err(|_e| unavailable())?;
-            cache.board.fold(&record).map_err(|_e| unavailable())?;
-            cache.cursor = seq;
-        }
-        let full = i64::try_from(rows.len()).is_ok_and(|n| n >= crate::leaderboard::PAGE);
-        if !full {
-            cache.cursor = u64::try_from(upper).unwrap_or(cache.cursor);
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    if cache.salt.is_empty() {
-        cache.salt = st.bounded(STORE, st.keys.leaderboard_salt()).await?;
-    }
-    cache.refreshed = Some(std::time::Instant::now());
-    Ok(())
-}
-
-type Standings = (
-    Vec<crate::leaderboard::Row>,
-    Vec<u8>,
-    HashMap<String, crate::leaderboard::Profile>,
-    Option<u64>,
-);
-
-async fn leaderboard_read(
-    st: &AppState,
-    period: crate::leaderboard::Period,
-) -> Result<Standings, ApiError> {
-    if st
-        .competition_pending
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return Err(ApiError::unavailable(
-            "the identity service is loading the competition",
-        ));
-    }
-    let reference = leaderboard_open(st)?;
-    leaderboard_fold(st).await?;
-    let (now, _fault) = (st.band.wall)();
-    let now = i64::try_from(now.get()).unwrap_or(i64::MAX);
-    let profiles = st.bounded(STORE, st.keys.leaderboard_profiles()).await?;
-    let (rows, salt, reference) = {
-        let cache = st.leaderboard.lock().await;
-        let reference = reference.or(cache.board.reference());
-        (
-            cache.board.linked_rows(reference, period, now, &profiles),
-            cache.salt.clone(),
-            reference,
-        )
-    };
-    Ok((rows, salt, profiles, reference))
+    Sort::parse(text).ok_or_else(|| bad_body("sort is return or risk"))
 }
 
 async fn leaderboard(
@@ -9060,20 +9236,20 @@ async fn leaderboard(
     headers: HeaderMap,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
-    match leaderboard_answer(&st, &headers, peer.ip(), query).await {
+    match leaderboard_answer(&st, &headers, peer.ip(), query) {
         Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
         Err(e) => public_no_store(st.error(e)),
     }
 }
 
-async fn leaderboard_answer(
+fn leaderboard_answer(
     st: &AppState,
     headers: &HeaderMap,
     ip: IpAddr,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Result<Value, ApiError> {
-    st.gate()?;
     public_limit(st, headers, ip)?;
+    leaderboard_open(st)?;
     let Ok(Query(q)) = query else {
         return Err(bad_body("invalid query"));
     };
@@ -9084,18 +9260,27 @@ async fn leaderboard_answer(
             .unwrap_or(crate::leaderboard::MAX_LIMIT)
             .clamp(1, crate::leaderboard::MAX_LIMIT)
     });
-    let (rows, salt, profiles, reference) = leaderboard_read(st, period).await?;
-    let mut board = crate::leaderboard::render(&rows, &profiles, &salt, period, sort, limit);
+    let view = st.leaderboard.view();
+    let mut board = crate::leaderboard::render(
+        view.rows(period),
+        &view.profiles,
+        &view.salt,
+        period,
+        sort,
+        limit,
+    );
     if let Value::Object(map) = &mut board {
         map.extend([
             (
                 "reference".to_owned(),
-                reference.map_or(Value::Null, |ticks| json!(decimal(u128::from(ticks), 2))),
+                view.reference
+                    .map_or(Value::Null, |ticks| json!(decimal(u128::from(ticks), 2))),
             ),
             (
                 "watermark".to_owned(),
-                position_json(st.acknowledged(), &st.generation),
+                position_json(view.watermark, &st.generation),
             ),
+            ("warming".to_owned(), json!(view.warming())),
             ("generation".to_owned(), json!(st.generation)),
         ]);
     }
@@ -9130,30 +9315,36 @@ async fn leaderboard_me_answer(
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Result<Value, ApiError> {
     st.gate()?;
+    leaderboard_open(st)?;
     let Ok(Query(q)) = query else {
         return Err(bad_body("invalid query"));
     };
     let period = period_query(&q)?;
     let sort = leaderboard_sort(&q)?;
-    let (rows, salt, profiles, _reference) = leaderboard_read(st, period).await?;
-    let mut me = crate::leaderboard::standing(
-        &rows,
-        &profiles,
-        &salt,
-        period,
-        sort,
-        &format!("{:032x}", account.get()),
-    );
     let changeable = st
         .bounded(STORE, st.keys.leaderboard_changeable_at(account.get()))
         .await?;
+    let view = st.leaderboard.view();
+    let id = format!("{:032x}", account.get());
+    let mut me = crate::leaderboard::standing(
+        view.rows(period),
+        &view.profiles,
+        &view.salt,
+        period,
+        sort,
+        &id,
+    );
     if let Value::Object(map) = &mut me {
+        if view.salt.is_empty() && view.profiles.get(&id).is_none_or(|p| p.name.is_none()) {
+            map.insert("name".to_owned(), Value::Null);
+        }
         map.extend([
             ("name_changeable_at".to_owned(), json!(changeable)),
             (
                 "watermark".to_owned(),
-                position_json(st.acknowledged(), &st.generation),
+                position_json(view.watermark, &st.generation),
             ),
+            ("warming".to_owned(), json!(view.warming())),
             ("generation".to_owned(), json!(st.generation)),
         ]);
     }
@@ -9223,6 +9414,10 @@ async fn leaderboard_profile_answer(
             fault.words(),
         ));
     }
+    let _update =
+        tokio::time::timeout(st.config.lookup_bound, st.leaderboard.profile_update.lock())
+            .await
+            .map_err(|_e| ApiError::unavailable(STORE))?;
     let set = tokio::time::timeout(
         st.config.lookup_bound,
         st.keys
@@ -9249,11 +9444,25 @@ async fn leaderboard_profile_answer(
         Err(crate::leaderboard::Refusal::Store(_)) => return Err(ApiError::unavailable(STORE)),
     }
     let id = format!("{:032x}", account.get());
+    {
+        let mut view = st.leaderboard.view_mut();
+        let profile = view.profiles.entry(id.clone()).or_default();
+        if let Some(name) = name {
+            profile.name = Some(name);
+        }
+        if let Some(hidden) = hidden {
+            profile.hidden = hidden;
+        }
+    }
     let profile = st
         .bounded(STORE, st.keys.leaderboard_profiles())
         .await?
         .remove(&id)
         .unwrap_or_default();
+    st.leaderboard
+        .view_mut()
+        .profiles
+        .insert(id.clone(), profile.clone());
     let changeable = st
         .bounded(STORE, st.keys.leaderboard_changeable_at(account.get()))
         .await?;
