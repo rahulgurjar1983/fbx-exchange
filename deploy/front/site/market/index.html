@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Market - FbatchEx</title>
+<meta name="description" content="Recent trades, the top of the book and candles on the FbatchEx test-money exchange.">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="sitetop">
+<header>
+<a class="brand-link" href="/">FbatchEx</a>
+<span class="pill-test">test money</span>
+</header>
+<main class="plain mk">
+<h2>Market</h2>
+<p class="hint">BTC/USDT with test money. Prices are in USDT, sizes in BTC. These tables read the public routes and need no sign-in.</p>
+<p role="status" id="mk-status">Loading the market.</p>
+<section>
+<h3 id="mk-trades-title">Recent trades</h3>
+<div class="lb-wrap"><table id="mk-trades" aria-labelledby="mk-trades-title"><thead><tr><th scope="col">Time (UTC)</th><th scope="col">Price</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+</section>
+<section>
+<h3 id="mk-book-title">Top of the book</h3>
+<div class="lb-wrap"><table id="mk-book" aria-labelledby="mk-book-title"><thead><tr><th scope="col">Side</th><th scope="col">Price</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+</section>
+<section>
+<h3 id="mk-candles-title">Candles</h3>
+<p class="hint">One hour each.</p>
+<div class="lb-wrap"><table id="mk-candles" aria-labelledby="mk-candles-title"><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+</section>
+<noscript><p>This page needs JavaScript. The same numbers are at <a class="touch" href="/v1/trades">/v1/trades</a>, <a class="touch" href="/v1/book">/v1/book</a> and <a class="touch" href="/v1/candles">/v1/candles</a>.</p></noscript>
+<p><a class="touch" href="/">Back to the exchange</a></p>
+</main>
+<div class="sitebar">
+<nav class="sitenav" aria-label="Site">
+<a href="/">Trade</a>
+<a href="/leaderboard/">Leaderboard</a>
+<a href="/market/" aria-current="page">Market</a>
+<a href="/#history">History</a>
+<a href="/docs/">API and agents</a>
+<a href="/terms/">Help</a>
+</nav>
+<details class="sitemenu">
+<summary>Menu</summary>
+<nav aria-label="Site menu">
+<a href="/">Trade</a>
+<a href="/leaderboard/">Leaderboard</a>
+<a href="/market/" aria-current="page">Market</a>
+<a href="/#history">History</a>
+<a href="/docs/">API and agents</a>
+<a href="/terms/">Help</a>
+<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
+<a href="/docs/quickstart/">Python quickstart</a>
+<a href="/openapi.json">OpenAPI description</a>
+<a href="/api-index.json">API index</a>
+<a href="/llms.txt">Summary for AI agents</a>
+<a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
+</nav>
+</details>
+</div>
+<script src="/market/market.js"></script>
+</body>
+</html>

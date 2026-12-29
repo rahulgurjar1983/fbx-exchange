@@ -61,8 +61,26 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 `POST /v1/feedback` (no key) with `{"message":"...","may_reply":false,"view":"docs"}`, or Send feedback on the page. Do not put secrets in it. Feedback is deleted 90 days after you send it.
 
+## Route groups
+
+- **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
+- **Trading**: `POST /v1/orders`, `DELETE /v1/orders`, `PATCH` and `DELETE /v1/orders/{id}`, `GET /v1/orders/open`, `GET /v1/orders/history` and `GET /v1/fills`. Needs a trade or read key.
+- **Account**: `GET /v1/balance`, `GET /v1/history`, `POST /v1/faucet`, `GET` and `POST /v1/leaderboard/me`, `POST /v1/feedback` and `POST /v1/page-error`.
+- **Keys and session**: `GET /v1/session` and `/v1/keys`; keys are made on the page, in Account.
+- **Health**: `GET /v1/status`, `GET /v1/live` and `GET /v1/backup-position`.
+- **Funds (not offered)**: `/v1/rails`, `/v1/deposit-address`, `/v1/deposits` and `/v1/withdrawals`. Not available to pilot testers.
+
+[/api-index.json](/api-index.json) lists these groups with their paths as JSON.
+
+## MCP server
+
+Run `uvx fbatchex-mcp`. Tools: get_market, get_live, get_leaderboard, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
+
 ## API
 
+- [API index](/api-index.json): every route group with its paths, and the links below, as JSON
+- [Market page](/market/): recent trades, the top of the book and candles
+- [Leaderboard](/leaderboard/): profit and loss on test money, no prizes
 - [OpenAPI 3.1 description](/openapi.json): every public route with its fields, signing, scope and refusal codes
 - [Documentation](/docs/): the same facts for people, with one worked example
 - [Python quickstart](/docs/quickstart/): from sign-up to a first order, with nothing to install

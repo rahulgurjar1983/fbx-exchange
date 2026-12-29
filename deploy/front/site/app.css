@@ -1656,6 +1656,31 @@ body:has(.sitebar) > header {
   color: var(--color-text);
 }
 
+.brand-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--size-target);
+  font-weight: var(--weight-bold);
+  color: var(--color-text);
+  text-decoration: none;
+}
+
+.whatsnew {
+  margin: 0;
+  padding: var(--space-1) var(--space-4);
+  overflow: hidden;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--color-surface-2);
+}
+
+.whatsnew[hidden],
+body:has(.trading) .whatsnew {
+  display: none;
+}
+
 .sitemenu-group {
   padding: var(--space-3) var(--space-3) var(--space-1);
   font-size: var(--text-xs);
@@ -1663,15 +1688,15 @@ body:has(.sitebar) > header {
 }
 
 @media (min-width: 64rem) {
-  body:not(:has(.trading)) > header {
+  body.sitetop:not(:has(.trading)) > header {
     padding-right: var(--space-4);
   }
 
-  body:not(:has(.trading)) .sitenav {
+  body.sitetop:not(:has(.trading)) .sitenav {
     display: flex;
   }
 
-  body:not(:has(.trading)) .sitemenu {
+  body.sitetop:not(:has(.trading)) .sitemenu {
     display: none;
   }
 }
@@ -1830,8 +1855,10 @@ p.line {
 .lb-group button { min-height: 44px; min-width: 44px; }
 .lb-group button[aria-pressed="true"] { font-weight: 700; text-decoration: underline; }
 .lb-wrap { overflow-x: auto; max-width: 100%; }
-.lb table { border-collapse: collapse; width: 100%; }
-.lb th, .lb td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
+.lb table,
+.mk table { border-collapse: collapse; width: 100%; }
+.lb th, .lb td,
+.mk th, .mk td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
 .lb-own { font-weight: 700; background: var(--color-surface-2); color: var(--color-text); }
 .lb input[type="text"] { min-height: 44px; max-width: 100%; }
 .lb form button { min-height: 44px; min-width: 44px; }

@@ -1,0 +1,82 @@
+{
+  "name": "FbatchEx API index",
+  "about": "A test-money exchange for BTC/USDT. Every route group, one line each; the full description is openapi.json.",
+  "links": {
+    "page": "/",
+    "docs": "/docs/",
+    "quickstart": "/docs/quickstart/",
+    "openapi": "/openapi.json",
+    "llms": "/llms.txt",
+    "market": "/market/",
+    "leaderboard": "/leaderboard/",
+    "mcp": "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"
+  },
+  "mcp_start": "uvx fbatchex-mcp",
+  "groups": [
+    {
+      "name": "Market",
+      "about": "Public reads: the market, trades, candles, the book and the leaderboard. No key needed.",
+      "paths": [
+        "/v1/book",
+        "/v1/candles",
+        "/v1/leaderboard",
+        "/v1/markets",
+        "/v1/trades"
+      ]
+    },
+    {
+      "name": "Trading",
+      "about": "Place, change and cancel orders, and read your open orders, fills and order history.",
+      "paths": [
+        "/v1/fills",
+        "/v1/orders",
+        "/v1/orders/history",
+        "/v1/orders/open",
+        "/v1/orders/{id}"
+      ]
+    },
+    {
+      "name": "Account",
+      "about": "Your balance, history, test money, leaderboard name, feedback and page-error reports.",
+      "paths": [
+        "/v1/balance",
+        "/v1/faucet",
+        "/v1/feedback",
+        "/v1/history",
+        "/v1/leaderboard/me",
+        "/v1/page-error"
+      ]
+    },
+    {
+      "name": "Keys and session",
+      "about": "Make, change and revoke API keys, and read the signed-in session.",
+      "paths": [
+        "/v1/keys",
+        "/v1/keys/{id}",
+        "/v1/keys/{id}/addresses",
+        "/v1/keys/{id}/confirm",
+        "/v1/session"
+      ]
+    },
+    {
+      "name": "Health",
+      "about": "Whether the exchange is serving, and the newest verified backup.",
+      "paths": [
+        "/v1/backup-position",
+        "/v1/live",
+        "/v1/status"
+      ]
+    },
+    {
+      "name": "Funds (not offered)",
+      "about": "Deposits and withdrawals. Not available to pilot testers.",
+      "paths": [
+        "/v1/deposit-address",
+        "/v1/deposits",
+        "/v1/rails",
+        "/v1/withdrawals",
+        "/v1/withdrawals/{id}"
+      ]
+    }
+  ]
+}
