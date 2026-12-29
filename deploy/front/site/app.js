@@ -1569,7 +1569,7 @@
     } else {
       const sign = d.pnl.startsWith("-") ? "" : "+";
       const place = Number.isInteger(d.rank) ? `Leaderboard rank ${d.rank}` : "Not ranked yet";
-      line.replaceChildren(`${place}, profit and loss ${sign}${d.pnl.replace(/(\.\d\d)\d*$/, "$1")} USDT. `, el("a", { href: "/leaderboard/", text: "Leaderboard" }));
+      line.replaceChildren(`${place}, profit and loss ${sign}${d.pnl.replace(/(\.\d\d)\d*$/, "$1")} USDT. `, el("a", { class: "touch", href: "/leaderboard/", text: "Leaderboard" }));
       line.hidden = false;
     }
     rankTimer = setTimeout(readRank, 60000);
