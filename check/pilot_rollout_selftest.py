@@ -7225,6 +7225,24 @@ def a_stop_at_or_after_the_play_keeps_the_lock(rig):
     check("G.20", "a_stop_at_or_after_the_play_keeps_the_lock", problems)
 
 
+def a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock(rig):
+    problems = []
+    r = lock_rig(rig, "failed-automatic-smoke")
+    r.env["FBX_PILOT_RELEASE"] = FROM_SHA
+    (r.fake / "smoke-rc").write_text("1\n")
+    rc, out, err = r.go()
+    events = r.steps()
+    if rc != 1 or ("W8", "end", 0) not in events or ("U9", "end", 1) not in events or r.began("r", "U10"):
+        problems.append(f"the automatic rollout should pass W8 and stop at the failing smoke: exit {rc}, steps {events[-4:]} {(out + err)[-300:]}")
+    if held_by(r) is not None or r.hostscript_args("lock")[-1:] != ["drop rollout-r"] or ("all", "live-closed", None) not in events:
+        problems.append(f"failed U9 should close the rollout and drop its own lock after W8 passed: lock owner {held_by(r)}, steps {events[-3:]}")
+    for step in ("all", "U9", "U12"):
+        rc, out, err = r.go(step=step)
+        if rc == 0 or "start a new rollout id" not in err or r.ssh_names():
+            problems.append(f"{step} should refuse the closed rollout id before calling the host: exit {rc}, host calls {r.ssh_names()}")
+    check("G.24", "a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock", problems)
+
+
 def older_page_on_host(r):
     r.git("checkout", "-q", "-b", "side")
     (r.root / "side").write_text("x\n")
@@ -7685,7 +7703,8 @@ def main():
                 roll_holds_its_own_lock_at_every_step_that_changes_the_host, roll_input_names_the_page_env_task_exactly_when_the_host_has_a_page_release,
                 roll_u1_refusal_takes_no_lock, page_release_keeps_the_lock_when_its_rollback_does_not_prove, page_release_interrupted,
                 a_stop_before_the_play_releases_the_rollouts_own_lock, a_stop_before_the_play_never_releases_another_rollouts_lock,
-                a_stop_at_or_after_the_play_keeps_the_lock, a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
+                a_stop_at_or_after_the_play_keeps_the_lock, a_failed_automatic_smoke_closes_the_rollout_and_drops_its_lock,
+                a_u1_stop_on_a_host_unlike_its_records_is_a_halt_not_a_decline,
                 a_kill_during_the_decline_leaves_an_id_that_cannot_resume, a_stale_c2_in_a_declined_all_says_to_start_a_new_rollout_id)
     for test in serial:
         run_one(test)
