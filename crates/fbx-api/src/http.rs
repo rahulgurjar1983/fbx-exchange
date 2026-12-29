@@ -2201,6 +2201,10 @@ impl App {
     /// # Panics
     ///
     /// As [`Self::start`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds every part of the app state in one place"
+    )]
     pub async fn start_with_recovery<C, F>(
         writer: Writer,
         clock: Arc<C>,
@@ -5265,7 +5269,7 @@ impl AppState {
     }
 
     fn public_cap_seq(&self) -> u64 {
-        let acknowledged = self.acknowledged().map_or(0, |position| position.seq());
+        let acknowledged = self.acknowledged().map_or(0, Position::seq);
         let waiting = self
             .unconfirmed
             .borrow()
@@ -8192,7 +8196,7 @@ async fn book(
     headers: HeaderMap,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
-    match book_answer(&st, &headers, peer.ip(), query).await {
+    match book_answer(&st, &headers, peer.ip(), query) {
         Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
         Err(e) => public_no_store(st.error(e)),
     }
@@ -8202,7 +8206,15 @@ fn book_level(price: u64, size: u128) -> Value {
     json!({"price": price, "size": size.to_string()})
 }
 
-async fn book_answer(
+fn resting_order_json(order: &fbx_server::RestingOrder) -> Value {
+    json!({
+        "price": order.price.ticks(),
+        "size": order.lots.get().to_string(),
+        "batch": order.batch,
+    })
+}
+
+fn book_answer(
     st: &AppState,
     headers: &HeaderMap,
     ip: IpAddr,
@@ -8242,19 +8254,12 @@ async fn book_answer(
             )
         });
         asks.sort_by_key(|order| (order.price.ticks(), order.batch, order.lots.get()));
-        let order_json = |order: &fbx_server::RestingOrder| -> Value {
-            json!({
-                "price": order.price.ticks(),
-                "size": order.lots.get().to_string(),
-                "batch": order.batch,
-            })
-        };
         (
             bids.into_iter()
-                .map(|order| order_json(order))
+                .map(resting_order_json)
                 .collect::<Vec<_>>(),
             asks.into_iter()
-                .map(|order| order_json(order))
+                .map(resting_order_json)
                 .collect::<Vec<_>>(),
         )
     } else {
@@ -8327,7 +8332,7 @@ async fn fills_answer(
 ) -> Result<Value, ApiError> {
     st.gate()?;
     let (limit, before) = page_params(q)?;
-    let cap = st.acknowledged().map_or(0, |position| position.seq());
+    let cap = st.acknowledged().map_or(0, Position::seq);
     let empty = || {
         Ok(json!({
             "fills": [],
@@ -8410,7 +8415,7 @@ async fn orders_history_page(
 ) -> Result<Value, ApiError> {
     st.gate()?;
     let (limit, before) = page_params(q)?;
-    let cap = st.acknowledged().map_or(0, |position| position.seq());
+    let cap = st.acknowledged().map_or(0, Position::seq);
     let empty = || {
         Ok(json!({
             "entries": [],
