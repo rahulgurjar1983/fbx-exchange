@@ -21,7 +21,7 @@ fn a_deposit_increases_principal_and_its_removal_unwinds_the_original_valuation(
         &mut board,
         start,
         "order_accepted",
-        json!({"reference":10000000}),
+        json!({"reference":10_000_000}),
     );
     fold(
         &mut board,
@@ -36,16 +36,16 @@ fn a_deposit_increases_principal_and_its_removal_unwinds_the_original_valuation(
         json!({"asset":"BTC","available":"10000","reserved":"0","held":"0"}),
     );
     let rows = board.rows(
-        Some(12000000),
+        Some(12_000_000),
         Period::All,
         parse_time(deposit).expect("time"),
     );
-    assert_eq!((rows[0].claimed, rows[0].pnl), (10000000, 2000000));
+    assert_eq!((rows[0].claimed, rows[0].pnl), (10_000_000, 2_000_000));
     fold(
         &mut board,
         remove,
         "order_accepted",
-        json!({"reference":12000000}),
+        json!({"reference":12_000_000}),
     );
     fold(
         &mut board,
@@ -60,7 +60,7 @@ fn a_deposit_increases_principal_and_its_removal_unwinds_the_original_valuation(
         json!({"asset":"BTC","available":"0","reserved":"0","held":"0"}),
     );
     let rows = board.rows(
-        Some(12000000),
+        Some(12_000_000),
         Period::All,
         parse_time(remove).expect("time"),
     );
