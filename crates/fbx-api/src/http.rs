@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{
-    Arc, Mutex, Once, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -2772,7 +2770,7 @@ impl App {
             post(page_error).layer(axum::middleware::map_response(uncached_response)),
         );
         let routes = if self.state.config.faucet {
-            self.state.leaderboard.worker.call_once(|| {
+            self.state.leaderboard.worker.get_or_init(|| {
                 tokio::spawn(leaderboard_worker(Arc::clone(&self.state)));
             });
             routes
@@ -8944,7 +8942,7 @@ const LEADERBOARD_SQL: &str = "SELECT seq, line FROM journal WHERE kind = ANY($1
 #[derive(Default)]
 struct Leaderboard {
     settings: OnceLock<LeaderboardSettings>,
-    worker: Once,
+    worker: OnceLock<()>,
     view: RwLock<LeaderboardView>,
     profile_update: tokio::sync::Mutex<()>,
 }
