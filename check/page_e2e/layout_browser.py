@@ -1399,14 +1399,15 @@ def front_door(run):
         b.fail(f"{len(failed)} front door checks failed: {failed}")
 
 
-SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Market", "/docs/#routes"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
-SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
+SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Market", "/market/"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
+SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
     "the Trade, Orders, History, Funds and Account views": ["/", "/#history"],
     "the Leaderboard page": ["/leaderboard/"],
-    "public market data (trades, candles, book)": ["/docs/#routes"],
+    "public market data (trades, candles, book)": ["/market/"],
+    "the API index": ["/api-index.json"],
     "the API docs": ["/docs/"],
     "the Python quickstart": ["/docs/quickstart/"],
     "the API description": ["/openapi.json"],
@@ -1488,6 +1489,74 @@ def site_features_reached(page):
         b.fail(f"DN2 a_feature_without_a_way_to_reach_it_fails: openapi.json tags are {sorted(tags)}, the inventory lists {sorted(SITE_TAGS)}; list the new group in specs/001zk-page-discover.md and SITE_TAGS")
 
 
+SITE_PAGES = [("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False), ("/leaderboard/", "Leaderboard", True),
+              ("/terms/", "Help", True), ("/market/", "Market", True)]
+
+
+def site_on_other_pages(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    want = SITE_PRIMARY + SITE_API
+    for path, current, inline in SITE_PAGES:
+        for size in (NARROW, PHONE, DESKTOP):
+            page.set_viewport_size(size)
+            page.goto(path)
+            use_inline = inline and size["width"] >= 1024
+            if use_inline:
+                nav = page.get_by_role("navigation", name="Site", exact=True)
+            else:
+                page.locator("details.sitemenu summary").click()
+                nav = page.get_by_role("navigation", name="Site menu", exact=True)
+            expect(nav).to_be_visible()
+            links = nav.get_by_role("link")
+            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
+            wanted = SITE_PRIMARY if use_inline else want
+            marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
+            sideways = page.evaluate(NO_SIDEWAYS)
+            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            if seen != wanted or marked != [current] or sideways > 0 or small:
+                b.fail(f"DN5 every_page_has_the_site_navigation: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
+    run.close(ctx)
+    b.passed("DN5 every_page_has_the_site_navigation: the API docs, the quickstart, the Leaderboard, the terms and the Market page each carry the same Site navigation, with their own entry marked current, at 320, 390 and 1280 wide, with 44 px targets and no sideways scroll")
+
+
+def market_page(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    page.goto("/market/")
+    trades = page.request.get("/v1/trades?limit=10").json()["trades"]
+    for name in ("Recent trades", "Top of the book", "Candles"):
+        expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+    expect(page.locator("#mk-status")).to_contain_text("Updated")
+    rows = page.locator("#mk-trades tbody tr")
+    expect(rows).to_have_count(max(len(trades), 1))
+    expect(page.locator("#mk-book tbody tr")).not_to_have_count(0)
+    expect(page.locator("#mk-candles tbody tr")).not_to_have_count(0)
+    for size in (NARROW, PHONE):
+        page.set_viewport_size(size)
+        if b.sideways(page) > 0:
+            b.fail(f"DN6 the_market_page_shows_trades_book_and_candles: scrolls sideways at {size['width']} px")
+    run.close(ctx)
+    b.passed("DN6 the_market_page_shows_trades_book_and_candles: /market/ shows a table of recent trades with one row per trade /v1/trades serves, the top of the book and the candles, says Updated, and does not scroll sideways at 320 or 390 px")
+
+
+def whats_new(run):
+    news = run.context(viewport=PHONE)
+    ctx, page = news
+    text = page.request.get("/whatsnew.js").text()
+    first = json.loads(re.search(r"window\.fbxNews\s*=\s*(\[.*\])", text, re.S).group(1))[0]["text"]
+    page.goto("/")
+    line = page.locator("#whatsnew")
+    expect(line).to_contain_text(first)
+    box = line.bounding_box()
+    if box["y"] + box["height"] > PHONE["height"]:
+        b.fail(f"DN7 whats_new_shows_on_the_first_screen: the line ends at y {box['y'] + box['height']:.0f}, below the {PHONE['height']} px screen")
+    index = page.request.get("/api-index.json")
+    if index.status != 200 or "json" not in index.headers.get("content-type", ""):
+        b.fail(f"DN8 the_api_index_is_served: /api-index.json answered {index.status} {index.headers.get('content-type')}")
+    run.close(ctx)
+    b.passed("DN7 whats_new_shows_on_the_first_screen: the first line of whatsnew.js shows under the top bar on a 390x844 phone, inside the first screen")
+    b.passed("DN8 the_api_index_is_served: /api-index.json answers 200 as JSON")
+
+
 def site_navigation(run, page):
     ctx, out = run.context(viewport=DESKTOP)
     out.goto("/")
@@ -1497,6 +1566,7 @@ def site_navigation(run, page):
     run.close(ctx)
     b.passed("DN1 the_site_navigation_is_on_the_signed_out_page: Trade, Leaderboard, Market, History, API and agents and Help show at 320, 390, 820 and 1280 wide, inline at 1280 and in the Menu panel below 1024, each target at least 44 px, one marked current, no sideways scroll")
     b.show(page, "Trade")
+    expect(page.locator("#whatsnew")).to_be_hidden()
     for size in (NARROW, PHONE, TABLET, DESKTOP):
         site_nav_at(page, size, "signed in")
     b.show(page, "History")
@@ -1508,6 +1578,9 @@ def site_navigation(run, page):
     b.passed("DN1 the_site_navigation_is_on_the_signed_in_page: the same links sit in the Menu panel at 320, 390, 820 and 1280 wide, the History view marks History current, and the trade view keeps its own view bar")
     site_nav_keyboard(page)
     b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
+    site_on_other_pages(run)
+    market_page(run)
+    whats_new(run)
     site_features_reached(page)
     b.passed("DN2 a_feature_without_a_way_to_reach_it_fails: every view in app.js, every openapi.json group and every page in the inventory is reached from the navigation, and each navigation link answers 200")
     page.set_viewport_size(DESKTOP)

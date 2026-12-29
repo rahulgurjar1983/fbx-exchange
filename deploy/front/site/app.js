@@ -1695,6 +1695,12 @@
     barEnd.append(el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
     window.addEventListener("hashchange", applyView);
     for (const a of document.querySelectorAll("a[data-to]")) a.href = a.dataset.to;
+    const news = document.getElementById("whatsnew");
+    const latest = Array.isArray(window.fbxNews) ? window.fbxNews[0] : null;
+    if (news && latest && typeof latest.text === "string") {
+      news.textContent = latest.text;
+      news.hidden = false;
+    }
     const menu = document.getElementById("sitemenu");
     document.addEventListener("click", (e) => {
       const link = e.target.closest("[data-site]");
