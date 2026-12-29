@@ -155,7 +155,8 @@ class Caddy:
             fail(f"deploy/front/Caddyfile no longer names {UPSTREAM} twice and '{SITE}' once")
         self.port = free_port()
         config = workdir / f"Caddyfile-{self.port}"
-        config.write_text(text.replace(SITE, f"http://127.0.0.1:{self.port} {{").replace(UPSTREAM, upstream))
+        config.write_text(text.replace(SITE, f"http://127.0.0.1:{self.port} {{").replace(UPSTREAM, upstream)
+                          .replace("/srv/site", f'"{FRONT.parent / "site"}"'))
         self.process = subprocess.Popen([str(binary), "run", "--config", str(config), "--adapter", "caddyfile"],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 30
@@ -169,10 +170,10 @@ class Caddy:
                 time.sleep(0.1)
         fail("caddy never listened")
 
-    def ask(self, method, path):
+    def ask(self, method, path, **headers):
         body = ORDER if method == "POST" else None
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body, method=method,
-                                         headers={"content-type": "application/json"})
+                                         headers={"content-type": "application/json", **headers})
         try:
             with urllib.request.urlopen(request, timeout=30) as r:
                 return r.status, dict(r.headers), r.read()
@@ -198,6 +199,47 @@ def lost(answer, wait, what):
         fail(f"{what}: Content-Type {headers.get('Content-Type')!r}")
 
 
+def cors(caddy, upstream):
+    origin = "https://reader.example.test"
+    public = ("/v1/markets", "/v1/live", "/v1/status", "/openapi.json", "/llms.txt",
+              "/docs", "/docs/", "/docs/quickstart/", "/docs/docs.css")
+
+    def ask(method, path, requested_method=None):
+        headers = {"Origin": origin}
+        if requested_method:
+            headers.update({"Access-Control-Request-Method": requested_method,
+                            "Access-Control-Request-Headers": "content-type"})
+        status, headers, body = caddy.ask(method, path, **headers)
+        return status, {k.lower(): v for k, v in headers.items() if k.lower().startswith("access-control-")}, body
+
+    for method, path in [("GET", path) for path in public] + [("HEAD", "/v1/markets")]:
+        status, headers, _ = ask(method, path)
+        if status != 200 or headers != {"access-control-allow-origin": "*"}:
+            fail(f"{method} {path} from another origin answered {status} with CORS headers {headers}")
+
+    before = len(upstream.seen)
+    for method, path in [("GET", path) for path in public] + [("HEAD", "/v1/markets")]:
+        status, headers, body = ask("OPTIONS", path, method)
+        methods = {method.strip() for method in headers.get("access-control-allow-methods", "").split(",")}
+        allowed = headers.get("access-control-allow-headers", "").lower()
+        if (status != 204 or body or headers.get("access-control-allow-origin") != "*"
+                or methods != {"GET", "HEAD"} or allowed != "content-type" or "access-control-allow-credentials" in headers):
+            fail(f"OPTIONS {path} for {method} answered {status} with CORS headers {headers}")
+    if upstream.seen[before:]:
+        fail(f"public preflights reached the exchange: {upstream.seen[before:]}")
+
+    for method, path, requested in (("GET", "/v1/session", None), ("GET", "/v1/balance", None),
+                                    ("GET", "/auth/sessions/whoami", None), ("POST", "/v1/orders", None),
+                                    ("POST", "/v1/feedback", None), ("POST", "/v1/markets", None),
+                                    ("OPTIONS", "/v1/session", "GET"), ("OPTIONS", "/v1/orders", "POST"),
+                                    ("OPTIONS", "/v1/markets", "POST")):
+        status, headers, _ = ask(method, path, requested)
+        if headers:
+            fail(f"{method} {path} for {requested or method} answered {status} with CORS headers {headers}")
+    print("PASS: Caddy allows cross-origin public reads and answers their preflights without forwarding them")
+    print("PASS: Caddy leaves account reads, writes and their preflights without CORS headers")
+
+
 def main():
     wait = retry_after_seconds()
     same_proxy_rules()
@@ -206,6 +248,9 @@ def main():
         binary = work / "caddy"
         image = caddy_binary(binary)
         print(f"caddy from {image}")
+        policy = FRONT.parent / "cors.d"
+        if policy.is_dir():
+            shutil.copytree(policy, work / policy.name)
 
         down = Upstream(answer=True)
         caddy = Caddy(binary, work, down.address)
@@ -224,6 +269,7 @@ def main():
             if status != 200 or down.seen != ["GET /v1/markets HTTP/1.1"] or elapsed < 2.4 or elapsed > 9:
                 fail(f"a GET through a dial refused for 2.5 s got {status} after {elapsed:.2f} s and the exchange saw {down.seen}; want 200 after one request and a hold past 2 s")
             print("PASS: Caddy holds and retries a read past 2 s while the exchange restarts, and the exchange sees it once")
+            cors(caddy, down)
         finally:
             caddy.stop()
             down.close()
