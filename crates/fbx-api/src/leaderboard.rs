@@ -2,6 +2,7 @@
 //! records, the ranking rules, the public names, and the small table that keeps the names.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 use std::time::Duration;
 
 use rand::Rng;
@@ -171,7 +172,7 @@ fn worth(sats: i128, ticks: u64) -> i128 {
 }
 
 fn hour_of(time: i64) -> i64 {
-    time.div_euclid(HOUR) * HOUR
+    time.div_euclid(HOUR).saturating_mul(HOUR)
 }
 
 impl Entry {
@@ -187,7 +188,7 @@ impl Entry {
         self.drawdown = self.drawdown.max(self.peak.saturating_sub(pnl));
         self.hours.entry(hour_of(at)).or_default().pnl = Some(pnl);
         while let Some((&oldest, _)) = self.hours.first_key_value() {
-            if oldest >= at - KEEP {
+            if oldest >= at.saturating_sub(KEEP) {
                 break;
             }
             if let Some(gone) = self.hours.remove(&oldest) {
@@ -239,7 +240,10 @@ impl Row {
 
     fn return_bp(&self) -> i128 {
         if self.claimed > 0 {
-            self.pnl.saturating_mul(10_000) / self.claimed
+            self.pnl
+                .saturating_mul(10_000)
+                .checked_div(self.claimed)
+                .unwrap_or(0)
         } else {
             0
         }
@@ -247,7 +251,10 @@ impl Row {
 
     fn risk_milli(&self) -> i128 {
         let floor = (self.claimed / 100).max(FLOOR);
-        self.pnl.saturating_mul(1_000) / self.drawdown.max(floor)
+        self.pnl
+            .saturating_mul(1_000)
+            .checked_div(self.drawdown.max(floor))
+            .unwrap_or(0)
     }
 }
 
@@ -337,12 +344,12 @@ impl Board {
                 let fee = body["fee"].as_u64().ok_or("a fill without a fee")?;
                 let entry = self.accounts.entry(account.to_owned()).or_default();
                 let value = u128::try_from(lots.saturating_mul(i128::from(price))).unwrap_or(0);
-                entry.fills += 1;
+                entry.fills = entry.fills.saturating_add(1);
                 entry.volume = entry.volume.saturating_add(value);
                 entry.fees = entry.fees.saturating_add(u128::from(fee));
                 entry.days.insert(time.div_euclid(DAY));
                 let hour = entry.hours.entry(hour_of(time)).or_default();
-                hour.fills += 1;
+                hour.fills = hour.fills.saturating_add(1);
                 hour.volume = hour.volume.saturating_add(value);
             }
             _ => {}
@@ -412,7 +419,7 @@ impl Board {
     #[must_use]
     pub fn rows(&self, reference: Option<u64>, period: Period, now: i64) -> Vec<Row> {
         let ticks = reference.or(self.reference).unwrap_or(0);
-        let cut = period.span().map(|span| hour_of(now - span));
+        let cut = period.span().map(|span| hour_of(now.saturating_sub(span)));
         self.accounts
             .iter()
             .map(|(account, entry)| {
@@ -428,7 +435,10 @@ impl Board {
                         let (fills, volume) = entry.hours.range(cut..).fold(
                             (0u64, 0u128),
                             |(fills, volume), (_, hour)| {
-                                (fills + hour.fills, volume.saturating_add(hour.volume))
+                                (
+                                    fills.saturating_add(hour.fills),
+                                    volume.saturating_add(hour.volume),
+                                )
                             },
                         );
                         (pnl_all.saturating_sub(start), fills, volume)
@@ -462,11 +472,11 @@ fn micros(value: i128) -> String {
 fn fixed(value: i128, places: u32) -> String {
     let sign = if value < 0 { "-" } else { "" };
     let magnitude = value.unsigned_abs();
-    let scale = 10u128.pow(places);
+    let scale = 10u128.saturating_pow(places).max(1);
     format!(
         "{sign}{}.{:0width$}",
-        magnitude / scale,
-        magnitude % scale,
+        magnitude.checked_div(scale).unwrap_or(0),
+        magnitude.checked_rem(scale).unwrap_or(0),
         width = usize::try_from(places).unwrap_or(0)
     )
 }
@@ -481,7 +491,8 @@ pub fn default_name(salt: &[u8], account: &str) -> String {
     hash.update(salt);
     hash.update(account.as_bytes());
     let digest: [u8; 32] = hash.finalize().into();
-    let code: String = digest.iter().take(3).map(|b| format!("{b:02x}")).collect();
+    let [first, second, third, ..] = digest;
+    let code = hex::encode([first, second, third]);
     format!("{DEFAULT_PREFIX}{code}")
 }
 
@@ -544,9 +555,9 @@ struct Listed<'a> {
     rank: Option<u64>,
 }
 
-fn listing<'a>(
+fn listing<'a, S: BuildHasher>(
     rows: &'a [Row],
-    profiles: &HashMap<String, Profile>,
+    profiles: &HashMap<String, Profile, S>,
     salt: &[u8],
     period: Period,
     sort: Sort,
@@ -589,7 +600,7 @@ fn listing<'a>(
     let mut rank = 0;
     for l in &mut listed {
         if l.reason.is_none() && !l.hidden {
-            rank += 1;
+            rank = rank.saturating_add(1);
             l.rank = Some(rank);
         }
     }
@@ -615,9 +626,9 @@ fn row_json(l: &Listed<'_>) -> Value {
 /// The public board: the ranked rows, the rows listed apart, and the operator's. No account,
 /// key or address is in it.
 #[must_use]
-pub fn render(
+pub fn render<S: BuildHasher>(
     rows: &[Row],
-    profiles: &HashMap<String, Profile>,
+    profiles: &HashMap<String, Profile, S>,
     salt: &[u8],
     period: Period,
     sort: Sort,
@@ -653,9 +664,9 @@ pub fn render(
 
 /// One account's own standing: its name, whether it hides, its rank if it has one.
 #[must_use]
-pub fn standing(
+pub fn standing<S: BuildHasher>(
     rows: &[Row],
-    profiles: &HashMap<String, Profile>,
+    profiles: &HashMap<String, Profile, S>,
     salt: &[u8],
     period: Period,
     sort: Sort,

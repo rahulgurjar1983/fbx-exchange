@@ -1737,6 +1737,6 @@ p.line {
 .lb-wrap { overflow-x: auto; max-width: 100%; }
 .lb table { border-collapse: collapse; width: 100%; }
 .lb th, .lb td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
-.lb-own { font-weight: 700; background: color-mix(in srgb, currentColor 12%, transparent); }
+.lb-own { font-weight: 700; background: var(--color-surface-2); color: var(--color-text); }
 .lb input[type="text"] { min-height: 44px; max-width: 100%; }
 .lb form button { min-height: 44px; min-width: 44px; }
