@@ -28,42 +28,42 @@ fn repeated_two_party_profit_is_removed_but_the_three_party_batch_counts() {
             seq,
             "order_accepted",
             Some(account),
-            json!({"reference":11000000, "side":side}),
+            json!({"reference":11_000_000, "side":side}),
         );
     }
-    fold(6, "seal", None, json!({"reference":10000000}));
+    fold(6, "seal", None, json!({"reference":10_000_000}));
     fold(7, "outcome", None, json!({"batch_seq":6}));
     fold(
         8,
         "fill",
         Some(a),
-        json!({"order":3, "lots":2, "price":12000000, "fee":0}),
+        json!({"order":3, "lots":2, "price":12_000_000, "fee":0}),
     );
     fold(
         9,
         "fill",
         Some(b),
-        json!({"order":4, "lots":2, "price":12000000, "fee":0}),
+        json!({"order":4, "lots":2, "price":12_000_000, "fee":0}),
     );
-    fold(10, "seal", None, json!({"reference":10000000}));
+    fold(10, "seal", None, json!({"reference":10_000_000}));
     fold(11, "outcome", None, json!({"batch_seq":10}));
     fold(
         12,
         "fill",
         Some(a),
-        json!({"order":3, "lots":2, "price":10100000, "fee":0}),
+        json!({"order":3, "lots":2, "price":10_100_000, "fee":0}),
     );
     fold(
         13,
         "fill",
         Some(b),
-        json!({"order":4, "lots":1, "price":10100000, "fee":0}),
+        json!({"order":4, "lots":1, "price":10_100_000, "fee":0}),
     );
     fold(
         14,
         "fill",
         Some(c),
-        json!({"order":5, "lots":1, "price":10100000, "fee":0}),
+        json!({"order":5, "lots":1, "price":10_100_000, "fee":0}),
     );
     fold(
         15,

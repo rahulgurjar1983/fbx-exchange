@@ -2354,6 +2354,7 @@ fn start_line(writer: &Writer) -> String {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "one start-up sequence")]
 async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
