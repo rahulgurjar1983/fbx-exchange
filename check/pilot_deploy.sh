@@ -95,10 +95,11 @@ done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
 bash "$root/check/push_images_selftest.sh"
+bash "$root/check/pilot_running_release_selftest.sh"
 python3 -I "$root/check/github_aws_login_selftest.py"
 python3 -I "$root/check/release_runner_selftest.py"
 python3 -I "$root/check/release_tf_selftest.py"
-shellcheck "$aws/release-runner.sh" "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/release-tf.sh"
+shellcheck "$aws/release-runner.sh" "$aws/github-aws-login.sh" "$aws/pilot-images.sh" "$aws/pilot-running-release.sh" "$aws/release-tf.sh"
 python3 -I "$root/check/postgres_ca_selftest.py"
 python3 -I "$root/check/postgres_ca.py"
 python3 -I - "$root" <<'PY'
