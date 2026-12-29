@@ -23548,9 +23548,10 @@ async fn book_is_as_of_the_last_public_outcome() {
     .await;
     assert_eq!(first["bids"], json!([{"price": 10_100_000, "size": "1"}]), "{first}");
 
-    s.parts.cut.cut();
     place_market_order(&s, &clock, &keys[0], 3, "buy", 10_050_000, 1).await;
     place_market_order(&s, &clock, &keys[1], 4, "sell", 10_050_000, 1).await;
+    archived_to_the_head(&s, &clock).await;
+    s.parts.cut.cut();
     let before = outcomes_and_clears(&admin).await.0;
     let seal2 = to_the_next_minute_seal(&clock, &feed);
     until_outcomes(&admin, "the second clear commits under a cut", before + 1, seal2).await;
