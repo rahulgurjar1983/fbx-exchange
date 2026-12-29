@@ -1612,6 +1612,6 @@ case "$step" in
   U10) extra_args none "$@"; pin_roll "$@"; run u10 "$@" ;;
   F3) extra_args wait "$@"; pin_roll "$@"; run f3 "$@" ;;
   U12) extra_args none "$@"; pin_roll "$@"; run u12 "$@" ;;
-  close) [ "$#" = 0 ] || refuse "close takes no commit or input"; close_after_w8 ;;
+  close) [ "$#" = 0 ] || [ "$#" = 2 ] || refuse "close takes no arguments, or the commit and the input file"; close_after_w8 ;;
   *) echo "$usage" >&2; exit 1 ;;
 esac
