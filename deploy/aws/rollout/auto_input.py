@@ -20,7 +20,7 @@ import migrations_additive
 import tasks
 from ci_release_evidence import page_only
 
-USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live]"
+USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
@@ -517,14 +517,42 @@ def snapshot_value(rev, service):
     return m.group(1) if m else None
 
 
-def images_changed(frm, to):
-    for service, paths in SERVICE_INPUTS.items():
-        if changed(frm, to, *paths) or snapshot_value(frm, service) != snapshot_value(to, service):
+def image_inputs_changed(service, frm, to):
+    return bool(changed(frm, to, *SERVICE_INPUTS[service])) or snapshot_value(frm, service) != snapshot_value(to, service)
+
+
+def image_digest(service, rev):
+    try:
+        r = subprocess.run(["aws", "ecr", "describe-images", "--region", "us-east-1", "--repository-name", f"fbx-{service}",
+                            "--image-ids", f"imageTag={rev}", "--query", "imageDetails[0].imageDigest", "--output", "text"],
+                           capture_output=True, text=True)
+    except OSError as e:
+        fail(f"could not run aws ecr describe-images: {e.strerror}")
+    if r.returncode:
+        if "(ImageNotFoundException)" in r.stderr:
+            return None
+        fail(f"ECR did not answer for fbx-{service} at {rev} (exit {r.returncode}): {' '.join(r.stderr.split())[:300]}")
+    digest = r.stdout.strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        fail(f"ECR did not give a digest for fbx-{service} at {rev}")
+    return digest
+
+
+def registry_images_changed(frm, to, front):
+    for service in SERVICE_INPUTS:
+        before = image_digest(service, frm)
+        after = image_digest(service, to)
+        if after is None:
+            source = front if service == "front" else frm
+            if image_inputs_changed(service, source, to):
+                return True
+            after = before if source == frm else image_digest(service, source)
+        if after is None or after != before:
             return True
     return False
 
 
-def classify(frm, to, page_live=False):
+def classify(frm, to, page_live=False, registry=False, front=None):
     stops = []
     settings_before, settings_after = standing(frm, to, stops)
     old, new = format_lines(frm), format_lines(to)
@@ -544,11 +572,6 @@ def classify(frm, to, page_live=False):
     for problem in problems:
         name = re.search(r"has the task '(.*?)', which", problem)
         stops.append((f"unclassed-task:{slug(name.group(1)) if name else 'unknown'}", problem))
-    host_settings_changed = images_changed(frm, to) or settings_before.get("sign_up") != settings_after.get("sign_up") \
-        or text_of(before, HOST_ENV_TASK) != text_of(after, HOST_ENV_TASK) or text_of(before, PHASE_ENV_TASK) != text_of(after, PHASE_ENV_TASK)
-    roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set())
-    handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
-    expected = [n for n in after if n in roots or n in handlers]
     for name in list(after) + [n for n in before if n not in after]:
         moved = text_of(before, name) != text_of(after, name)
         if name in TASK_STOPS and (name in must or moved):
@@ -573,6 +596,15 @@ def classify(frm, to, page_live=False):
     protected(frm, to, deployed_before, deployed_after, stops)
     settings = settings_change(frm, to, before, after, settings_before, settings_after, deployed_before, deployed_after, stops)
     files = files_change(frm, to, deployed_before, deployed_after, stops)
+    if any(not reviewed(name) for name, _ in stops):
+        return None, stops, False
+    images = (registry_images_changed(frm, to, front or frm) if registry else
+              any(image_inputs_changed(service, frm, to) for service in SERVICE_INPUTS))
+    host_settings_changed = images or settings_before.get("sign_up") != settings_after.get("sign_up") \
+        or text_of(before, HOST_ENV_TASK) != text_of(after, HOST_ENV_TASK) or text_of(before, PHASE_ENV_TASK) != text_of(after, PHASE_ENV_TASK)
+    roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set())
+    handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
+    expected = [n for n in after if n in roots or n in handlers]
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
             "expected_changed_files": files, **settings_after}
     notes = []
@@ -614,14 +646,11 @@ def write(spec, table, to, out):
 
 
 def options(rest):
-    page_live = False
-    while rest:
-        if rest[0] == "--page-live" and not page_live:
-            page_live, rest = True, rest[1:]
-        else:
-            print(USAGE, file=sys.stderr)
-            sys.exit(2)
-    return page_live
+    opts = set(rest)
+    if len(opts) != len(rest) or opts - {"--page-live", "--registry"}:
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    return opts
 
 
 def plan(stops):
@@ -636,7 +665,7 @@ def main():
     if len(args) < 3:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
-    page_live = options(args[3:])
+    opts = options(args[3:])
     args = args[:3]
     frm, to = resolve(args[0]), resolve(args[1])
     if frm == to:
@@ -646,7 +675,12 @@ def main():
         fail(f"{frm} is not an ancestor of {to}; a rollout only moves the pilot forward along main")
     if ancestry.returncode != 0:
         fail(f"git merge-base --is-ancestor {frm} {to} failed: {ancestry.stderr.strip()}")
-    computed, stops, page = classify(frm, to, page_live)
+    front = os.environ.get("FBX_PILOT_FRONT_RELEASE") if "--registry" in opts else None
+    if front:
+        if not re.fullmatch(r"[0-9a-f]{40}", front):
+            fail("FBX_PILOT_FRONT_RELEASE must name a full commit")
+        front = resolve(front)
+    computed, stops, page = classify(frm, to, "--page-live" in opts, "--registry" in opts, front)
     stops = unique(stops)
     blocking = [(name, detail) for name, detail in stops if not reviewed(name)]
     if blocking:
