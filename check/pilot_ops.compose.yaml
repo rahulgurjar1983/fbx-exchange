@@ -1,0 +1,5 @@
+services:
+  exchange:
+    environment:
+      FBX_OPEN_REGISTRATION: "true"
+      FBX_BOOK_OPEN_MAX: "190"

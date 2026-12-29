@@ -1601,6 +1601,29 @@ wants an answer writes an address in the message. How many wait, and since when,
 `~/.local/state/fbx-deploy/feedback-unread.log` on the deploy runner after every run; the owner gets a
 mail when something waits over a day (plan 1zv 7.1).
 
+## Abuse on the pilot: one command
+
+Run these from a checkout on the operator's computer. They need `~/.config/fbx/try-host-ssh` and
+`~/.config/fbx/pilot-exchange-known_hosts`, and no AWS credentials. Nothing is installed on the host:
+the script sends itself over SSH. It prints account ids, never an address.
+
+| Command | What it does |
+|---|---|
+| `deploy/aws/pilot-ops.sh who` | accounts by open orders, their share of the book, orders and fills since 00:00 UTC, faucet claims and live keys; sign-ups, codes and faucet claims today against the limits. Reads only |
+| `deploy/aws/pilot-ops.sh stop <account>` | sets the sign-in inactive, ends its sessions, revokes every key, cancels every open order, in that order. If it fails, run it again |
+| `deploy/aws/pilot-ops.sh start <account>` | lets the person sign in again. Revoked keys and cancelled orders do not come back |
+| `deploy/aws/pilot-ops.sh pause-sign-up` | refuses new sign-ups at once, with no restart, until `resume-sign-up`; it does not end at midnight |
+| `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
+| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx, disk, memory, load |
+
+`stop` does not stop the same person from making another account; for a wave, run `pause-sign-up`
+first. Run `resume-sign-up` before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused.
+The pause fills the `registrations` rows of `daily_count` for today and the next ten years, and the
+page then says "sign-up is paused for today". `stop` works only on the certification host: in
+production `fbx-exchange key` is refused, so it stops after the lock and says so. `health` counts 5xx
+from the front's and Kratos's logs only, because the exchange does not log its answers, and mail that
+bounces after SES took it shows only in SES.
+
 ## Operator keys and signed records (plan 1zq)
 
 The owner makes these himself, on his own devices; no agent, server or repository ever holds the
