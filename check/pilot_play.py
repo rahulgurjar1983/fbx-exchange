@@ -142,7 +142,11 @@ def sh(name, script, check=True, timeout=600):
     return r
 
 
-STUB_HANDLER = {"name": "Restart the stack", "ansible.builtin.debug": {"msg": "the stack would restart here"}}
+def stub_handlers():
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+    return [{"name": h["name"], "ansible.builtin.debug": {"msg": f"{h['name']} here"}} for h in play.get("handlers", [])]
+
+
 COMMON_STAND_IN = ("The fbx user owns the secrets", "Directories")
 
 
@@ -233,7 +237,7 @@ class Host:
                stdin=f"courier:\n  smtp:\n    connection_uri: smtp://AKIACHECK:{password}@email-smtp.us-east-1.amazonaws.com:587/\n")
 
     def play(self, phase, drop=(), **more):
-        return run_play(self.name, harness([STUB_HANDLER]), phase, more, drop)
+        return run_play(self.name, harness(stub_handlers()), phase, more, drop)
 
     def env(self):
         r = sh(self.name, "cat /opt/fbx/host.env", check=False)
@@ -1031,7 +1035,7 @@ def cut_at(host, tasks, k, last, started):
     if looped < 2:
         problems.append(f"{label}: main's unit on the upgraded host restarted itself {looped} times in 3 s, so the cut proves nothing")
     sh(host.name, ": > /var/log/docker.calls")
-    rc, out = run_play(host.name, harness_of(tasks[:k], [STUB_HANDLER]), "certification", {})
+    rc, out = run_play(host.name, harness_of(tasks[:k], stub_handlers()), "certification", {})
     if rc != 0:
         problems.append(f"{label}: the play up to the cut exited {rc}: {out[-500:]}")
     own, stalled = own_restarts(host)
@@ -1180,7 +1184,7 @@ def replaced_terms_mid_play(run, image):
         docker("exec", "-i", host.name, "bash", "-c", "cat > /tmp/checked-terms.json", stdin=text)
         inject = {"name": "The operator replaces the build machine's terms mid-play",
                   "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
-        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
+        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], stub_handlers()), "certification", {})
         if rc == 0 or said not in out:
             problems.append(f"{label}: the play exited {rc} without {said!r} although the build machine's terms changed after the rule checked them: {out[-400:]}")
         mark = json.loads(other)["operators"][0]
@@ -1203,7 +1207,7 @@ def replaced_terms_mid_play(run, image):
         inject = {"name": "The operator replaces the build machine's terms mid-play",
                   "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
         at = names.index(TERMS_RULE) + 1
-        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
+        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], stub_handlers()), "certification", {})
         if rc != 0:
             problems.append(f"a journal host: a play whose source changed after the rule exited {rc} part way, after changing the host: {out[-400:]}")
         if sh(host.name, f"cmp -s /tmp/checked-terms.json {TERMS_HOST}", check=False).returncode != 0:

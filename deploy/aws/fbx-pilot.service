@@ -13,6 +13,7 @@ EnvironmentFile=/opt/fbx/host.env
 EnvironmentFile=-/opt/fbx/page.env
 ExecStartPre=-/bin/sh -c 'ids="$$(docker ps -aq --filter label=com.docker.compose.project=fbx)" || exit 1; [ -z "$$ids" ] || exit 0; docker network ls -q --filter label=com.docker.compose.project=fbx | xargs -r docker network rm'
 ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
+ExecReload=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
 ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE down
 TimeoutStartSec=900
 Restart=on-failure

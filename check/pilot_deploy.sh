@@ -557,6 +557,7 @@ for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
+shellcheck -e SC1090,SC1091,SC2029,SC2154 "$aws/pilot-ops.sh"
 python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
 echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
 bash "$root/check/recovery/restore_database_selftest.sh"

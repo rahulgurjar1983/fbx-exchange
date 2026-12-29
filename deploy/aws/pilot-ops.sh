@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | pause-sign-up | resume-sign-up | health   (<account> is 32 lower-case hex digits, as who prints it)"
+sign_ups_a_day=200
+codes_a_day=1000
+faucet_claims_a_day=500
+book_open_max=10000
+paused_count=1000000000
+paused_days=3650
+today="(now() AT TIME ZONE 'UTC')::date"
+
+known_command() {
+  case "$#:${1-}" in
+    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health) ;;
+    2:stop | 2:start) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+to_host() {
+  local config known ip rc=0
+  command -v ssh >/dev/null || { echo "ssh is required" >&2; exit 1; }
+  config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
+  known="$config/pilot-exchange-known_hosts"
+  [ -s "$known" ] || { echo "$known is missing: it pins the pilot host's address and key" >&2; exit 1; }
+  ip="$(awk '{print $1}' "$known" | sort -u)"
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "$known does not name one IPv4 address" >&2; exit 1; }
+  ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "${BASH_SOURCE[0]}" || rc=$?
+  [ "$rc" != 255 ] || echo "FAIL: the connection to the pilot host failed or was lost; every command here is safe to run again" >&2
+  exit "$rc"
+}
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+psql_in() { docker exec -i "$postgres" psql -X -q -U postgres -d "$1" -tA -F '|' -v ON_ERROR_STOP=1 "${@:2}"; }
+read_only() { docker exec -i -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=60s" "$postgres" psql -X -q -U postgres -d "$1" -tA -F '|' -v ON_ERROR_STOP=1 -c "$2"; }
+exchange_setting() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$exchange" | sed -n "s/^$1=//p"; }
+status_of() { head -1 <<<"$1"; }
+
+who() {
+  local book open_registration
+  book="$(exchange_setting FBX_BOOK_OPEN_MAX)"
+  open_registration="$(exchange_setting FBX_OPEN_REGISTRATION)"
+  read_only identity "SELECT kind, n FROM daily_count WHERE day = $today" > "$work/counts"
+  read_only identity "SELECT encode(account, 'hex'), identity FROM account" > "$work/accounts"
+  read_only identity "SELECT encode(account, 'hex'), count(*) FROM api_key WHERE state <> 'revoked' GROUP BY account" > "$work/keys"
+  read_only kratos "SELECT id FROM identities WHERE state = 'inactive'" > "$work/locked"
+  read_only journal "
+    WITH begin_of_day AS (
+      SELECT coalesce((SELECT seq FROM journal WHERE kind = 'snapshot' AND line::jsonb ->> 'time' < to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') ORDER BY seq DESC LIMIT 1), 0) AS seq)
+    SELECT line::jsonb ->> 'account', count(*) FILTER (WHERE kind <> 'fill'), count(*) FILTER (WHERE kind = 'fill')
+    FROM journal
+    WHERE kind IN ('order_accepted', 'order_replaced', 'fill') AND seq > (SELECT seq FROM begin_of_day)
+      AND line::jsonb ->> 'time' >= to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+    GROUP BY 1" > "$work/today"
+  read_only journal "SELECT line::jsonb ->> 'account', count(*) FROM journal WHERE kind = 'faucet_credit' GROUP BY 1" > "$work/faucet"
+  read_only journal "
+    WITH opened AS MATERIALIZED (SELECT line::jsonb ->> 'account' AS account FROM journal WHERE kind = 'account_opened'),
+    held AS MATERIALIZED (
+      SELECT o.account, min(coalesce(z.seq, 0)) AS seq
+      FROM opened o CROSS JOIN (VALUES ('BTC'), ('USDT')) AS a(asset)
+      CROSS JOIN LATERAL (
+        SELECT line::jsonb -> 'body' ->> 'reserved' AS reserved FROM journal
+        WHERE kind = 'balance' AND line::jsonb ->> 'account' = o.account AND line::jsonb -> 'body' ->> 'asset' = a.asset
+        ORDER BY seq DESC LIMIT 1) AS l
+      LEFT JOIN LATERAL (
+        SELECT seq FROM journal
+        WHERE kind = 'balance' AND line::jsonb ->> 'account' = o.account AND line::jsonb -> 'body' ->> 'asset' = a.asset
+          AND line::jsonb -> 'body' ->> 'reserved' = '0'
+        ORDER BY seq DESC LIMIT 1) AS z ON true
+      WHERE l.reserved <> '0' GROUP BY o.account)
+    SELECT h.account, j.seq, j.kind, j.line::jsonb -> 'body'
+    FROM held h CROSS JOIN LATERAL (
+      SELECT seq, kind, line FROM journal
+      WHERE line::jsonb ->> 'account' = h.account AND seq > h.seq
+        AND kind IN ('order_accepted', 'order_replaced', 'order_modified', 'order_cancelled', 'order_expired', 'cancel_all', 'fill')
+      ORDER BY seq) AS j" > "$work/orders"
+  python3 -I -c '
+import collections, json, sys
+work, book, open_registration, paused = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+limits = dict(zip(("registrations", "emails", "faucet"), map(int, sys.argv[5:8])))
+def rows(name):
+    with open(f"{work}/{name}") as f:
+        return [line.rstrip("\n").split("|", 3) for line in f if line.strip()]
+counts = {kind: int(n) for kind, n in rows("counts")}
+people = dict(rows("accounts"))
+keys = {a: int(n) for a, n in rows("keys")}
+locked = {r[0] for r in rows("locked")}
+today = {a: (int(o), int(f)) for a, o, f in rows("today")}
+faucet = {a: int(n) for a, n in rows("faucet")}
+live = collections.defaultdict(dict)
+for account, seq, kind, body in rows("orders"):
+    mine, body = live[account], json.loads(body)
+    order = int(body["order"]) if "order" in body else None
+    if kind == "order_accepted":
+        mine[int(seq)] = int(body["lots"])
+    elif kind == "order_replaced":
+        mine.pop(order, None)
+        mine[int(seq)] = int(body["lots"])
+    elif kind == "order_modified" and order in mine:
+        mine[order] = int(body["lots"])
+    elif kind == "fill" and order in mine:
+        mine[order] -= int(body["lots"])
+        if mine[order] <= 0:
+            del mine[order]
+    elif kind in ("order_cancelled", "order_expired"):
+        mine.pop(order, None)
+    elif kind == "cancel_all":
+        for gone in body["cancelled"]:
+            mine.pop(int(gone), None)
+open_now = {a: len(orders) for a, orders in live.items() if orders}
+total = sum(open_now.values())
+share = lambda n: f"{100 * n / book:.1f}%"
+def used(kind):
+    n = counts.get(kind, 0)
+    if kind == "registrations" and n >= paused // 2:
+        return "paused until resume-sign-up"
+    return f"{n} of {limits[kind]}"
+print(f"open orders          {total} of {book} ({share(total)})")
+print("sign-ups today       " + used("registrations") + ("" if open_registration == "true" else "   (sign-up is by invitation)"))
+print("codes today          " + used("emails"))
+print("faucet claims today  " + used("faucet"))
+print(f"accounts             {len(people)}")
+print()
+line = "{:<32}  {:>5}  {:>6}  {:>6}  {:>5}  {:>6}  {:>4}  {}"
+print(line.format("account", "open", "share", "orders", "fills", "faucet", "keys", "state"))
+shut = {a for a, identity in people.items() if identity in locked}
+shown = sorted(set(open_now) | set(today) | set(faucet) | shut, key=lambda a: (-open_now.get(a, 0), -today.get(a, (0, 0))[0], a))
+for a in shown:
+    orders, fills = today.get(a, (0, 0))
+    state = "LOCKED" if a in shut else "open" if a in people else "no sign-in"
+    print(line.format(a, open_now.get(a, 0), share(open_now.get(a, 0)), orders, fills, faucet.get(a, 0), keys.get(a, 0), state))
+print()
+print("orders and fills are since 00:00 UTC; faucet is every claim so far; open orders are as of now")
+' "$work" "${book:-$book_open_max}" "$open_registration" "$paused_count" "$sign_ups_a_day" "$codes_a_day" "$faucet_claims_a_day"
+}
+
+find_person() {
+  identity="$(read_only identity "SELECT identity FROM account WHERE account = decode('$account', 'hex')")"
+  [ -z "$identity" ] || [[ "$identity" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail "the key store gave an identity id that is not a UUID"
+}
+
+set_state() {
+  local got
+  got="$(status_of "$(admin PATCH "/admin/identities/$identity" "[{\"op\":\"replace\",\"path\":\"/state\",\"value\":\"$1\"}]")")"
+  case "$got" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) fail "setting the identity $1 answered $got" ;;
+  esac
+}
+
+revoke_key() { docker exec "$exchange" fbx-exchange key revoke "$1" >/dev/null; }
+
+account_keys() { read_only identity "SELECT encode(id, 'hex') FROM api_key WHERE account = decode('$account', 'hex') AND state <> 'revoked'"; }
+
+cancel_orders() {
+  python3 -I -c '
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import fbx_request
+base, key = sys.argv[2].rstrip("/"), sys.argv[3]
+def ask(method, target):
+    why = ""
+    for attempt in range(5):
+        if attempt:
+            time.sleep(2)
+        try:
+            status, answer = fbx_request.signed(base, key, method, target)
+        except (OSError, ValueError) as e:
+            why = f"got no answer ({type(e).__name__})"
+            continue
+        if status == 200:
+            return answer
+        why = f"answered {status}"
+    sys.exit(f"FAIL: {method} {target} {why}")
+def left():
+    return len(ask("GET", "/v1/orders/open")["orders"])
+found = left()
+end = time.monotonic() + 30
+now = found
+while now:
+    if time.monotonic() > end:
+        sys.exit(f"FAIL: {now} orders are still open")
+    ask("DELETE", "/v1/orders")
+    time.sleep(1)
+    now = left()
+print(found)
+' "$deploy" "$1" "$2"
+}
+
+stop() {
+  local api got ids id n=0 made cancelled left
+  api="${FBX_API_URL:-$(sed -n 's/^FBX_PAGE_ORIGIN=//p' /opt/fbx/host.env 2>/dev/null || true)}"
+  [ -n "$api" ] || fail "/opt/fbx/host.env has no FBX_PAGE_ORIGIN"
+  find_person
+  ids="$(account_keys)"
+  if [ -z "$identity" ] && [ -z "$ids" ]; then fail "no account $account is known here"; fi
+  unfinished="stop $account did not finish; run it again, every step is safe to repeat"
+  if [ -z "$identity" ]; then
+    echo "1 no sign-in belongs to this account"
+  elif set_state inactive; then
+    echo "1 sign-in locked: neither the password nor a new code opens it"
+    got="$(status_of "$(admin DELETE "/admin/identities/$identity/sessions")")"
+    case "$got" in 204 | 404) ;; *) fail "ending the sessions answered $got" ;; esac
+    echo "2 sessions ended"
+  else
+    echo "1 the sign-in of this account no longer exists"
+  fi
+  for id in $ids; do revoke_key "$id"; n=$((n + 1)); done
+  echo "3 keys revoked: $n"
+  docker exec "$exchange" fbx-exchange key create --account "$account" --scope trade > "$work/key"
+  made="$(json_get id < "$work/key")"
+  [[ "$made" =~ ^[0-9a-f]{32}$ ]] || fail "the exchange gave no key to cancel the orders with"
+  own_key="$made"
+  cancelled="$(cancel_orders "$api" "$work/key")"
+  revoke_key "$made"
+  own_key=""
+  echo "4 $cancelled open orders cancelled"
+  left="$(account_keys | wc -w)"
+  [ "$left" = 0 ] || fail "$left keys of the account are live"
+  unfinished=""
+  echo "stopped $account; undo with: pilot-ops.sh start $account"
+}
+
+start() {
+  find_person
+  [ -n "$identity" ] || fail "no account $account with a sign-in is known here"
+  set_state active || fail "the sign-in of this account no longer exists"
+  echo "sign-in open again for $account, with the same password and second factor"
+  echo "its revoked keys stay revoked and its cancelled orders stay cancelled"
+}
+
+pause_sign_up() {
+  psql_in identity <<SQL
+BEGIN;
+LOCK TABLE daily_count IN SHARE ROW EXCLUSIVE MODE;
+INSERT INTO daily_count (day, kind, n)
+  SELECT $today, 'registrations_before_pause', coalesce((SELECT n FROM daily_count WHERE day = $today AND kind = 'registrations'), 0)
+  WHERE NOT EXISTS (SELECT 1 FROM daily_count WHERE kind = 'registrations' AND day >= $today AND n >= $paused_count / 2)
+  ON CONFLICT (day, kind) DO UPDATE SET n = EXCLUDED.n;
+INSERT INTO daily_count (day, kind, n)
+  SELECT $today + d, 'registrations', $paused_count FROM generate_series(0, $paused_days) AS d
+  ON CONFLICT (day, kind) DO UPDATE SET n = EXCLUDED.n;
+COMMIT;
+SQL
+  echo "sign-up is paused until resume-sign-up; it does not end at midnight, and the exchange did not restart"
+  echo "people with an account are not affected; a new sign-up is told: sign-up is paused for today; try again tomorrow"
+  echo "resume before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused"
+  [ "$(exchange_setting FBX_OPEN_REGISTRATION)" = true ] || echo "NOTE: sign-up is by invitation on this host, and invited people are not stopped by this pause"
+}
+
+resume_sign_up() {
+  local was
+  was="$(read_only identity "SELECT count(*) FROM daily_count WHERE kind = 'registrations' AND day >= $today AND n >= $paused_count / 2")"
+  if [ "$was" = 0 ]; then echo "sign-up is not paused; nothing changed"; return 0; fi
+  psql_in identity <<SQL
+BEGIN;
+LOCK TABLE daily_count IN SHARE ROW EXCLUSIVE MODE;
+UPDATE daily_count SET n = greatest(0, n - $paused_count + coalesce((SELECT b.n FROM daily_count b WHERE b.day = $today AND b.kind = 'registrations_before_pause'), 0))
+  WHERE kind = 'registrations' AND day = $today AND n >= $paused_count / 2;
+DELETE FROM daily_count WHERE kind = 'registrations_before_pause' OR (kind = 'registrations' AND day <> $today AND n >= $paused_count / 2);
+COMMIT;
+SQL
+  echo "sign-up is open again; used today: $(read_only identity "SELECT coalesce((SELECT n FROM daily_count WHERE day = $today AND kind = 'registrations'), 0)") of $sign_ups_a_day"
+}
+
+health() {
+  local kratos front
+  kratos="$(container kratos)"
+  front="$(container front)"
+  read_only journal "
+    SELECT 'writer         last record ' || round(extract(epoch FROM (now() AT TIME ZONE 'UTC') - (line::jsonb ->> 'time')::timestamp)::numeric, 1) || ' s ago (more than 5 s is a stall)' FROM journal ORDER BY seq DESC LIMIT 1"
+  read_only journal "SELECT 'archive        ' || (SELECT max(seq) FROM journal) - coalesce((SELECT max(last) FROM segment), 0) || ' records not yet in a segment'"
+  read_only journal "
+    WITH o AS MATERIALIZED (SELECT seq, line::jsonb AS j FROM journal WHERE kind = 'outcome' ORDER BY seq DESC LIMIT 1200),
+    t AS MATERIALIZED (
+      SELECT o.seq, extract(epoch FROM (o.j ->> 'time')::timestamptz - (s.line::jsonb ->> 'time')::timestamptz) * 1000 AS ms, row_number() OVER (ORDER BY o.seq DESC) AS n
+      FROM o JOIN journal s ON s.seq = (o.j -> 'body' ->> 'batch_seq')::bigint)
+    SELECT 'clearing       last 20 batches: median ' || round((percentile_cont(0.5) WITHIN GROUP (ORDER BY ms) FILTER (WHERE n <= 20))::numeric) || ' ms, slowest ' || round((max(ms) FILTER (WHERE n <= 20))::numeric)
+      || ' ms; slowest of the last ' || count(*) || ': ' || round(max(ms)::numeric) || ' ms (the writer stops at 2000)' FROM t"
+  read_only kratos "
+    SELECT 'mail today     sent ' || count(*) FILTER (WHERE status = 2) || ', waiting ' || count(*) FILTER (WHERE status IN (1, 3)) || ', refused ' || count(*) FILTER (WHERE status = 4)
+      || ', failed tries ' || (SELECT count(*) FROM courier_message_dispatches WHERE status = 'failed' AND created_at >= $today)
+      || ' (bounces after SES took a mail show only in SES)' FROM courier_messages WHERE created_at >= $today"
+  docker logs --since 1h "$front" > "$work/front" 2>&1
+  docker logs --since 1h "$kratos" > "$work/kratos" 2>&1
+  docker logs --since 1h "$exchange" > "$work/exchange" 2>&1
+  python3 -I -c '
+import json, sys
+def fives(path, find):
+    n = 0
+    for line in open(path, errors="replace"):
+        try:
+            status = find(json.loads(line))
+        except (ValueError, AttributeError, TypeError):
+            continue
+        n += isinstance(status, int) and 500 <= status <= 599
+    return n
+work = sys.argv[1]
+front = fives(f"{work}/front", lambda j: j.get("status"))
+kratos = fives(f"{work}/kratos", lambda j: (j.get("http_response") or {}).get("status"))
+said = sum("failed" in line for line in open(f"{work}/exchange", errors="replace"))
+print(f"5xx last hour  front {front}, Kratos {kratos}; the exchange does not log its own answers; its log says \"failed\" {said} times")
+' "$work"
+  docker inspect -f 'exchange       up since {{.State.StartedAt}}, {{.RestartCount}} restarts' "$exchange"
+  df -Ph / | awk 'NR == 2 {print "disk           " $5 " used, " $4 " free of " $2}'
+  awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2} /^SwapTotal:/ {s = $2} /^SwapFree:/ {f = $2} END {printf "memory         %d MB free of %d MB, swap %d MB used\n", a / 1024, t / 1024, (s - f) / 1024}' /proc/meminfo
+  echo "load           $(cut -d ' ' -f 1-3 /proc/loadavg) on $(nproc) CPUs"
+}
+
+leave() {
+  local rc=$?
+  if [ -n "$own_key" ] && ! revoke_key "$own_key"; then echo "FAIL: the key this command made is still live" >&2; rc=1; fi
+  if [ -f "$work/key" ]; then shred -u "$work/key"; fi
+  rm -rf "$work"
+  if [ "$rc" != 0 ] && [ -n "$unfinished" ]; then echo "FAIL: $unfinished" >&2; fi
+  exit "$rc"
+}
+
+here_on_host() {
+  deploy="${FBX_DEPLOY_DIR:-/opt/fbx/deploy}"
+  . "$deploy/pilot-kratos-admin.sh"
+  postgres="$(container postgres)"
+  exchange="$(container exchange)"
+  work="$(mktemp -d)"
+  own_key=""
+  unfinished=""
+  account="${2-}"
+  trap leave EXIT
+  case "$1" in
+    who) who ;;
+    stop) stop ;;
+    start) start ;;
+    pause-sign-up) pause_sign_up ;;
+    resume-sign-up) resume_sign_up ;;
+    health) health ;;
+  esac
+}
+
+known_command "$@" || { echo "$usage" >&2; exit 2; }
+[ -z "${BASH_SOURCE[0]:-}" ] || to_host "$@"
+here_on_host "$@" </dev/null

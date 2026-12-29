@@ -1590,9 +1590,9 @@ one-character password, which Kratos refuses, so no identity or mail is made. Op
 Kratos's 400 for the probe's own flow with an error on the password node; invited passes only on
 the proxy's 403 `invite`. With sign-up open the probe still uses limits: one of the 5 hourly
 registrations of the operator's network, one of its 15 hourly emailed codes and one of the
-address's 5; U9's smoke uses one more registration and two more emailed codes. Only the day counts
-are given back for the refused probe. Three U7 and U9 runs within an hour use 6 registrations, so
-the third U9 fails 429 `signup_rate`. Wait an hour. U1 and W8 refuse `"open"` when the host runs
+address's 5; U9's smoke uses two more registrations and four more emailed codes. Only the day counts
+are given back for the refused probe. Two U7 and U9 runs within an hour use 6 registrations, so
+the second U9 fails 429 `signup_rate`. Wait an hour. U1 and W8 refuse `"open"` when the host runs
 custody listeners. Input validation refuses any other value of `sign_up` before the first step.
 W8 checks the input against the pinned one before the play and exits 42 on a mismatch.
 `pilot-rollout.sh <id> probe` prints `PROBE sign-up open` or
@@ -1617,6 +1617,29 @@ A signed-in tester who ticked "may reply" shows their account email there. A sig
 wants an answer writes an address in the message. How many wait, and since when, is in
 `~/.local/state/fbx-deploy/feedback-unread.log` on the deploy runner after every run; the owner gets a
 mail when something waits over a day (plan 1zv 7.1).
+
+## Abuse on the pilot: one command
+
+Run these from a checkout on the operator's computer. They need `~/.config/fbx/try-host-ssh` and
+`~/.config/fbx/pilot-exchange-known_hosts`, and no AWS credentials. Nothing is installed on the host:
+the script sends itself over SSH. It prints account ids, never an address.
+
+| Command | What it does |
+|---|---|
+| `deploy/aws/pilot-ops.sh who` | accounts by open orders, their share of the book, orders and fills since 00:00 UTC, faucet claims and live keys; sign-ups, codes and faucet claims today against the limits. Reads only |
+| `deploy/aws/pilot-ops.sh stop <account>` | sets the sign-in inactive, ends its sessions, revokes every key, cancels every open order, in that order. If it fails, run it again |
+| `deploy/aws/pilot-ops.sh start <account>` | lets the person sign in again. Revoked keys and cancelled orders do not come back |
+| `deploy/aws/pilot-ops.sh pause-sign-up` | refuses new sign-ups at once, with no restart, until `resume-sign-up`; it does not end at midnight |
+| `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
+| `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx, disk, memory, load |
+
+`stop` does not stop the same person from making another account; for a wave, run `pause-sign-up`
+first. Run `resume-sign-up` before a rollout: its sign-up checks (U7, U9) fail while sign-up is paused.
+The pause fills the `registrations` rows of `daily_count` for today and the next ten years, and the
+page then says "sign-up is paused for today". `stop` works only on the certification host: in
+production `fbx-exchange key` is refused, so it stops after the lock and says so. `health` counts 5xx
+from the front's and Kratos's logs only, because the exchange does not log its answers, and mail that
+bounces after SES took it shows only in SES.
 
 ## Operator keys and signed records (plan 1zq)
 

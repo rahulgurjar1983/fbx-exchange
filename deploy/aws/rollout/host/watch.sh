@@ -23,20 +23,33 @@ unit() { systemctl is-active fbx-pilot || true; }
 warm() { bash "$W" "$1" >> "$2" 2>&1 || log "warm.sh $1 exited $?"; }
 armed_exchange="$(docker inspect -f '{{.State.StartedAt}}' fbx-exchange-1)" || { log "WATCH not armed: fbx-exchange-1 is not there"; exit 1; }
 armed_postgres="$(docker inspect -f '{{.State.StartedAt}}' fbx-postgres-1)" || { log "WATCH not armed: fbx-postgres-1 is not there"; exit 1; }
-log "WATCH armed; unit $(unit); exchange started=$armed_exchange; postgres started=$armed_postgres; bound ${watch_armed_max_s} s armed, ${watch_after_s} s after the unit leaves active"
+log "WATCH armed; unit $(unit); exchange started=$armed_exchange; postgres started=$armed_postgres; bound ${watch_armed_max_s} s armed, ${watch_after_s} s after the exchange restarts or the unit leaves active"
 warm full "$d/keepwarm.log"
 n=0
 armed_end=$(( $(date +%s) + watch_armed_max_s ))
-while [ "$(unit)" = active ]; do
+restarted() {
+  local now
+  now="$(docker inspect -f '{{.State.StartedAt}}' fbx-exchange-1 2>/dev/null || true)"
+  [ -n "$now" ] && [ "$now" != "$armed_exchange" ]
+}
+while :; do
+  u="$(unit)"
+  if [ "$u" != active ]; then
+    log "UNIT left active: $u"
+    break
+  fi
+  if restarted; then
+    log "EXCHANGE restarted: $(docker inspect -f '{{.State.StartedAt}}' fbx-exchange-1 2>/dev/null || true)"
+    break
+  fi
   if [ "$(date +%s)" -ge "$armed_end" ]; then
-    log "WATCH timeout: the unit stayed active for ${watch_armed_max_s} s after the watcher was armed; no restart seen"
+    log "WATCH timeout: the unit stayed active and the exchange did not restart for ${watch_armed_max_s} s after the watcher was armed; no restart seen"
     exit 0
   fi
   n=$((n+1))
   if [ $((n % 6)) = 0 ]; then warm quick "$d/keepwarm.log"; echo "$(date -u +%FT%T.%3NZ) SEQSCAN $(seqscan)" >> "$d/keepwarm.log"; fi
   sleep 1
 done
-log "UNIT left active: $(unit)"
 warm quick "$d/keepwarm.log"
 log "last keep-warm pass done; last SEQSCAN line: $(grep SEQSCAN "$d/keepwarm.log" | tail -1 || true)"
 end=$(( $(date +%s) + watch_after_s )); last=""; lastrc=""; first200=""; measured=""; rewarm=0

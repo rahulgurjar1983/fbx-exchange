@@ -29,3 +29,5 @@ done
 pids=()
 [ "$failed" = 0 ] || { echo "FAIL: $failed of two identity-reset runs at once on one Docker failed" >&2; exit 1; }
 echo "PASS: two identity-reset runs at once on one Docker both pass, L.5 included"
+echo "--- the operator's abuse commands (deploy/aws/pilot-ops.sh)"
+python3 -I "$here/pilot_ops_local.py"
