@@ -969,8 +969,9 @@ newest eligible commit. The script:
   progress, the run needs a closed `deploy-halt` issue whose title names `[rollout <id>]`. With none, it
   opens one and stops;
 - deploys `main`'s head, or, while its checks still run or when they failed, the newest older commit
-  whose evidence is all green. A merge during a release stops nothing. It goes from the last successful stack deployment, read across every page of the
-  deployments. A deployment's kind is the first word of its `success` status description, `stack`
+  whose evidence is all green. A running release continues while merges land, and the next run
+  can pick up several merges in one release. It goes from the last successful stack deployment,
+  read across every page of the deployments. A deployment's kind is the first word of its `success` status description, `stack`
   or `page`. The pointer file `deploy/aws/pilot-release` counts only before the first deployment,
   and only once `pilot-rollout.sh <id> runs <commit>` confirms the host runs it. Otherwise the run
   opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
