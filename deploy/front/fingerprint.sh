@@ -47,6 +47,41 @@ for file in $files; do
     fail "index.html names $name outside href=\"/<file>\" or src=\"/<file>\""
   fi
 done
+header="$site/header.html"
+slot='<site-header></site-header>'
+include_header() {
+  sed -i -e "\|^$slot$|r $header" -e "\|^$slot$|d" "$1"
+}
+
+if [ -f "$header" ]; then
+  pages=""
+  for file in $files; do
+    case "$file" in
+      index.html|*/index.html)
+        [ "$(grep -xcF "$slot" "$site/$file" || :)" = 1 ] || fail "$file needs one shared header"
+        if [ "$file" != index.html ]; then
+          pages="$pages$site/$file
+"
+        fi
+        ;;
+    esac
+  done
+  for file in $files; do
+    case "$file" in
+      *.css|*.js|*.svg)
+        sum="$(sha256sum "$site/$file" | cut -d ' ' -f 1)"
+        pattern="$(printf '%s' "$file" | sed 's/[.]/[.]/g')"
+        sed -i -E "s#((href|src)=\"/$pattern)\"#\\1?v=$sum\"#g" "$header" $pages
+        ;;
+    esac
+  done
+  for html in $pages; do
+    include_header "$html"
+  done
+elif grep -qxF "$slot" "$page"; then
+  fail "header.html does not exist"
+fi
+
 for ref in $(printf '%s' "$refs" | sort -u); do
   sum="$(sha256sum "$site/$ref" | cut -d ' ' -f 1)"
   pattern="$(printf '%s' "$ref" | sed 's/[.]/[.]/g')"
@@ -54,4 +89,8 @@ for ref in $(printf '%s' "$refs" | sort -u); do
 done
 if grep -n -E '(href|src)="/[A-Za-z0-9._/-]+"' "$page" >&2; then
   fail "index.html still names a file without ?v="
+fi
+if [ -f "$header" ]; then
+  include_header "$page"
+  rm "$header"
 fi

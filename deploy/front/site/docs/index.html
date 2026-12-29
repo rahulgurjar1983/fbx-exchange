@@ -11,9 +11,9 @@
 <link rel="alternate" type="application/json" href="/openapi.json" title="OpenAPI 3.1 description">
 </head>
 <body class="docs">
-<header>
-<a class="docs-home" href="/">FbatchEx</a>
-<span class="pill-test">test money</span>
+<site-header></site-header>
+<main class="docs-main">
+<h1>FbatchEx API documentation</h1>
 <nav class="docs-nav" aria-label="On this page">
 <a href="#start">Start</a>
 <a href="#sign">Signing</a>
@@ -21,9 +21,6 @@
 <a href="#routes">Routes</a>
 <a href="#refusals">Refusals</a>
 </nav>
-</header>
-<main class="docs-main">
-<h1>FbatchEx API documentation</h1>
 <p>FbatchEx is a pilot exchange for BTC/USDT that uses test money only. A program, an AI agent or a person with a script can read the market and trade through a JSON API under <code>/v1</code>. This page is written from the same description a machine can read: <a href="/openapi.json">/openapi.json</a> (OpenAPI 3.1). A short summary for agents is at <a href="/llms.txt">/llms.txt</a>, and every route group is listed in <a href="/api-index.json">the API index</a>.</p>
 <p>Deposits and withdrawals are not available to pilot testers. Feedback: use Send feedback in the page&#x27;s Account view, or <code>POST /v1/feedback</code>.</p>
 
@@ -385,33 +382,6 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 </table>
 </div>
 </main>
-<div class="sitebar">
-<nav class="sitenav" aria-label="Site">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/" aria-current="page">API and agents</a>
-<a href="/terms/">Help</a>
-</nav>
-<details class="sitemenu">
-<summary>Menu</summary>
-<nav aria-label="Site menu">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/" aria-current="page">API and agents</a>
-<a href="/terms/">Help</a>
-<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
-<a href="/docs/quickstart/">Python quickstart</a>
-<a href="/openapi.json">OpenAPI description</a>
-<a href="/api-index.json">API index</a>
-<a href="/llms.txt">Summary for AI agents</a>
-<a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
-</nav>
-</details>
-</div>
 
 </body>
 </html>
