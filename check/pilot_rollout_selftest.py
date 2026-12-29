@@ -310,6 +310,8 @@ class Rig:
         shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
+        (self.repo / "rollout").mkdir(exist_ok=True)
+        shutil.copy(AWS / "rollout" / "outage.py", self.repo / "rollout" / "outage.py")
         (self.repo / "ansible").mkdir()
         for name in ("pilot.yml", "pilot-inputs.yml", "pilot-common.yml", "pilot-phase.yml", "pilot-unit.yml", "pilot-resolved.yml"):
             shutil.copy(AWS / "ansible" / name, self.repo / "ansible" / name)
@@ -3134,7 +3136,7 @@ def host_facts(tmp, tag, after=True):
         "fbx-front-1": {"ref": refs["fbx-front"], "id": "sha256:f1"},
         "fbx-net-1": {"ref": refs["fbx-front"], "id": "sha256:f1", "pid": 0},
         "fbx-postgres-1": {"ref": refs["fbx-postgres"], "id": "sha256:p1"},
-        "fbx-kratos-1": {},
+        "fbx-kratos-1": {"started": STARTED_BEFORE},
         "fbx-install-1": {},
     }
     h.state["images"] = {refs["fbx-exchange"]: "sha256:e1", refs["fbx-front"]: "sha256:f1", refs["fbx-postgres"]: "sha256:p1"}
@@ -4217,6 +4219,8 @@ def p14_old_host_after(before, frm, to):
         f = f.replace("@" + old(repo), "@" + new(repo))
     f = swap_all(f, "FACT lease 17|fbx-exchange-1-00000000", "FACT lease 18|fbx-exchange-1-00000000")
     f = swap_all(f, "FACT watch_done 0", "FACT watch_done 1")
+    f = swap_all(f, "FACT exchange_config 1f2e3d4c5b6a7988", "FACT exchange_config 8a97b6c5d4e3f2a1")
+    f = swap_all(f, "FACT started fbx-postgres-1 2026-12-11T06:20:30.000000000Z", "FACT started fbx-postgres-1 2026-12-12T17:29:59.000000000Z")
     f = swap_all(f, "FACT exchange_started 2026-12-11T06:20:34.203145097Z",
                  "FACT exchange_started 2026-12-12T17:30:00.000000000Z")
     f = swap_all(f, "FACT exchange_listening", "FACT serve_seconds 3.60\nFACT serve_started 2026-12-12T17:30:00.000000000Z\nFACT exchange_listening")
@@ -4705,6 +4709,7 @@ def p17_host(tag, lease, compressed):
             content = content.replace("LEASE 13|", f"LEASE {lease}|")
         elif name == "facts":
             content = content.replace("FACT lease 13|", f"FACT lease {lease}|")
+            content = content.replace("FACT exchange_config cfg-after", f"FACT exchange_config cfg-{tag[:8]}")
             if compressed == "true":
                 content = content.replace("FACT compressed_snapshots unset", "FACT compressed_snapshots true")
         files[name] = content
@@ -7461,6 +7466,7 @@ def page_host(rig, name, plant=None):
              "postgres": {"command": ["sh", "-c", "echo $POSTGRES_PASSWORD"], "mounts": [{"Type": "volume", "Name": "postgres", "Destination": "/var/lib/postgresql/data"}]},
              "install": {}}
     h.state["image_cfg"] = {i: {"User": "65532:65532", "Volumes": {"/srv/cache": {}}} for i in ("sha256:f1", "sha256:pulled")}
+    h.state["containers"].pop("fbx-kratos-1")
     h.state["containers"]["fbx-postgres-1"]["ref"] = postgres
     h.state["containers"]["fbx-install-1"]["ref"] = exchange
     for c, service in (("fbx-exchange-1", "exchange"), ("fbx-net-1", "net"), ("fbx-front-1", "front"), ("fbx-postgres-1", "postgres"), ("fbx-install-1", "install")):
