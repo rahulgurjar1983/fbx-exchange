@@ -209,7 +209,8 @@ tool, args = sys.argv[1], sys.argv[2:]
 def git(*a):
     return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True).stdout.strip()
 seen = {"tool": tool, "argv": args, "cwd": os.getcwd(), "head": git("rev-parse", "HEAD"), "dirty": git("status", "--porcelain"),
-        "release": os.environ.get("FBX_PILOT_RELEASE"), "profile": os.environ.get("AWS_PROFILE"), "agent": "SSH_AUTH_SOCK" in os.environ}
+        "release": os.environ.get("FBX_PILOT_RELEASE"), "profile": os.environ.get("AWS_PROFILE"), "agent": "SSH_AUTH_SOCK" in os.environ,
+        "front_release": os.environ.get("FBX_PILOT_FRONT_RELEASE")}
 if tool == "pilot-rollout.sh" and len(args) == 3 and args[1] == "runs":
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[2]):
         sys.exit("usage: deploy/aws/pilot-rollout.sh <rollout id> runs <commit>")
@@ -350,7 +351,7 @@ with open(fake / "order", "a") as f:
 sha = re.compile(r"[0-9a-f]{40}")
 rest, ok = args[3:], len(args) >= 3 and bool(sha.fullmatch(args[0])) and bool(sha.fullmatch(args[1]))
 while ok and rest:
-    if rest[0] == "--page-live":
+    if rest[0] in ("--page-live", "--registry"):
         rest = rest[1:]
     else:
         ok = False
@@ -380,6 +381,8 @@ class Rig:
             d.mkdir(parents=True)
         (self.bin / "gh").write_text(FAKE_GH.format(python=sys.executable))
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "aws").write_text('#!/usr/bin/env bash\n[[ "$*" = "ecr describe-images --region us-east-1 "* ]] || exit 1\nprintf "sha256:%064d\\n" 0\n')
+        (self.bin / "aws").chmod(0o755)
         self.origin = tmp / "origin.git"
         self.seed = tmp / "seed"
         if real:
@@ -1729,8 +1732,8 @@ def stack_success(tmp):
         problems.append(f"the input file should live outside the checkout, under the runner's temp: {c['argv'][3]}")
     if c["head"] != r.to or c["dirty"] or c["release"] != r.release or c["profile"] != "fbx-pilot" or c["agent"] or c["input"]["from"] != r.release:
         problems.append(f"the rollout should run in a clean checkout at main's head, with FBX_PILOT_RELEASE and from the release, AWS_PROFILE fbx-pilot and no agent: {c}")
-    if [x for x in r.lines("auto-input-calls.jsonl")] != [[r.release, r.to, c["argv"][3]]]:
-        problems.append(f"auto_input.py should be called once with the release, main's head and the out file: {r.lines('auto-input-calls.jsonl')}")
+    if r.lines("auto-input-calls.jsonl") != [[r.release, r.to, c["argv"][3], "--registry"]]:
+        problems.append(f"auto_input.py should be called once with the release, main's head, the out file and --registry: {r.lines('auto-input-calls.jsonl')}")
     deps = deployment_states(r)
     if len(deps) != 1 or deps[0][0] != r.to or deps[0][1] != ["in_progress", "success"] or deps[0][2][-1] != f"stack {c['argv'][0]}":
         problems.append(f"the deploy should record one deployment of main's head, in progress then success with the rollout id: {deps}")
@@ -1851,6 +1854,7 @@ def page_path(tmp):
     if len(deps) != 2 or deps[-1][1] != ["in_progress", "success"] or not (deps[-1][2][-1] or "").startswith("page auto-"):
         problems.append(f"a page deploy should record its deployment as page: {deps}")
     r.touch("auto-said", "AUTO stack")
+    live_page = r.to
     r.advance()
     rc, out = r.go()
     stacks = r.calls("pilot-rollout.sh")
@@ -1859,6 +1863,8 @@ def page_path(tmp):
     inputs = r.lines("auto-input-calls.jsonl")
     if len(inputs) != 2 or "--page-live" in inputs[0] or "--page-live" not in inputs[1]:
         problems.append(f"the stack deploy after a live page release should tell auto_input.py --page-live, and only then: {inputs}")
+    if len(inputs) != 2 or any("--registry" not in args for args in inputs) or len(stacks) != 1 or stacks[0]["front_release"] != live_page:
+        problems.append(f"auto-deploy should enable registry checks and pass the live page commit to the stack rollout: {inputs} {stacks}")
     w = Rig(tmp / "page-wait", page=True)
     w.deployed(w.release)
     w.touch("auto-said", "AUTO page")

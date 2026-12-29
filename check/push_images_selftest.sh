@@ -97,7 +97,7 @@ git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exc
 git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 other="$(printf 'e%.0s' {1..40})"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" ${running:+FBX_PILOT_RELEASE="$running"} bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" FBX_BUILD_CACHE="${cache:-}" ${running:+FBX_PILOT_RELEASE="$running"} ${front_running:+FBX_PILOT_FRONT_RELEASE="$front_running"} bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot ${only:+"$only"}; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 label_digest() { echo "sha256:$(printf '%s' "fbx-$1:$2" | sha256sum | cut -c1-64)"; }
@@ -276,6 +276,18 @@ for service in exchange minio chrony postgres; do
 done
 grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out" || running_fail "it did not keep the front digest of the running release"
 echo "PASS $running_name: deploy/aws/push-images.sh takes the previous release from FBX_PILOT_RELEASE, the release the pilot runs, when it is set, so a stale deploy/aws/pilot-release does not make it rebuild; a front-only commit builds only the front and a commit with no image input builds nothing and keeps all five digests"
+
+running_name=push_images_reuses_the_live_page_and_rebuilds_only_the_missing_image
+rm -f "$fake/store/"ecr-fbx-*"-$c5."* "$fake/store/"ecr-fbx-minio-"$c3."*
+for service in exchange minio chrony postgres; do
+  rm -f "$fake/store/ecr-fbx-$service-$c4."*
+done
+: > "$fake/log"
+running="$c3" front_running="$c4" pushed="$c5" run > "$fake/out" 2>&1 || running_fail "it refused a stack release after a live page release"
+grep -qE '^docker compose .* build minio$' "$fake/log" || running_fail "it did not build MinIO alone when its old tag was missing and the live page already had the front"
+grep -qxF "fbx-front $registry/fbx-front@$(label_digest front "$c4")" "$fake/out" || running_fail "it did not keep the page release's front digest"
+grep -qxF "fbx-exchange $registry/fbx-exchange@$(label_digest exchange "$c3")" "$fake/out" || running_fail "it did not keep the stack release's exchange digest"
+echo "PASS $running_name: built only MinIO and kept the live page's front and the live stack's exchange digests"
 
 modes=push_images_pushes_only_images_whose_user_runs_their_helpers
 real_docker="$(command -v docker)"

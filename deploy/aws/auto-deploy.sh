@@ -421,7 +421,8 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fbx-auto-deploy.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 case "$work/" in "$root"/*) stop "the input file would be inside the checkout ($work)" ;; esac
 out="$work/input.json"
-args=("$from" "$to" "$out")
+export FBX_PILOT_FRONT_RELEASE="$page_commit"
+args=("$from" "$to" "$out" --registry)
 [ "$live_kind" != page ] || args+=(--page-live)
 set +e
 said="$(cd "$root" && python3 -I deploy/aws/rollout/auto_input.py "${args[@]}" 2>/dev/null)"
