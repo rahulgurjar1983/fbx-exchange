@@ -70,8 +70,8 @@ case "$mode" in
     python3 -I -c '
 import json, sys
 now, nxt = (json.loads(a) for a in sys.argv[1:3])
-running, want, base = json.loads(sys.argv[3]), sys.argv[4], sys.argv[5]
-made = {i["Id"]: i.get("Config") or {} for i in json.loads(sys.argv[6])}
+running, want = json.loads(sys.argv[3]), sys.argv[4]
+made = {i["Id"]: i.get("Config") or {} for i in json.loads(sys.argv[5])}
 plain = lambda v: v.replace("$$", "$") if isinstance(v, str) else [plain(x) for x in v] if isinstance(v, list) else v
 services, volumes = now["services"], now.get("volumes") or {}
 ids = {c["Config"]["Labels"].get("com.docker.compose.service"): c["Id"] for c in running}
@@ -115,15 +115,15 @@ for c in running:
     tmpfs = sorted(t.split(":")[0] for t in s.get("tmpfs") or [])
     if tmpfs != sorted((c["HostConfig"].get("Tmpfs") or {}).keys()):
         said("the tmpfs mounts", sorted((c["HostConfig"].get("Tmpfs") or {}).keys()), tmpfs)
-if nxt["services"].get("front", {}).get("image") != want or nxt["services"].get("net", {}).get("image") != base:
-    found.append("the new page image gives front %s and net %s, not front %s and net %s" % (nxt["services"].get("front", {}).get("image"), nxt["services"].get("net", {}).get("image"), want, base))
+if nxt["services"].get("front", {}).get("image") != want:
+    found.append("the new page image gives front %s, expected %s" % (nxt["services"].get("front", {}).get("image"), want))
 strip = lambda listed: {k: (dict(v, image=None) if k == "front" else v) for k, v in listed.items()}
 moved = sorted(k for k in set(services) | set(nxt["services"]) if strip(services).get(k) != strip(nxt["services"]).get(k))
 if moved:
     found.append("the new page image changes more than the front image: %s" % ", ".join(moved))
 print("; ".join(found))
 sys.exit(1 if found else 0)
-' "$now" "$next" "$running" "$want" "$base" "$images" >&2 || fail "what runs is not what the files and settings give, or the new page image changes more than the front image; nothing changed"
+' "$now" "$next" "$running" "$want" "$images" >&2 || fail "what runs is not what the files and settings give, or the new page image changes more than the front image; nothing changed"
     before="$(state | grep -v '^/fbx-front-1 ')"
     put_back() {
       local back

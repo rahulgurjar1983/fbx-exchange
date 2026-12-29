@@ -335,7 +335,7 @@ w8_again() {
   exit 44
 }
 w8r() {
-  local file="${3:?W8R needs the file that says what was done}" facts line container repo want ref same down back failed handler skipped ran skipped_said
+  local file="${3:?W8R needs the file that says what was done}" facts line container repo want ref same down back failed handler skipped ran skipped_said net
   roll_args "$1" "$2"
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
@@ -361,8 +361,13 @@ w8r() {
   while read -r line; do
     grep -qxF "FACT image $line" <<<"$facts" || refuse "the host's host.env does not name W1's $line"
   done < "$rolldir/w1-images.env"
+  net="$(net_image_for "$commit")"
   while read -r container repo; do
-    want="$(grep -F "/${repo}@" "$rolldir/w1-images.env" | cut -d= -f2-)"
+    if [ "$container" = fbx-net-1 ] && [ -n "$net" ]; then
+      want="$net"
+    else
+      want="$(grep -F "/${repo}@" "$rolldir/w1-images.env" | cut -d= -f2-)"
+    fi
     line="$(grep -F "FACT running ${container} " <<<"$facts" || true)"
     read -r _ _ _ ref same <<<"$line"
     [ -n "$want" ] && [ "${ref:-}" = "$want" ] && [ "${same:-}" = yes ] || refuse "${container} runs ${ref:-nothing} (image id matches: ${same:-no}), not W1's $want"
@@ -382,6 +387,7 @@ running_pairs() {
 for container, repo in json.load(open(sys.argv[1])).items():
     print(container, repo)' "$here/rollout/running.json"
 }
+net_image_for() { python3 -I "$here/rollout/release.py" "$root" "$1"; }
 
 superseded() {
   local file="${3:?superseded needs the file that says what was done}" later="${4:?superseded needs the later rollout id}" later_input="${5:?superseded needs the input file of the later rollout}"
@@ -867,7 +873,7 @@ rules_first() {
   for release in "$@"; do full_replay "$release" "$registry" "$pilots"; done
 }
 runs_from() {
-  local repo want line container ref same known=" " tag kind var rest page
+  local repo want line container ref same known=" " tag kind var rest page net
   for repo in "${repos[@]}"; do known+="${image_var[$repo]} "; done
   while read -r tag kind var rest; do
     [ "$tag $kind" = "FACT image" ] || continue
@@ -887,12 +893,17 @@ runs_from() {
     [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
   done
   page="$(fact_of "$1" page_image)"
+  net="$(net_image_for "$from")"
   while read -r container repo; do
+    line="$(grep -F "FACT running ${container} " <<<"$1" || true)"
+    read -r _ _ _ ref same <<<"$line"
+    if [ "$container" = fbx-net-1 ] && [ -n "$net" ]; then
+      [ "$ref" = "$net" ] && [ "$same" = yes ] || refuse "live is not the release $from: $container runs ${ref:-nothing} (image id matches: ${same:-no}), expected $net"
+      continue
+    fi
     want="$(digest_of "$repo" "$from")"
     [ "$want" != absent ] || continue
     if [ "$container" = fbx-front-1 ] && [ -n "$page" ]; then want="${page##*@}"; fi
-    line="$(grep -F "FACT running ${container} " <<<"$1" || true)"
-    read -r _ _ _ ref same <<<"$line"
     [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for $repo"
   done < <(running_pairs)
 }
@@ -999,15 +1010,17 @@ c2() {
   pass "the before-record is $age s old, the journal head is $behind rows past the backup, and the start replays $((head - snap)) rows after the newest snapshot"
 }
 u4() {
-  local out refs=() repo
+  local out refs=() repo net
   roll_args "$@"
   hold
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
   while read -r repo; do refs+=("${repo#*=}"); done < "$rolldir/w1-images.env"
   [ "${#refs[@]}" = "${#repos[@]}" ] || refuse "W1's image list does not hold one image for each of the ${#repos[@]} repositories"
+  net="$(net_image_for "$commit")"
+  if [ -n "$net" ]; then refs+=("$net"); fi
   out="$(host_script prepull "${refs[@]}")" || { echo "$out" >&2; refuse "the host could not pull every image"; }
-  [ "$(grep -c 'present=1$' <<<"$out")" = "${#repos[@]}" ] || refuse "not every image is present on the host after the pull: $out"
-  pass "the ${#repos[@]} W1 images are on the host"
+  [ "$(grep -c 'present=1$' <<<"$out")" = "${#refs[@]}" ] || refuse "not every image is present on the host after the pull: $out"
+  pass "the ${#refs[@]} release images are on the host"
 }
 u6() {
   local f dir="/var/tmp/fbx-$id"

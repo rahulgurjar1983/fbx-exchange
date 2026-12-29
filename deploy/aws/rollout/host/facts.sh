@@ -128,7 +128,10 @@ fi
 for c in $(docker ps --format '{{.Names}}'); do
   ref="$(docker inspect -f '{{.Config.Image}}' "$c")"
   [ -n "$ref" ] || continue
-  if ! grep -qxF -- "$ref" <<<"$images" && [ "$c" != fbx-postgres-1 ]; then continue; fi
+  case "$c" in
+    fbx-net-1 | fbx-postgres-1) ;;
+    *) grep -qxF -- "$ref" <<<"$images" || continue ;;
+  esac
   have="$(docker inspect -f '{{.Image}}' "$c")"
   want="$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true)"
   if [ -n "$have" ] && [ "$have" = "$want" ]; then same=yes; else same=no; fi

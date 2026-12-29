@@ -38,6 +38,10 @@ cleanup() {
 trap cleanup EXIT
 umask 022
 git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
+net_image=""
+if [ -z "${3:-}" ] && [ -f "$work/src/deploy/aws/compose.cert.yaml" ]; then
+  net_image="$(python3 -I "$root/deploy/aws/rollout/release.py" "$root" "$commit")"
+fi
 service_paths() {
   case "$1" in
     exchange) printf '%s\n' Dockerfile Cargo.toml Cargo.lock rust-toolchain.toml crates check/production_binary.sh deploy/fbx-chronyc deploy/snapshot ;;
@@ -278,3 +282,4 @@ json.dump(request, sys.stdout)' "fbx-$service" "$commit" "$digest" > "$work/reta
   fi
   echo "fbx-$service $registry/fbx-$service@$digest"
 done
+if [ -n "$net_image" ]; then printf 'net %s\n' "$net_image"; fi

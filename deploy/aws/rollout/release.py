@@ -1,4 +1,6 @@
+import re
 import subprocess
+import sys
 
 FIFTH_IMAGE = "FBX_POSTGRES_IMAGE"
 BACKUP_SETTINGS = ("FBX_DATABASE_BACKUP_BUCKET", "FBX_DATABASE_BACKUP_REGION", "FBX_DATABASE_BACKUP_ENDPOINT")
@@ -13,6 +15,15 @@ CONDITIONAL = (f"FACT image {FIFTH_IMAGE}=", f"VALUE_HOST {FIFTH_IMAGE}",
                *(f"VALUE_HOST {name}" for name in BACKUP_SETTINGS),
                f"VALUE_EXCH {DATA_DIR}",
                *(f"FILE_SHA {name}" for name in OVERLAYS))
+
+
+def net_image(root, rev):
+    r = subprocess.run(["git", "-C", str(root), "show", f"{rev}:deploy/aws/compose.cert.yaml"],
+                       capture_output=True, text=True)
+    net = re.search(r"(?m)^  net:\n((?:    [^\n]*\n|\n)*)", r.stdout)
+    image = re.search(r"(?m)^    image: (\S+)", net[1]) if net else None
+    ref = image[1].strip("\"'") if image else ""
+    return ref if re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}", ref) else None
 
 
 def release_uses(root, rev, needle, paths):
@@ -52,3 +63,7 @@ def requirements(root, rev):
     for name, path in OVERLAY_PATHS.items():
         found[f"FILE_SHA {name}"] = release_has(root, rev, path)
     return found
+
+
+if __name__ == "__main__":
+    print(net_image(*sys.argv[1:]) or "")
