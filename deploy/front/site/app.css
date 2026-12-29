@@ -1400,10 +1400,6 @@ details.how p,
 }
 
 @media (max-width: 39.999rem) {
-  .sitebar {
-    height: var(--size-bar-phone);
-  }
-
   html {
     scroll-padding: calc(var(--size-bar-phone) + var(--space-2)) 0 calc(var(--size-tabs) + var(--space-2));
   }
@@ -1605,6 +1601,12 @@ body:has(.trading) > .site-links {
   display: flex;
   align-items: center;
   height: var(--size-bar);
+}
+
+@media (max-width: 39.999rem) {
+  .sitebar {
+    height: var(--size-bar-phone);
+  }
 }
 
 body:has(.sitebar) > header {
