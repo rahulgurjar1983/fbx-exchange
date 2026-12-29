@@ -1396,6 +1396,7 @@ struct AppState {
     opening: Mutex<std::collections::HashSet<String>>,
     feedback: crate::sign_up::EndpointLimits,
     answers: Arc<crate::otel::AnswerMetrics>,
+    leaderboard: tokio::sync::Mutex<crate::leaderboard::Cache>,
 }
 
 struct Opening {
@@ -2309,6 +2310,7 @@ impl App {
                 opening: Mutex::new(std::collections::HashSet::new()),
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
                 answers: Arc::new(crate::otel::AnswerMetrics::new()),
+                leaderboard: tokio::sync::Mutex::new(crate::leaderboard::Cache::default()),
             }),
         };
         tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
@@ -2707,7 +2709,13 @@ impl App {
             post(page_error).layer(axum::middleware::map_response(uncached_response)),
         );
         let routes = if self.state.config.faucet {
-            routes.route("/v1/faucet", post(faucet))
+            routes
+                .route("/v1/faucet", post(faucet))
+                .route("/v1/leaderboard", get(leaderboard))
+                .route(
+                    "/v1/leaderboard/me",
+                    get(leaderboard_me).post(leaderboard_profile),
+                )
         } else {
             routes
         };
@@ -8731,6 +8739,330 @@ async fn orders_history_page(
     Ok(json!({
         "entries": entries,
         "next": page_next(more, last),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    }))
+}
+
+/// The records the leaderboard folds, in sequence order, after the last one it has.
+const LEADERBOARD_SQL: &str = "SELECT seq, line FROM journal WHERE kind = ANY($1::text[]) \
+    AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
+
+fn leaderboard_gone() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "no leaderboard here")
+}
+
+fn leaderboard_open(st: &AppState) -> Result<Option<u64>, ApiError> {
+    let band = st.band.rx.borrow();
+    if band.2.0 {
+        return Err(leaderboard_gone());
+    }
+    Ok(band.0.as_ref().map(|(price, _)| price.ticks()))
+}
+
+fn period_query(q: &HashMap<String, String>) -> Result<crate::leaderboard::Period, ApiError> {
+    let Some(text) = q.get("period") else {
+        return Ok(crate::leaderboard::Period::All);
+    };
+    crate::leaderboard::Period::parse(text).ok_or_else(|| bad_body("period is all, day or week"))
+}
+
+async fn leaderboard_fold(st: &AppState) -> Result<(), ApiError> {
+    let mut cache = st.leaderboard.lock().await;
+    let fresh = cache
+        .refreshed
+        .is_some_and(|at| at.elapsed() < crate::leaderboard::REFRESH);
+    if fresh {
+        return Ok(());
+    }
+    let kinds: Vec<String> = crate::leaderboard::KINDS
+        .iter()
+        .map(|kind| (*kind).to_owned())
+        .collect();
+    let upper = i64::try_from(st.public_cap_seq()).unwrap_or(i64::MAX);
+    let unavailable = || ApiError::unavailable("the journal is unavailable");
+    loop {
+        let after = i64::try_from(cache.cursor).unwrap_or(i64::MAX);
+        if after >= upper {
+            break;
+        }
+        let rows = st
+            .bounded(
+                "the journal is unavailable",
+                st.journal.query(
+                    LEADERBOARD_SQL,
+                    &[&kinds, &after, &upper, &crate::leaderboard::PAGE],
+                ),
+            )
+            .await?;
+        for row in &rows {
+            let seq = u64::try_from(row.get::<_, i64>(0)).map_err(|_e| unavailable())?;
+            let line: String = row.get(1);
+            let record: Value = serde_json::from_str(&line).map_err(|_e| unavailable())?;
+            cache.board.fold(&record).map_err(|_e| unavailable())?;
+            cache.cursor = seq;
+        }
+        let full = i64::try_from(rows.len()).is_ok_and(|n| n >= crate::leaderboard::PAGE);
+        if !full {
+            cache.cursor = u64::try_from(upper).unwrap_or(cache.cursor);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    if cache.salt.is_empty() {
+        cache.salt = st.bounded(STORE, st.keys.leaderboard_salt()).await?;
+    }
+    cache.refreshed = Some(std::time::Instant::now());
+    Ok(())
+}
+
+type Standings = (
+    Vec<crate::leaderboard::Row>,
+    Vec<u8>,
+    HashMap<String, crate::leaderboard::Profile>,
+    Option<u64>,
+);
+
+async fn leaderboard_read(
+    st: &AppState,
+    period: crate::leaderboard::Period,
+) -> Result<Standings, ApiError> {
+    let reference = leaderboard_open(st)?;
+    leaderboard_fold(st).await?;
+    let (now, _fault) = (st.band.wall)();
+    let now = i64::try_from(now.get()).unwrap_or(i64::MAX);
+    let (rows, salt, reference) = {
+        let cache = st.leaderboard.lock().await;
+        let reference = reference.or(cache.board.reference());
+        (
+            cache.board.rows(reference, period, now),
+            cache.salt.clone(),
+            reference,
+        )
+    };
+    let profiles = st.bounded(STORE, st.keys.leaderboard_profiles()).await?;
+    Ok((rows, salt, profiles, reference))
+}
+
+async fn leaderboard(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match leaderboard_answer(&st, &headers, peer.ip(), query).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn leaderboard_answer(
+    st: &AppState,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    public_limit(st, headers, ip)?;
+    let Ok(Query(q)) = query else {
+        return Err(bad_body("invalid query"));
+    };
+    let period = period_query(&q)?;
+    let sort = if let Some(text) = q.get("sort") {
+        let Some(sort) = crate::leaderboard::Sort::parse(text) else {
+            return Err(bad_body("sort is return or risk"));
+        };
+        sort
+    } else {
+        crate::leaderboard::Sort::Return
+    };
+    let limit = query_number(&q, "limit")?.map_or(crate::leaderboard::DEFAULT_LIMIT, |n| {
+        usize::try_from(n)
+            .unwrap_or(crate::leaderboard::MAX_LIMIT)
+            .clamp(1, crate::leaderboard::MAX_LIMIT)
+    });
+    let (rows, salt, profiles, reference) = leaderboard_read(st, period).await?;
+    let mut board = crate::leaderboard::render(&rows, &profiles, &salt, period, sort, limit);
+    if let Value::Object(map) = &mut board {
+        map.extend([
+            (
+                "reference".to_owned(),
+                reference.map_or(Value::Null, |ticks| json!(decimal(u128::from(ticks), 2))),
+            ),
+            (
+                "watermark".to_owned(),
+                position_json(st.acknowledged(), &st.generation),
+            ),
+            ("generation".to_owned(), json!(st.generation)),
+        ]);
+    }
+    Ok(board)
+}
+
+async fn leaderboard_me(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    match leaderboard_me_answer(&st, account, query).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn leaderboard_me_answer(
+    st: &AppState,
+    account: AccountId,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    let Ok(Query(q)) = query else {
+        return Err(bad_body("invalid query"));
+    };
+    let period = period_query(&q)?;
+    let (rows, salt, profiles, _reference) = leaderboard_read(st, period).await?;
+    let mut me = crate::leaderboard::standing(
+        &rows,
+        &profiles,
+        &salt,
+        period,
+        crate::leaderboard::Sort::Return,
+        &format!("{:032x}", account.get()),
+    );
+    let changeable = st
+        .bounded(STORE, st.keys.leaderboard_changeable_at(account.get()))
+        .await?;
+    if let Value::Object(map) = &mut me {
+        map.extend([
+            ("name_changeable_at".to_owned(), json!(changeable)),
+            (
+                "watermark".to_owned(),
+                position_json(st.acknowledged(), &st.generation),
+            ),
+            ("generation".to_owned(), json!(st.generation)),
+        ]);
+    }
+    Ok(me)
+}
+
+fn profile_sent(body: &[u8]) -> Result<(Option<String>, Option<bool>), ApiError> {
+    let sent = "send a name, whether to hide, or both";
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let Some(fields) = v.as_object() else {
+        return Err(bad_body(sent));
+    };
+    if fields.keys().any(|key| key != "name" && key != "hidden") {
+        return Err(bad_body(sent));
+    }
+    let name = match v.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(bad_body("name is text")),
+    };
+    let hidden = match v.get("hidden") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(bad_body("hidden is true or false")),
+    };
+    if name.is_none() && hidden.is_none() {
+        return Err(bad_body(sent));
+    }
+    Ok((name, hidden))
+}
+
+async fn leaderboard_profile(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    match leaderboard_profile_answer(&st, account, &body).await {
+        Ok(v) => public_no_store((StatusCode::OK, Json(v)).into_response()),
+        Err(e) => public_no_store(st.error(e)),
+    }
+}
+
+async fn leaderboard_profile_answer(
+    st: &AppState,
+    account: AccountId,
+    body: &[u8],
+) -> Result<Value, ApiError> {
+    st.leased()?;
+    leaderboard_open(st)?;
+    let (name, hidden) = profile_sent(body)?;
+    if let Some(name) = &name
+        && let Err(fault) = crate::leaderboard::check_name(name)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name_unfit",
+            fault.words(),
+        ));
+    }
+    let set = tokio::time::timeout(
+        st.config.lookup_bound,
+        st.keys
+            .leaderboard_set(account.get(), name.as_deref(), hidden),
+    )
+    .await
+    .map_err(|_elapsed| ApiError::unavailable(STORE))?;
+    match set {
+        Ok(()) => {}
+        Err(crate::leaderboard::Refusal::Taken) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "name_taken",
+                "another account has that name",
+            ));
+        }
+        Err(crate::leaderboard::Refusal::ChangedToday) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "name_changed_today",
+                "a name can change once a day",
+            ));
+        }
+        Err(crate::leaderboard::Refusal::Store(_)) => return Err(ApiError::unavailable(STORE)),
+    }
+    let id = format!("{:032x}", account.get());
+    let profile = st
+        .bounded(STORE, st.keys.leaderboard_profiles())
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    let changeable = st
+        .bounded(STORE, st.keys.leaderboard_changeable_at(account.get()))
+        .await?;
+    let shown = if let Some(name) = profile.name {
+        name
+    } else {
+        let salt = st.bounded(STORE, st.keys.leaderboard_salt()).await?;
+        crate::leaderboard::default_name(&salt, &id)
+    };
+    Ok(json!({
+        "name": shown,
+        "hidden": profile.hidden,
+        "name_changeable_at": changeable,
         "watermark": position_json(st.acknowledged(), &st.generation),
         "generation": st.generation,
     }))

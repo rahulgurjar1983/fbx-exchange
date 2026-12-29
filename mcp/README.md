@@ -22,7 +22,8 @@ For hosts that use an `mcpServers` configuration, the public tools need only thi
 ```
 
 `get_market` returns the market settings, reference price and `seal_interval_ms` batch cadence.
-`get_live` returns the exchange process state. Both are public.
+`get_leaderboard` reads the public leaderboard of profit and loss on test money, with its `period`, `limit` and `sort`.
+`get_live` returns the exchange process state. These three are public.
 
 To use account tools, make a key in the pilot's Account view. Set `FBX_KEY` to the key ID and
 `FBX_SECRET` to the secret in the environment the host passes to the server. Use your host's secret

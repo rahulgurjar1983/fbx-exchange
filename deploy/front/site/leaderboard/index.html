@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaderboard - FbatchEx</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main class="plain lb">
+<h2>Leaderboard</h2>
+<p class="hint">This is test money. There are no prizes and nothing here has any value.</p>
+<p id="lb-how"></p>
+<nav class="lb-controls" aria-label="Leaderboard options">
+<span class="lb-group" id="lb-periods"></span>
+<span class="lb-group" id="lb-sorts"></span>
+</nav>
+<p role="status" id="lb-status">Loading the leaderboard.</p>
+<section id="lb-ranked" hidden>
+<h3 id="lb-ranked-title">Ranked</h3>
+<div class="lb-wrap"><table aria-labelledby="lb-ranked-title"><thead id="lb-ranked-head"></thead><tbody id="lb-ranked-body"></tbody></table></div>
+</section>
+<section id="lb-apart" hidden>
+<h3 id="lb-apart-title">Listed apart, not ranked</h3>
+<div class="lb-wrap"><table aria-labelledby="lb-apart-title"><thead id="lb-apart-head"></thead><tbody id="lb-apart-body"></tbody></table></div>
+</section>
+<section id="lb-operator" hidden>
+<h3 id="lb-operator-title">The operator's bot</h3>
+<p class="hint">The operator runs a bot on test funds. It is shown here and is never ranked.</p>
+<div class="lb-wrap"><table aria-labelledby="lb-operator-title"><thead id="lb-operator-head"></thead><tbody id="lb-operator-body"></tbody></table></div>
+</section>
+<section id="lb-me" hidden>
+<h3 id="lb-me-title">Your place</h3>
+<p id="lb-me-line"></p>
+<form id="lb-form">
+<p><label for="lb-name">Public name (3 to 20 letters, digits or dashes, once a day)</label>
+<input id="lb-name" name="name" type="text" autocomplete="off" maxlength="20"></p>
+<p><label><input id="lb-hidden" name="hidden" type="checkbox"> Hide me from the leaderboard</label></p>
+<p><button type="submit">Save</button></p>
+<p role="status" id="lb-form-status"></p>
+</form>
+</section>
+<noscript><p>This page needs JavaScript. The same numbers are at <a class="touch" href="/v1/leaderboard">/v1/leaderboard</a>.</p></noscript>
+<p><a class="touch" href="/">Back to the exchange</a></p>
+</main>
+<script src="/leaderboard/board.js"></script>
+</body>
+</html>

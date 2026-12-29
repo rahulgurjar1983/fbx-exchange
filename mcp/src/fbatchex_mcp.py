@@ -155,6 +155,17 @@ def main():
     async def get_live() -> CallToolResult:
         return await exchange.call("GET", "/v1/live")
 
+    @server.tool(
+        description="Read the public leaderboard of profit and loss on test money (not on production). Test money only, no prizes.",
+        annotations=READ_ONLY,
+    )
+    async def get_leaderboard(
+        period: Annotated[Literal["all", "day", "week"], Field(description="The span the board counts.")] = "all",
+        limit: Annotated[int, Field(strict=True, ge=1, le=200, description="The most rows in each list.")] = 50,
+        sort: Annotated[Literal["return", "risk"], Field(description="Return on funds claimed, or profit over worst drawdown.")] = "return",
+    ) -> CallToolResult:
+        return await exchange.call("GET", f"/v1/leaderboard?period={period}&limit={limit}&sort={sort}")
+
     @server.tool(description="Place a limit order with a trade key. Keep the client ID when resolving a lost reply. Test money only.")
     async def place_order(
         client_id: Annotated[int, Field(strict=True, ge=0, le=MAX_WIRE_INTEGER, description="Your stable order ID for deduplication.")],

@@ -1729,3 +1729,14 @@ p.line {
     border-top: var(--border-width) solid var(--color-border);
   }
 }
+
+.lb-controls { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin: 1rem 0; }
+.lb-group { display: inline-flex; flex-wrap: wrap; gap: 0.5rem; }
+.lb-group button { min-height: 44px; min-width: 44px; }
+.lb-group button[aria-pressed="true"] { font-weight: 700; text-decoration: underline; }
+.lb-wrap { overflow-x: auto; max-width: 100%; }
+.lb table { border-collapse: collapse; width: 100%; }
+.lb th, .lb td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
+.lb-own { font-weight: 700; background: color-mix(in srgb, currentColor 12%, transparent); }
+.lb input[type="text"] { min-height: 44px; max-width: 100%; }
+.lb form button { min-height: 44px; min-width: 44px; }

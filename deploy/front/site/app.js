@@ -879,6 +879,8 @@
 
   function learnMode(data) {
     if (!data || typeof data !== "object") return;
+    const board = document.getElementById("lb-link");
+    if (board) board.hidden = data.faucet !== true;
     const mode = data.mode === "mainnet" || data.mode === "certification" ? data.mode : "unknown";
     if (MODE === mode) return;
     MODE = mode;
@@ -1478,7 +1480,8 @@
       el("div", { class: "col c1" },
         card("c-bal", "desk funds",
           head("c-bal", ["Balances"], el("span", { id: "faucet-slot" })),
-          balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" })),
+          balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
+          el("p", { class: "hint", id: "rank-line", "aria-label": "Leaderboard rank", hidden: "" })),
         card("c-how", "desk",
           head("c-how", ["How this market works"]),
           el("p", { class: "how-line", text: `Everyone in a batch gets one price, a seal every ${seconds(s.sealMs)}.` }),
@@ -1542,6 +1545,34 @@
     applyView();
     renderTicket();
     renderLive();
+    readRank();
+  }
+
+  let rankTimer = null;
+
+  async function readRank() {
+    const mine = s;
+    if (rankTimer) clearTimeout(rankTimer);
+    rankTimer = null;
+    const line = document.getElementById("rank-line");
+    if (!line || !mine.market || mine.market.faucet !== true) return;
+    let r = null;
+    try {
+      r = await request("GET", "/v1/leaderboard/me");
+    } catch (e) {
+      r = null;
+    }
+    if (s !== mine || document.getElementById("rank-line") !== line) return;
+    const d = r && r.status === 200 ? r.data : null;
+    if (!d || typeof d.pnl !== "string") {
+      line.hidden = true;
+    } else {
+      const sign = d.pnl.startsWith("-") ? "" : "+";
+      const place = Number.isInteger(d.rank) ? `Leaderboard rank ${d.rank}` : "Not ranked yet";
+      line.replaceChildren(`${place}, profit and loss ${sign}${d.pnl.replace(/(\.\d\d)\d*$/, "$1")} USDT. `, el("a", { href: "/leaderboard/index.html", text: "Leaderboard" }));
+      line.hidden = false;
+    }
+    rankTimer = setTimeout(readRank, 60000);
   }
 
   function noAssetBalance(b, asset) {
