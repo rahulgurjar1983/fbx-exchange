@@ -284,8 +284,14 @@ def reloads_only_changed_containers():
         got = handlers.get(handler, {})
         command = got.get("ansible.builtin.command")
         argv = command.get("argv") if isinstance(command, dict) else None
-        if argv != ["docker", "restart", container]:
-            problems.append(f"pilot.yml's {handler!r} handler is {got!r}, not docker restart {container}: its bind-mounted files changed")
+        if argv != ["/opt/fbx/deploy/restart-unless-started.sh", container, "{{ ansible_facts.date_time.epoch }}"]:
+            problems.append(f"pilot.yml's {handler!r} handler is {got!r}, not restart-unless-started.sh for {container} with the play's start time: a container the stack reload already started must not start again")
+    order = [h["name"] for h in play["handlers"]]
+    if "Restart the stack" not in order or any(order.index(h) < order.index("Restart the stack") for h in ("Restart the front", "Restart Kratos") if h in order):
+        problems.append(f"pilot.yml runs its handlers in the order {order}; the stack's reload must come before the front's and Kratos's restarts, so those can see what the reload started")
+    placed = [t for t in play["tasks"] if (t.get("ansible.builtin.copy") or {}).get("dest") == "/opt/fbx/deploy/restart-unless-started.sh"]
+    if len(placed) != 1 or placed[0]["ansible.builtin.copy"].get("src") != "{{ aws }}/restart-unless-started.sh" or placed[0]["ansible.builtin.copy"].get("mode") != "0755":
+        problems.append(f"pilot.yml does not place restart-unless-started.sh once, mode 0755, from the aws directory: {placed!r}")
     tasks = {t["name"]: t for t in play["tasks"]}
     for task, handler in (("The pilot's site file", "Restart the front"), ("Kratos's identity schema and mail templates", "Restart Kratos"),
                           ("Kratos's pilot configuration", "Restart Kratos")):
@@ -341,8 +347,43 @@ def harness_stubs_every_notified_handler():
     return "P.10 the_pilot_play_harness_stubs_every_handler_its_tasks_notify", problems
 
 
+def restart_unless_started():
+    problems = []
+    script = AWS / "restart-unless-started.sh"
+    if not script.is_file():
+        return "P.11 a_container_the_stack_reload_started_is_not_restarted_again_in_the_same_play", [f"{script} does not exist"]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "bin").mkdir()
+        stub = tmp / "bin" / "docker"
+        stub.write_text('#!/bin/sh\necho "$*" >> "$FAKE/calls"\ncase "$1" in\n  inspect) [ -f "$FAKE/missing" ] && exit 1; cat "$FAKE/started" ;;\n  restart) echo "$2" ;;\nesac\n')
+        stub.chmod(0o755)
+        since = 1798552800
+        cases = (("a container that started before the play", "2026-12-29T13:00:00.123456789Z", "restarted fbx-front-1", True),
+                 ("a container the stack reload started after the play began", "2026-12-29T14:00:30.987654321Z", "kept fbx-front-1", False),
+                 ("a container that started in the play's first second", "2026-12-29T14:00:00.000000000Z", "kept fbx-front-1", False))
+        for name, started, said, restarts in cases:
+            (tmp / "started").write_text(started + "\n")
+            (tmp / "calls").write_text("")
+            run = subprocess.run(["/bin/sh", str(script), "fbx-front-1", str(since)], capture_output=True, text=True,
+                                 env={"PATH": f"{tmp / 'bin'}:/usr/bin:/bin", "FAKE": str(tmp)})
+            calls = (tmp / "calls").read_text().splitlines()
+            did = "restart fbx-front-1" in calls
+            if run.returncode != 0 or not run.stdout.startswith(said) or did != restarts:
+                problems.append(f"{name}: exit {run.returncode}, said {run.stdout!r}, calls {calls}; want {said!r} and restart {restarts}")
+        (tmp / "missing").write_text("")
+        run = subprocess.run(["/bin/sh", str(script), "fbx-front-1", str(since)], capture_output=True, text=True,
+                             env={"PATH": f"{tmp / 'bin'}:/usr/bin:/bin", "FAKE": str(tmp)})
+        if run.returncode == 0 or "restart fbx-front-1" in (tmp / "calls").read_text().splitlines():
+            problems.append(f"a container Docker cannot find should fail the handler, not pass: exit {run.returncode}")
+        run = subprocess.run(["/bin/sh", str(script), "fbx-front-1"], capture_output=True, text=True, env={"PATH": f"{tmp / 'bin'}:/usr/bin:/bin", "FAKE": str(tmp)})
+        if run.returncode == 0:
+            problems.append("a call without the play's start time should fail")
+    return "P.11 a_container_the_stack_reload_started_is_not_restarted_again_in_the_same_play", problems
+
+
 def main():
-    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised(), reloads_only_changed_containers(), harness_stubs_every_notified_handler()]
+    results = [call_log(), recipients(), play_options(), stanza_after_the_restart(), stanza_says_why_it_cannot_run(), cipher_pass_guard(), hosts_carry_the_checkout_label(), terms_mount_normalised(), reloads_only_changed_containers(), harness_stubs_every_notified_handler(), restart_unless_started()]
     failed = [name for name, problems in results if problems]
     for name, problems in results:
         if problems:
@@ -359,6 +400,7 @@ def main():
     print("PASS P.8 the_terms_mount_compares_without_the_omitted_create_host_path_false: a Compose config omitting create_host_path false matches the pinned terms mount, and one that creates the host path is refused")
     print("PASS P.9 a_release_reloads_the_stack_and_restarts_only_the_front_or_kratos_when_their_mounted_files_change: the stack unit's ExecReload runs the same compose up -d as ExecStart with no down, the play reloads fbx-pilot, and only the front and Kratos restart for their mounted files")
     print("PASS P.10 the_pilot_play_harness_stubs_every_handler_its_tasks_notify: pilot_play.py's harness gives a stub for every handler the play's tasks notify, so Ansible never refuses a missing handler")
+    print("PASS P.11 a_container_the_stack_reload_started_is_not_restarted_again_in_the_same_play: restart-unless-started.sh restarts a container that began before the play and keeps one the reload already started")
 
 
 if __name__ == "__main__":

@@ -161,6 +161,12 @@
         - { src: "{{ aws }}/compose.pilot-terms.yaml", dest: compose.pilot-terms.yaml }
       notify: Restart the stack
 
+    - name: The script that restarts a container only if this play has not started it
+      ansible.builtin.copy:
+        src: "{{ aws }}/restart-unless-started.sh"
+        dest: /opt/fbx/deploy/restart-unless-started.sh
+        mode: "0755"
+
     - name: The pilot's site file
       ansible.builtin.template:
         src: "{{ aws }}/Caddyfile.pilot.j2"
@@ -225,19 +231,23 @@
         name: systemd-resolved
         state: restarted
 
-    - name: Restart the front
-      ansible.builtin.command:
-        argv: [docker, restart, fbx-front-1]
-      when: running
-
-    - name: Restart Kratos
-      ansible.builtin.command:
-        argv: [docker, restart, fbx-kratos-1]
-      when: running
-
     - name: Restart the stack
       ansible.builtin.systemd_service:
         name: fbx-pilot
         state: reloaded
         daemon_reload: true
+      when: running
+
+    - name: Restart the front
+      ansible.builtin.command:
+        argv: [/opt/fbx/deploy/restart-unless-started.sh, fbx-front-1, "{{ ansible_facts.date_time.epoch }}"]
+      register: front_restart
+      changed_when: front_restart.stdout.startswith('restarted')
+      when: running
+
+    - name: Restart Kratos
+      ansible.builtin.command:
+        argv: [/opt/fbx/deploy/restart-unless-started.sh, fbx-kratos-1, "{{ ansible_facts.date_time.epoch }}"]
+      register: kratos_restart
+      changed_when: kratos_restart.stdout.startswith('restarted')
       when: running
