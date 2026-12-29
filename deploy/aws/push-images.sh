@@ -98,6 +98,40 @@ ecr_digest() {
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $registry/$1:$2, not sha256 and 64 hex digits" >&2; exit 1; }
   printf '%s\n' "$digest"
 }
+registry_manifest() {
+  aws ecr batch-get-image --region "$region" --repository-name "$1" --image-ids "imageDigest=$2" --query 'images[0]' --output json |
+    python3 -I -c '
+import json, sys
+image = json.load(sys.stdin)
+if not image or not image.get("imageManifest"):
+    sys.exit(f"batch-get-image returned no manifest for {sys.argv[1]}@{sys.argv[2]}")
+sys.stdout.write(image["imageManifest"])' "$1" "$2"
+}
+registry_label() {
+  local repo="$1" digest="$2" manifest next config url
+  manifest="$(registry_manifest "$repo" "$digest")"
+  next="$(python3 -I -c '
+import json, sys
+m = json.loads(sys.stdin.read())
+if "manifests" not in m:
+    sys.exit(0)
+entries = [e for e in m["manifests"] if "vnd.docker.reference.type" not in (e.get("annotations") or {})]
+amd64 = [e for e in entries if (e.get("platform") or {}).get("architecture") == "amd64"]
+chosen = (amd64 or entries or [None])[0]
+if chosen is None:
+    sys.exit(f"{sys.argv[1]}@{sys.argv[2]} is an index with no image manifest")
+print(chosen["digest"])' "$repo" "$digest" <<<"$manifest")"
+  if [ -n "$next" ]; then manifest="$(registry_manifest "$repo" "$next")"; fi
+  config="$(python3 -I -c '
+import json, sys
+print(json.loads(sys.stdin.read())["config"]["digest"])' <<<"$manifest")"
+  url="$(aws ecr get-download-url-for-layer --region "$region" --repository-name "$repo" --layer-digest "$config" --query downloadUrl --output text)"
+  python3 -I -c '
+import json, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=60) as response:
+    blob = json.load(response)
+print(((blob.get("config") or {}).get("Labels") or {}).get("org.opencontainers.image.revision", ""))' "$url"
+}
 prior="${FBX_PILOT_RELEASE:-}"
 if [ -n "$prior" ] && ! { [[ "$prior" =~ ^[0-9a-f]{40}$ ]] && git -C "$root" cat-file -e "$prior^{commit}" 2>/dev/null; }; then
   echo "FBX_PILOT_RELEASE is '$prior', not a full commit this checkout holds" >&2
@@ -193,8 +227,7 @@ for service in "${services[@]}"; do
   target="$registry/fbx-$service:$commit"
   if [ "${held[$service]}" = yes ]; then
     digest="$(ecr_digest "fbx-$service" "$commit")"
-    docker pull -q "$registry/fbx-$service@$digest" >/dev/null
-    label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
+    label="$(registry_label "fbx-$service" "$digest")"
     same=no
     if [ "$label" = "${revision[$service]}" ]; then same=yes; fi
     if [ "$same" = no ] && [[ "$label" =~ ^[0-9a-f]{40}$ ]] && [ "$(input_revision "$service" "$label")" = "${revision[$service]}" ]; then same=yes; fi
@@ -205,6 +238,7 @@ for service in "${services[@]}"; do
   fi
 done
 for service in "${services[@]}"; do
+  [ "${held[$service]}" != yes ] || continue
   if ! why="$(runs_as_deployed "$service" "${deploy[$service]}" 2>&1 >/dev/null)"; then
     why="${why//$'\n'/; }"
     if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
