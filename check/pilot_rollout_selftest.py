@@ -1022,9 +1022,11 @@ def image_lines(tag):
 
 
 def running_lines(tag):
-    return "".join(f"FACT running {name} {REGISTRY}/{repo}@{digest(repo, tag)} yes\n"
-                   for name, repo in (("fbx-exchange-1", "fbx-exchange"), ("fbx-front-1", "fbx-front"), ("fbx-net-1", "fbx-front"),
-                                      ("fbx-postgres-1", "fbx-postgres")))
+    pin = re.search(r"(?m)^  net:\n(?:    [^\n]*\n)*?    image: (\S+)", (AWS / "compose.cert.yaml").read_text())[1]
+    return "".join(f"FACT running {name} {ref} yes\n"
+                   for name, ref in (("fbx-exchange-1", f"{REGISTRY}/fbx-exchange@{digest('fbx-exchange', tag)}"),
+                                     ("fbx-front-1", f"{REGISTRY}/fbx-front@{digest('fbx-front', tag)}"), ("fbx-net-1", pin),
+                                     ("fbx-postgres-1", f"{REGISTRY}/fbx-postgres@{digest('fbx-postgres', tag)}")))
 
 
 IDS = ["a1" * 8, "b2" * 8, "c3" * 8]
