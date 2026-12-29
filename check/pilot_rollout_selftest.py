@@ -5328,6 +5328,8 @@ def tasks_rig(tmp, name, change, spec):
                 content = content.replace(digest(repo, FROM_SHA), digest(repo, frm))
             content = content.replace(f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', frm)} yes",
                                       f"FACT running fbx-net-1 {NET_IMAGE_PIN(r.root)} yes")
+            if file == "prepull":
+                content = content.replace("DONE\n", f"PULL rc=0 1.3 s {NET_IMAGE_PIN(r.root)} present=1\nDONE\n")
             (r.fake / "host" / phase / f"{file}.txt").write_text(content)
     return r
 
