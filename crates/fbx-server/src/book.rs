@@ -3233,6 +3233,10 @@ impl Book {
     /// Applies an outcome and writes its transaction: the outcome with its curves, fills,
     /// rotation changes, expiries and balances, then the queued requests in writer order
     /// (Records 4).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one transaction in the record order Records 4 fixes"
+    )]
     pub(crate) fn settle(
         &mut self,
         tx: &mut Tx,
