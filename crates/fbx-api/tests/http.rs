@@ -1814,6 +1814,131 @@ async fn the_candles_read_walks_fills_newest_first_and_stops_at_its_limit() {
     assert!(!shown.contains("Seq Scan"), "{shown}");
 }
 
+async fn sparse_trade_journal() -> (Dropped, Client) {
+    let tag: u64 = rand::rng().random();
+    let (url, db) = database(tag, "sparse_trades").await;
+    let mut client = connect(&url).await;
+    install(&mut client, &format!("fbx_writer_{tag:016x}"), "test")
+        .await
+        .expect("install the journal");
+    client
+        .batch_execute(
+            "INSERT INTO journal (seq, generation, line, hash, epoch)
+             SELECT seq, decode(repeat('01', 16), 'hex'),
+                 CASE
+                     WHEN seq IN (2, 40006) THEN '{\"kind\":\"outcome\",\"body\":{\"result\":\"clear\"}}'
+                     WHEN seq IN (3, 4, 40007, 40008) THEN '{\"kind\":\"fill\"}'
+                     WHEN seq % 2 = 0 THEN '{\"kind\":\"outcome\",\"body\":{\"result\":\"no_trade\"}}'
+                     ELSE '{\"kind\":\"seal\"}'
+                 END,
+                 sha256(seq::text::bytea), 1
+             FROM generate_series(1, 40008) AS seq;
+             ANALYZE journal",
+        )
+        .await
+        .expect("two clears with 20,000 empty batches between them");
+    (db, client)
+}
+
+fn market_read_sql(name: &str) -> String {
+    let declaration = format!("const {name}: &str = \"");
+    let (_, source) = include_str!("../src/http.rs")
+        .split_once(declaration.as_str())
+        .expect("the query used by the route");
+    let (query, _) = source.split_once("\";").expect("the end of the query");
+    query.replace("\\\n", " ")
+}
+
+async fn assert_market_read_blocks(
+    client: &Client,
+    name: &str,
+    query: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) {
+    let plan = client
+        .query(
+            &format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) {query}"),
+            params,
+        )
+        .await
+        .expect("execute the lookup")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let blocks: u64 = plan
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("Buffers: shared "))
+        .expect("journal buffers in the plan")
+        .split_whitespace()
+        .filter_map(|field| {
+            field
+                .strip_prefix("hit=")
+                .or_else(|| field.strip_prefix("read="))
+        })
+        .map(|count| count.parse::<u64>().expect("a buffer count"))
+        .sum();
+    assert!(blocks <= 64, "{name} touched {blocks} blocks: {plan}");
+    assert!(plan.contains("journal_kind_seq"), "{plan}");
+}
+
+#[tokio::test]
+async fn the_trades_read_skips_empty_batches_between_clears() {
+    let (_db, client) = sparse_trade_journal().await;
+    let query = market_read_sql("TRADES_SQL");
+    assert_market_read_blocks(&client, "two trades", &query, &[&40_006_i64, &2_i64]).await;
+    for (upper, fetch, expected) in [
+        (40_008_i64, 1_i64, vec![40_006_i64]),
+        (40_006, 2, vec![40_006, 2]),
+        (40_005, 2, vec![2]),
+        (1, 2, vec![]),
+    ] {
+        let outcomes: Vec<i64> = client
+            .query(&query, &[&upper, &fetch])
+            .await
+            .expect("read the trade page")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(outcomes, expected, "upper {upper}, fetch {fetch}");
+    }
+}
+
+#[tokio::test]
+async fn private_market_reads_seek_the_outcome_of_a_late_fill() {
+    let (_db, client) = sparse_trade_journal().await;
+    let owner = format!("{:032x}", A.get());
+    client
+        .execute(
+            "INSERT INTO journal (seq, generation, line, hash, epoch)
+             SELECT seq, decode(repeat('01', 16), 'hex'),
+                 CASE
+                     WHEN seq = 40009 THEN '{\"kind\":\"order_accepted\"}'
+                     WHEN seq = 40010 THEN '{\"kind\":\"seal\"}'
+                     WHEN seq = 40011 THEN '{\"kind\":\"outcome\",\"body\":{\"result\":\"clear\",\"batch_seq\":40010}}'
+                     ELSE jsonb_build_object('kind', 'fill', 'body', jsonb_build_object('order', 40009),
+                         'account', CASE WHEN seq = 48011 THEN $1::text END)::text
+                 END,
+                 sha256(seq::text::bytea), 1
+             FROM generate_series(40009, 48011) AS seq",
+            &[&owner],
+        )
+        .await
+        .expect("a clear with 8,000 fills");
+    client
+        .batch_execute("ANALYZE journal")
+        .await
+        .expect("analyze");
+    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&owner, &48_011_i64, &2_i64];
+    for name in ["FILLS_SQL", "ORDERS_HISTORY_SQL"] {
+        let query = market_read_sql(name);
+        assert_market_read_blocks(&client, name, &query, params).await;
+        let row = client.query_one(&query, params).await.expect("one fill");
+        assert_eq!(row.get::<_, i64>(0), 48_011, "{name}");
+        assert_eq!(row.get::<_, Option<bool>>(2), Some(true), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_chunked_body_is_refused_as_ambiguous_framing() {
     let s = server().await;
