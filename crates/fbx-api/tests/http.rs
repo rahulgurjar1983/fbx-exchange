@@ -24566,6 +24566,7 @@ async fn an_api_without_the_faucet_has_no_leaderboard_route() {
     for (method, target) in [
         ("GET", "/v1/leaderboard"),
         ("GET", "/v1/leaderboard?period=day"),
+        ("GET", "/v1/leaderboard?period=week"),
         ("GET", "/v1/leaderboard/me"),
         ("POST", "/v1/leaderboard/me"),
     ] {
@@ -24668,6 +24669,72 @@ async fn the_leaderboard_route_leaks_no_account_key_or_address() {
 async fn set_name(s: &Server, key: &Key, name: &str) -> (u16, Value) {
     s.call(key, "POST", "/v1/leaderboard/me", json!({"name": name}))
         .await
+}
+
+#[tokio::test]
+async fn the_weekly_leaderboard_serves_public_challenge_scores_and_keeps_the_bot_apart() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "INSERT INTO leaderboard_profile (account, name, operator) VALUES ($1, 'house-bot', true)",
+            &[&B.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("mark the bot");
+    archived_to_the_head(&s, &clock).await;
+    let head = journal_head(&s).await.seq();
+    clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+    until_market_read(&clock, "the leaderboard has the marked bot", || async {
+        let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+        assert_eq!(status, 200, "{board}");
+        (board["warming"] == json!(false) && board["watermark"]["seq"].as_u64() >= Some(head))
+            .then_some(board)
+    })
+    .await;
+
+    let target = "/v1/leaderboard?period=week&limit=1&sort=risk";
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", target, &[], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(cache_control(&headers), vec!["no-store".to_owned()]);
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    let challenge = &body["challenge"];
+    assert_eq!(
+        challenge["bot_all_time"]["name"],
+        json!("house-bot"),
+        "{body}"
+    );
+    assert_eq!(challenge["this_week"]["bot"]["rank"], Value::Null, "{body}");
+    assert!(challenge["this_week"]["bot"]["pnl"].is_string(), "{body}");
+    assert!(
+        challenge["this_week"]["bot"]["return_percent"].is_string(),
+        "{body}"
+    );
+    assert_eq!(challenge["this_week"]["top"], json!([]), "{body}");
+    assert_eq!(challenge["this_week"]["ahead"], json!(0), "{body}");
+    assert_eq!(challenge["this_week"]["behind"], json!(0), "{body}");
+    assert_eq!(challenge["last_week"]["top"], json!([]), "{body}");
+    for account in [A, B] {
+        assert!(
+            !challenge
+                .to_string()
+                .contains(&format!("{:032x}", account.get()))
+        );
+    }
+    let (status, own) = s
+        .call(
+            &keys[0],
+            "GET",
+            "/v1/leaderboard/me?period=week",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["week_starts_at"], challenge["this_week"]["starts_at"]);
 }
 
 #[tokio::test]

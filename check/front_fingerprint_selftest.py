@@ -113,18 +113,22 @@ def accepted(tmp):
     print(f"PASS: the real site's {len(refs)} references each gain ?v=<the file's sha256> and nothing else changes: {plain}")
 
 
+def shape(headers):
+    return [h.replace(' aria-current="page"', "").replace('id="money">TEST MONEY<', 'id="money" hidden><').replace('<a href="/challenge/">', '<a href="/challenge/" data-challenge-link hidden>') for h in headers]
+
+
 def shared_header(tmp):
     site = fresh(tmp, "header")
     result = run(site)
     if result.returncode != 0:
         fail(f"the site could not be built: {result.stderr.strip()}")
-    front = HEADER.findall((site / "index.html").read_text())
+    front = shape(HEADER.findall((site / "index.html").read_text()))
     if len(front) != 1:
         fail("the built front page must have exactly one header")
     for path in sorted(site.rglob("index.html")):
         markup = path.read_text()
         relative = path.relative_to(site)
-        if HEADER.findall(markup) != front:
+        if shape(HEADER.findall(markup)) != front:
             fail(f"/{relative.as_posix().removesuffix('index.html')} header differs from the front page")
         if (SITE / relative).read_text().count("<site-header></site-header>") != 1:
             fail(f"{relative} does not use the shared header exactly once")

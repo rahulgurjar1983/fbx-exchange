@@ -50,7 +50,21 @@ done
 header="$site/header.html"
 slot='<site-header></site-header>'
 include_header() {
-  sed -i -e "\|^$slot$|r $header" -e "\|^$slot$|d" "$1"
+  part="$(mktemp)"
+  cp "$header" "$part"
+  if [ "$1" != "$page" ]; then
+    rel="${1#"$site"/}"
+    here="/${rel%index.html}"
+    [ "$here" != "/docs/quickstart/" ] || here="/docs/"
+    sed -i "s#<a href=\"$here\">#<a href=\"$here\" aria-current=\"page\">#g" "$part"
+    case "$rel" in
+      terms/index.html)
+        sed -i -e 's#<span class="pill-test" id="money" hidden></span>#<span class="pill-test" id="money">TEST MONEY</span>#' -e 's# data-challenge-link hidden>#>#' "$part"
+        ;;
+    esac
+  fi
+  sed -i -e "\|^$slot$|r $part" -e "\|^$slot$|d" "$1"
+  rm "$part"
 }
 
 if [ -f "$header" ]; then

@@ -269,7 +269,7 @@ fn periods_count_pnl_since_the_period_start() {
     let week = the_board(&board, Period::Week, Sort::Return);
     assert_eq!(
         listed(&week, "unranked", &a_name())["pnl"],
-        json!("304.890000"),
+        json!("204.890000"),
         "{week}"
     );
 }
@@ -541,4 +541,62 @@ fn common_holdings_and_claims_leave_one_ranked_row_and_hide_it_without_promotion
     profile.get_mut(X).expect("alpha").hidden = true;
     let hidden = render(&rows, &profile, SALT, Period::All, Sort::Return, 50);
     assert!(names(&hidden, "ranked").is_empty(), "{hidden}");
+}
+
+#[test]
+fn the_challenge_closes_at_monday_midnight_and_keeps_last_weeks_scores() {
+    let mut board = ranking_fixture();
+    let profiles = profiles();
+    let sunday = "2026-12-27T23:59:59.999999Z";
+    let monday = "2026-12-28T00:00:00.000000Z";
+    for account in [X, Y, O] {
+        trades(&mut board, account, 1, sunday);
+    }
+    for (account, available) in [(X, 10_900_000_000), (Y, 10_100_000_000)] {
+        balance(&mut board, sunday, account, "USDT", available);
+    }
+
+    let before = parse_time(sunday).expect("Sunday");
+    let current = board.linked_rows(None, Period::Week, before, &profiles);
+    assert_eq!(
+        names(
+            &render(&current, &profiles, SALT, Period::Week, Sort::Return, 1),
+            "ranked"
+        ),
+        ["alpha"]
+    );
+
+    trades(&mut board, Y, 1, monday);
+    balance(&mut board, monday, Y, "USDT", 10_300_000_000);
+    let now = parse_time(monday).expect("Monday");
+    let current = board.linked_rows(None, Period::Week, now, &profiles);
+    let all = board.linked_rows(None, Period::All, now, &profiles);
+    let last = board.previous_week_rows(now, &profiles);
+    let challenge = fbx_api::leaderboard::challenge(&all, &current, &last, &profiles, SALT, now);
+
+    assert_eq!(
+        challenge["this_week"]["starts_at"],
+        json!("2026-12-28T00:00:00.000000Z")
+    );
+    assert_eq!(names(&challenge["this_week"], "top"), ["bravo"]);
+    assert_eq!(
+        challenge["this_week"]["top"][0]["return_percent"],
+        json!("2.00")
+    );
+    assert_eq!(
+        challenge["this_week"]["bot"]["return_percent"],
+        json!("0.00")
+    );
+    assert_eq!(challenge["bot_all_time"]["return_percent"], json!("5.00"));
+    assert_eq!(names(&challenge["last_week"], "top"), ["alpha", "bravo"]);
+    assert_eq!(challenge["last_week"]["ahead"], json!(1));
+    assert_eq!(challenge["last_week"]["behind"], json!(1));
+    assert_eq!(challenge["last_week"]["top"][0]["beat_bot"], json!(true));
+    assert_eq!(challenge["last_week"]["top"][1]["beat_bot"], json!(false));
+
+    let mut profiles = profiles;
+    profiles.get_mut(X).expect("alpha").hidden = true;
+    let challenge = fbx_api::leaderboard::challenge(&all, &current, &last, &profiles, SALT, now);
+    assert_eq!(names(&challenge["last_week"], "top"), ["bravo"]);
+    assert_eq!(challenge["last_week"]["ahead"], json!(0));
 }

@@ -1153,7 +1153,7 @@ FRONT_TIME = "2026-12-28T08:33:57.550866Z"
 FRONT_POLL_MS = 5000
 FRONT_LINE = "Reference price from 08:33:57 UTC."
 FRONT_PARTS = ("#front-pitch", "#front-price", "#front-note", "#p-outside", "#front-state span", "#front-facts strong", "#front-facts span", "#front-facts a")
-FRONT_TABS = ["email", "password", "Sign in", "Create an account", "API documentation", "Send feedback", "About this test"]
+FRONT_TABS = ["email", "password", "Sign in", "Create an account", "See the challenge", "API documentation", "Send feedback", "About this test"]
 FORM = ["#email", "#password", "#app button[type=submit]", "#app section > button"]
 FRONT_PLACES = """
 () => ["#email", "#password", "#app button[type=submit]", "#app section > button", "#front-price", "#front-note", "#p-outside"]
@@ -1211,8 +1211,8 @@ def front_live_price(run):
     pace = {500: "twice a second", 1000: "once a second"}.get(ms, f"every {ms / 1000:g} seconds")
     expect(page.locator("#front-pitch")).to_have_text(f"FbatchEx collects BTC/USDT orders and matches them together, {pace}.")
     read = {r.url.removeprefix(b.BASE) for r in run.requests[start:] if "/v1/" in r.url and not r.url.endswith("/v1/page-error")}
-    if read != {"/v1/markets"}:
-        b.fail(f"a signed-out visitor's page read {sorted(read)}, not /v1/markets alone")
+    if read != {"/v1/markets", "/v1/leaderboard?period=week&limit=5"}:
+        b.fail(f"a signed-out visitor's page read {sorted(read)}")
     run.close(ctx)
 
 
@@ -1352,9 +1352,11 @@ def front_order(run):
     for _ in FRONT_TABS:
         page.keyboard.press("Tab")
         tabs.append(page.evaluate("document.activeElement.id || document.activeElement.textContent"))
-    heads = page.locator("main").get_by_role("heading").all_inner_texts()
+    heads = page.locator("main h2, main h3").evaluate_all(
+        "(headings) => headings.filter(h => !h.closest('[data-challenge-scores]')).map(h => h.textContent)"
+    )
     spoken = page.locator("main [aria-live], main [role=status]").count()
-    if tabs != FRONT_TABS or heads != [FRONT_HEAD, "BTC/USDT", "Sign in"] or spoken:
+    if tabs != FRONT_TABS or heads != [FRONT_HEAD, "BTC/USDT", "Sign in", "Beat the bot"] or spoken:
         b.fail(f"Tab reaches {tabs}; the headings read {heads}; {spoken} live regions")
     run.close(ctx)
 
@@ -1373,7 +1375,7 @@ def front_contrast(run):
 
 
 FRONT = [
-    ("FD1 a_signed_out_visitor_sees_the_live_price_and_its_age_from_markets_alone", front_live_price),
+    ("FD1 a_signed_out_visitor_sees_the_live_price_and_its_age_from_markets", front_live_price),
     ("FD2 the_signed_out_price_refreshes_every_5_seconds_and_stops_when_the_screen_goes", front_refreshes),
     ("FD3 an_old_or_missing_price_is_said_to_be_so", front_old_or_missing),
     ("FD4 an_unavailable_exchange_is_said_to_be_so_and_nothing_in_the_form_moves_when_the_price_arrives", front_unavailable),
@@ -1399,13 +1401,14 @@ def front_door(run):
         b.fail(f"{len(failed)} front door checks failed: {failed}")
 
 
-SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Market", "/market/"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
+SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
 SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
     "the Trade, Orders, History, Funds and Account views": ["/", "/#history"],
     "the Leaderboard page": ["/leaderboard/"],
+    "the challenge page": ["/challenge/"],
     "public market data (trades, candles, book)": ["/market/"],
     "the API index": ["/api-index.json"],
     "the API docs": ["/docs/"],
@@ -1430,6 +1433,7 @@ def site_nav_at(page, size, state):
             menu.locator("summary").click()
         nav = page.get_by_role("navigation", name="Site menu", exact=True)
     expect(nav).to_be_visible()
+    expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
     links = nav.get_by_role("link")
     found = []
     seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
@@ -1488,17 +1492,48 @@ def site_features_reached(page):
         b.fail(f"DN2 a_feature_without_a_way_to_reach_it_fails: openapi.json tags are {sorted(tags)}, the inventory lists {sorted(SITE_TAGS)}; list the new group in specs/001zk-page-discover.md and SITE_TAGS")
 
 
-SITE_PAGES = [("/", "Trade"), ("/docs/", "API and agents"), ("/docs/quickstart/", "API and agents"),
-              ("/leaderboard/", "Leaderboard"), ("/terms/", "Help"), ("/market/", "Market")]
+SITE_PAGES = [("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False), ("/leaderboard/", "Leaderboard", True),
+              ("/challenge/", "Challenge", True),
+              ("/terms/", "Help", True), ("/market/", "Market", True)]
 
 
 def site_on_other_pages(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    want = SITE_PRIMARY + SITE_API
+    for path, current, inline in SITE_PAGES:
+        for size in (NARROW, PHONE, DESKTOP):
+            page.set_viewport_size(size)
+            page.goto(path)
+            use_inline = inline and size["width"] >= 1024
+            if use_inline:
+                nav = page.get_by_role("navigation", name="Site", exact=True)
+            else:
+                page.locator("details.sitemenu summary").click()
+                nav = page.get_by_role("navigation", name="Site menu", exact=True)
+            expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
+            links = nav.get_by_role("link")
+            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
+            wanted = SITE_PRIMARY if use_inline else want
+            marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
+            sideways = page.evaluate(NO_SIDEWAYS)
+            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            if seen != wanted or marked != [current] or sideways > 0 or small:
+                b.fail(f"DN5 every_page_has_the_site_navigation: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
+    run.close(ctx)
+    b.passed("DN5 every_page_has_the_site_navigation: the API docs, the quickstart, the Leaderboard, the Challenge, the terms and the Market page each carry the same Site navigation, with their own entry marked current, at 320, 390 and 1280 wide, with 44 px targets and no sideways scroll")
+
+
+HEADER_PAGES = [("/", "Trade"), ("/docs/", "API and agents"), ("/docs/quickstart/", "API and agents"),
+              ("/leaderboard/", "Leaderboard"), ("/challenge/", "Challenge"), ("/terms/", "Help"), ("/market/", "Market")]
+
+
+def shared_header_matches(run):
     ctx, page = run.context(viewport=DESKTOP)
     problems = []
     for size in (NARROW, PHONE, DESKTOP):
         page.set_viewport_size(size)
         reference = None
-        for path, current in SITE_PAGES:
+        for path, current in HEADER_PAGES:
             page.goto(path)
             header = page.locator("body > header")
             wordmark = header.get_by_role("img", name="FbatchEx", exact=True)
@@ -1597,6 +1632,7 @@ def market_page(run):
 
 def public_pages(run):
     site_on_other_pages(run)
+    shared_header_matches(run)
     market_page(run)
 
 
@@ -1702,7 +1738,7 @@ def site_navigation(run, page):
     for size in (NARROW, PHONE, TABLET, DESKTOP):
         site_nav_at(out, size, "signed out")
     run.close(ctx)
-    b.passed("DN1 the_site_navigation_is_on_the_signed_out_page: Trade, Leaderboard, Market, History, API and agents and Help show at 320, 390, 820 and 1280 wide, inline at 1280 and in the Menu panel below 1024, each target at least 44 px, one marked current, no sideways scroll")
+    b.passed("DN1 the_site_navigation_is_on_the_signed_out_page: Trade, Leaderboard, Challenge, Market, History, API and agents and Help show at 320, 390, 820 and 1280 wide, inline at 1280 and in the Menu panel below 1024, each target at least 44 px, one marked current, no sideways scroll")
     b.show(page, "Trade")
     expect(page.locator("#whatsnew")).to_be_hidden()
     for size in (NARROW, PHONE, TABLET, DESKTOP):
@@ -1717,6 +1753,7 @@ def site_navigation(run, page):
     site_nav_keyboard(page)
     b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
     site_on_other_pages(run)
+    shared_header_matches(run)
     market_page(run)
     market_axis_shows_full_prices(run)
     market_depth_stays_near_the_middle(run)

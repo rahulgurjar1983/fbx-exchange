@@ -9,7 +9,9 @@ import os
 import re
 import secrets
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -769,6 +771,9 @@ def leaderboard_journey(run, page):
         page.get_by_role("button", name="Risk-adjusted").click()
     expect(page.locator("#lb-ranked-head")).to_contain_text("Risk score")
     expect(own.locator("td").nth(1)).to_have_text(name)
+    challenge_journey(run, page, name)
+    page.goto("/leaderboard/")
+    expect(page.locator("#lb-me-line")).to_contain_text(name)
     page.get_by_label("Hide me from the leaderboard").check()
     page.locator("#lb-form button").click()
     expect(page.locator("#lb-form-status")).to_have_text("Saved.")
@@ -782,6 +787,92 @@ def leaderboard_journey(run, page):
     expect(visitor.locator("#lb-me")).to_be_hidden()
     ctx.close()
     passed("the leaderboard ranks trades, highlights the signed-in trader and removes the row after opt-out")
+
+
+def challenge_journey(run, signed_in, name):
+    for width in (320, 1280):
+        ctx, page = run.context(viewport={"width": width, "height": 844})
+        ctx.grant_permissions(["clipboard-read", "clipboard-write"])
+        page.goto("/")
+        block = page.locator("#front-challenge")
+        expect(block).to_contain_text("Beat the bot")
+        expect(block).to_contain_text("All time")
+        expect(block).to_contain_text(name)
+        expect(block).to_contain_text("both sides")
+        expect(block).to_contain_text("test money")
+        if sideways(page):
+            fail(f"the front page scrolls sideways at {width} px")
+        if width < 1024:
+            page.locator("details.sitemenu summary").click()
+        nav = page.get_by_role("navigation", name="Site" if width >= 1024 else "Site menu", exact=True)
+        nav.get_by_role("link", name="Challenge", exact=True).click()
+        expect(page).to_have_url(re.compile(r"/challenge/$"))
+        expect(page.get_by_role("heading", name="Beat the bot")).to_be_visible()
+        expect(page.get_by_role("heading", name="Last week")).to_be_visible()
+        expect(page.locator("#challenge-page")).to_contain_text("No prizes")
+        expect(page.locator("#challenge-page")).to_contain_text("Monday at 00:00 UTC")
+        expect(page.locator("#challenge-page")).to_contain_text("house-bot")
+        expect(page.locator("#challenge-page")).to_contain_text(name)
+        expect(page.locator("#challenge-share")).to_be_hidden()
+        expect(page.locator("#challenge-start")).to_contain_text("/v1/orders")
+        snippet = page.locator("#challenge-start").inner_text()
+        lines = snippet.splitlines()
+        if lines[0] != "uvx fbatchex-mcp" or len(lines) != 4 or any(not line.startswith("curl ") for line in lines[1:]):
+            fail("the challenge does not show one MCP line and three curl lines")
+        snippet_in_docs = page.evaluate("""async () => {
+          const response = await fetch("/docs/quickstart/");
+          const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+          return doc.querySelector("#challenge-curl").textContent.trim();
+        }""")
+        if "\n".join(lines[1:]) != snippet_in_docs:
+            fail("the challenge and quickstart use different curl commands")
+        page.get_by_role("button", name="Copy start").click()
+        expect(page.get_by_role("button", name="Copied")).to_be_visible()
+        if page.evaluate("navigator.clipboard.readText()") != snippet:
+            fail("the challenge start did not copy")
+        if sideways(page):
+            fail(f"the challenge scrolls sideways at {width} px")
+        page.get_by_role("link", name="Create an account", exact=True).click()
+        expect(page.get_by_role("heading", name="Sign up", exact=True)).to_be_visible()
+        run.close(ctx)
+
+    signed_in.goto("/challenge/")
+    share = signed_in.get_by_label("Your share text")
+    expect(share).to_have_value(re.compile(r"I am [+-]\d+\.\d% against the FbatchEx bot this week"))
+    value = share.input_value()
+    if name not in value or BASE + "/challenge/" not in value:
+        fail("the share text lacks the account's public name or challenge link")
+    passed("the challenge scores, start and share work at phone and desktop widths")
+    challenge_curl(signed_in, lines[1:])
+
+
+def challenge_curl(page, lines):
+    cookies = page.context.cookies(BASE)
+    cookie = next(c["value"] for c in cookies if c["name"] == "ory_kratos_session")
+    market = page.request.get("/v1/markets").json()
+    ticks = market["reference"]["price"].replace(".", "")
+    csrf = session(page)["csrf"]
+    with tempfile.TemporaryDirectory() as folder:
+        config = Path(folder) / "session.curl"
+        config.write_text(f'cookie = "ory_kratos_session={cookie}"\nheader = "Origin: {BASE}"\nheader = "X-CSRF-Token: {csrf}"\n')
+        config.chmod(0o600)
+        env = {**os.environ, "FBX_BASE": BASE, "FBX_SESSION_CONFIG": str(config),
+               "FBX_PRICE_TICKS": ticks, "FBX_CLIENT_ID": str(secrets.randbits(52) + 1)}
+        replies = []
+        for command in lines:
+            ran = subprocess.run(["bash", "-ec", "umask 077; " + command], cwd=folder, env=env,
+                                 capture_output=True, text=True, timeout=30)
+            if ran.returncode:
+                fail(f"a challenge curl call exited {ran.returncode}")
+            replies.append(ran.stdout)
+        made = json.loads((Path(folder) / "fbx-key.json").read_text())
+        book = json.loads(replies[1])
+        order = json.loads(replies[2])
+        if not re.fullmatch(r"[0-9a-f]{32}", made.get("id", "")) or not re.fullmatch(r"[0-9a-f]{64}", made.get("secret", "")):
+            fail("the challenge curl key was not made")
+        if not {"bids", "asks"} <= book.keys() or order.get("reply") != "accepted":
+            fail("the challenge curl calls did not read the book and place an order")
+    passed("the three curl lines from the challenge made a key, read the book and placed an order on the local stack")
 
 
 def lost_places(run, page, opened):
@@ -1449,6 +1540,7 @@ PASSWORD_DONE = "your password is changed; your other signed-in sessions are sig
 SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
 SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
 MARKETS = re.compile(r".*/v1/markets$")
+PUBLIC_BOARD = re.compile(r".*/v1/leaderboard(\?[^/]*)?$")
 KEYS = re.compile(r".*/v1/keys$")
 SESSION_READ = re.compile(r".*/v1/session$")
 
@@ -1524,7 +1616,7 @@ def password_change(run):
     step = second_factor(other, secret, step)
     other_sent, other_reads = {}, []
     other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
-    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url and not MARKETS.match(r.url) else None)
+    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url and not MARKETS.match(r.url) and not PUBLIC_BOARD.match(r.url) else None)
     show(page, "Account")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
@@ -3963,6 +4055,10 @@ def main():
     status, v = signed(seller, "POST", "/v1/faucet")
     if status != 200:
         fail(f"the second account's faucet claim answered {status}: {v}")
+    if "operator" in seller:
+        status, v = signed(seller["operator"], "POST", "/v1/faucet")
+        if status != 200:
+            fail(f"the operator bot's faucet claim answered {status}: {v}")
     with sync_playwright() as p:
         browser = p.chromium.launch(ignore_default_args=["--disable-back-forward-cache"])
         run = Run(browser, seller)
