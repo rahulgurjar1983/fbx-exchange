@@ -4128,7 +4128,33 @@ def guest_journey(run):
     passed("guest trades with one click, attaches email, and keeps its balance and fill after upgrading")
 
 
+def guest_faucet_refused():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        run = Run(browser, None)
+        ctx, page = run.context()
+        page.goto("/")
+        with page.expect_response(lambda r: r.url == BASE + "/v1/guest/browser" and r.request.method == "POST") as refused:
+            page.get_by_role("button", name="Try it now, no sign-up").click()
+        answer = refused.value
+        if answer.status != 429 or answer.json().get("code") != "faucet_rate":
+            fail(f"the exhausted guest network answered {answer.status}, expected 429 faucet_rate")
+        expect(page.locator("#status")).to_have_text("Guests from this network are used up for today.")
+        expect(page.get_by_role("heading", name="Create an account", exact=True)).to_be_focused()
+        email = page.get_by_label("Email", exact=True)
+        expect(email).to_be_visible()
+        expect(email).to_be_editable()
+        expect(email).to_have_value("")
+        expect(page.get_by_role("button", name="Sign up", exact=True)).to_be_enabled()
+        ctx.close()
+        browser.close()
+    passed("the guest network refusal opens normal sign-up, with focus on Create an account and the email form ready")
+
+
 def main():
+    if os.environ.get("FBX_PAGE_ONLY") == "guest-refused":
+        guest_faucet_refused()
+        return
     with open("/run/page/seller.json", encoding="utf-8") as f:
         seller = json.load(f)
     ready()

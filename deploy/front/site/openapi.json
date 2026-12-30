@@ -1519,7 +1519,7 @@
       "post": {
         "operationId": "createGuest",
         "summary": "Create a funded guest and issue a trade key",
-        "description": "Test-money exchanges only. Send an unsigned POST with no body or cookies. Save the key id and secret from the no-store reply. Test funds are credited once during creation. Creation is limited by network and exchange quotas. Guests have a lower open-order ceiling, close after seven days without an accepted order, and cannot rank or use custody routes.",
+        "description": "Test-money exchanges only. Send an unsigned POST with no body or cookies. Save the key id and secret from the no-store reply. Test funds are credited once during creation. Creation is limited by network and exchange quotas. A 429 with code `faucet_rate` includes `signup` with the normal sign-up route. Guests have a lower open-order ceiling, close after seven days without an accepted order, and cannot rank or use custody routes.",
         "tags": [
           "Keys and session"
         ],
@@ -1607,7 +1607,7 @@
       "post": {
         "operationId": "createBrowserGuest",
         "summary": "Create a funded guest browser session",
-        "description": "For the page on a test-money exchange. Send the page's Origin and no body. The reply sets an HttpOnly guest cookie. GET /v1/session returns the CSRF token and account.",
+        "description": "For the page on a test-money exchange. Send the page's Origin and no body. The reply sets an HttpOnly guest cookie. GET /v1/session returns the CSRF token and account. A 429 with code `faucet_rate` includes `signup` with the normal sign-up route.",
         "tags": [
           "Keys and session"
         ],
@@ -2878,6 +2878,11 @@
           "recovery": {
             "$ref": "#/components/schemas/Position",
             "description": "On `off_chain`: the position to read again from."
+          },
+          "signup": {
+            "type": "string",
+            "const": "/#signup",
+            "description": "The normal email sign-up route, relative to the exchange. Present on `faucet_rate` from `POST /v1/guest` and `POST /v1/guest/browser`."
           }
         },
         "required": [

@@ -711,7 +711,13 @@ async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<R
         .as_ref()
         .map_or(ANSWER_WAIT, |sessions| sessions.open_wait);
     let account = st.account_of(&identity, &opening, wait).await?;
-    let paid = claim_faucet(st, account, ip).await;
+    let paid = claim_faucet(st, account, ip).await.map_err(|error| {
+        if error.code == "faucet_rate" {
+            error.with("signup", json!("/#signup"))
+        } else {
+            error
+        }
+    })?;
     if !paid.status().is_success() {
         return Ok(paid);
     }
