@@ -7,8 +7,14 @@ use serde_json::{Map, Value};
 use crate::custody_kinds::ledger_of;
 use crate::error::JournalError;
 use crate::hash::parse_hex32;
-use crate::record::{MAX_JSON_INT, format_time};
+use crate::record::format_time;
 use crate::{BOOK, UtcMicros};
+
+const MAX_PRICE_USDT: u64 = 1_000_000_000_000;
+const MAX_PRICE_CENTS: u128 = 100_000_000_000_000;
+const MAX_PREMIUM_TICKS: u128 = 100_000_000_000;
+const MAX_ACCOUNT_LOTS: u128 = 8;
+const COVER_SATS: u128 = 100_000;
 
 /// The immutable wire name of a spot or option book.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,7 +73,7 @@ impl FromStr for SeriesId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bad = || JournalError::new("invalid option book", s);
         let mut parts = s.split('-');
-        let (Some("btc"), Some(date), Some(clock), Some(strike), Some("c" | "p"), None) = (
+        let (Some("btc"), Some(date), Some(clock), Some(strike), Some("c"), None) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -85,7 +91,7 @@ impl FromStr for SeriesId {
             || strike.starts_with('0')
             || !strike
                 .parse::<u64>()
-                .is_ok_and(|amount| (1..=MAX_JSON_INT / 100).contains(&amount))
+                .is_ok_and(|amount| (1..=MAX_PRICE_USDT).contains(&amount))
         {
             return Err(bad());
         }
@@ -218,7 +224,7 @@ mod amount {
     }
 }
 
-/// An observation or a typed gap. The four positions are Coinbase, OKX, Kraken and Bitstamp.
+/// A usable primary observation or a typed gap, in Coinbase and OKX order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status", deny_unknown_fields)]
 pub enum OptionSource {
@@ -247,8 +253,10 @@ pub enum OptionSource {
     Missing,
     /// The observation is too old for this slot.
     Stale,
-    /// The observation diverged from the other primary.
-    Diverged,
+    /// The observation was malformed or ineligible.
+    Invalid,
+    /// The observation exceeded the accepted price domain.
+    OutOfDomain,
 }
 
 /// How an opening short is covered.
@@ -257,42 +265,22 @@ pub enum OptionSource {
 pub enum OptionCover {
     /// BTC cover.
     Btc,
-    /// Cash cover.
-    Cash,
-    /// An existing long in another series.
-    Leg {
-        /// The pledged book.
-        book: SeriesId,
-        /// The long lot's record number.
-        long_lot: u64,
-    },
 }
 
 /// A change to an accepted option order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 pub enum OptionOrderChange {
     /// Cancel its remaining amount.
     Cancel,
     /// Expire its remaining amount.
     Expire,
-    /// Lower its remaining size.
-    Reduce {
-        /// The new number of contracts.
-        #[serde(with = "amount")]
-        lots: u128,
-    },
-    /// Replace its price and size.
-    Replace {
-        /// The new number of contracts.
-        #[serde(with = "amount")]
-        lots: u128,
-        /// The new premium in ticks.
-        #[serde(with = "amount")]
-        limit_ticks: u128,
-        /// The observation used to admit the replacement.
-        mark_seq: u64,
-    },
+    /// The order already filled.
+    AlreadyFilled,
+    /// The order already expired.
+    AlreadyExpired,
+    /// The order was already cancelled.
+    AlreadyCancelled,
 }
 
 /// The position effect chosen on order entry.
@@ -319,7 +307,7 @@ pub enum OptionSide {
     Short,
 }
 
-/// A change to a position, pledge or pair.
+/// A change to a position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionLotAction {
@@ -359,8 +347,8 @@ pub enum OptionFixingFailure {
     Gap,
     /// No anchor of the required age.
     Anchor,
-    /// The spot participation guard failed.
-    Participation,
+    /// The step is outside the S1 ladder.
+    Disabled,
     /// The delayed fixing window ended.
     Deadline,
 }
@@ -403,8 +391,10 @@ pub enum OptionOrderRejection {
     SelfTrade,
     /// The short has no eligible cover.
     Uncovered,
-    /// The long lot is pledged.
-    Pledged,
+    /// The requested lots or premium were zero.
+    InvalidOrder,
+    /// The requested premium is above the accepted domain.
+    PriceDomain,
     /// The settlement house has insufficient float for the covered short.
     HouseFloat,
 }
@@ -444,6 +434,8 @@ pub enum OptionEvent {
         /// The listing index in cents per BTC.
         #[serde(with = "amount")]
         index_cents: u128,
+        /// The dual-source sample that fixes the listing index.
+        sample: u64,
     },
     /// Close admission for a series.
     #[serde(rename = "option_cutoff")]
@@ -453,6 +445,8 @@ pub enum OptionEvent {
         /// The scheduled cutoff.
         #[serde(with = "utc")]
         cutoff: UtcMicros,
+        /// Inclusive end of the cutoff and order expiry transaction.
+        last_seq: u64,
     },
     /// Archive a settled series.
     #[serde(rename = "option_archived")]
@@ -469,7 +463,9 @@ pub enum OptionEvent {
         #[serde(with = "utc")]
         slot: UtcMicros,
         /// Source observations in fixed order.
-        sources: Box<[OptionSource; 4]>,
+        sources: Box<[OptionSource; 2]>,
+        /// Whether the capture clock was healthy at the slot.
+        clock_healthy: bool,
     },
     /// The rounded model mark and band used to admit or seal orders.
     #[serde(rename = "option_mark")]
@@ -542,9 +538,9 @@ pub enum OptionEvent {
         /// The requested number of contracts.
         #[serde(with = "amount")]
         lots: u128,
-        /// The requested limit premium ticks.
-        #[serde(with = "amount")]
-        limit_ticks: u128,
+        /// Requested premium ticks, absent for an out-of-domain premium.
+        #[serde(with = "amount::optional")]
+        limit_ticks: Option<u128>,
         /// The requested order lifetime.
         tif: OptionTimeInForce,
         /// The mark used to check admission when one was available.
@@ -563,6 +559,8 @@ pub enum OptionEvent {
         queued: bool,
         /// The queued request's sequence number when this record applies it.
         queued_at: Option<u64>,
+        /// The initiating cross-book cancel-all, if this is an initial response to it.
+        cancel_all: Option<u64>,
         /// Change to apply.
         change: OptionOrderChange,
     },
@@ -619,6 +617,8 @@ pub enum OptionEvent {
         lots: u128,
         /// The reason for a hold, or null after a clear or no trade.
         hold: Option<OptionHold>,
+        /// Inclusive end of the outcome transaction.
+        last_seq: u64,
     },
     /// One filled order in a series.
     #[serde(rename = "option_fill")]
@@ -654,45 +654,13 @@ pub enum OptionEvent {
     Position {
         /// Series of the lot.
         book: SeriesId,
-        /// Lot sequence number.
+        /// Opening position's record number.
         lot: u64,
+        /// The accepted order that produced the position change.
+        order: u64,
         /// Long or short.
         side: OptionSide,
         /// Number of contracts changed.
-        #[serde(with = "amount")]
-        contracts: u128,
-        /// Direction of the change.
-        action: OptionLotAction,
-    },
-    /// Lock or release a long as cover for a short.
-    #[serde(rename = "option_pledge")]
-    Pledge {
-        /// Short series.
-        book: SeriesId,
-        /// Long series.
-        cover_book: SeriesId,
-        /// The long lot's sequence number.
-        long_lot: u64,
-        /// The short lot's sequence number.
-        short_lot: u64,
-        /// Number of pledged contracts.
-        #[serde(with = "amount")]
-        contracts: u128,
-        /// Direction of the change.
-        action: OptionLotAction,
-    },
-    /// Record a paired position across two series.
-    #[serde(rename = "option_pair")]
-    Pair {
-        /// Short series.
-        book: SeriesId,
-        /// Long series.
-        other_book: SeriesId,
-        /// Long lot's sequence number.
-        long_lot: u64,
-        /// Short lot's sequence number.
-        short_lot: u64,
-        /// Number of paired contracts.
         #[serde(with = "amount")]
         contracts: u128,
         /// Direction of the change.
@@ -721,6 +689,9 @@ pub enum OptionEvent {
         /// Expiry shared by the fixing.
         #[serde(with = "utc")]
         expiry: UtcMicros,
+        /// Decisive UTC minute of the fixing ladder.
+        #[serde(with = "utc")]
+        evaluated_at: UtcMicros,
         /// Fix in cents per BTC.
         #[serde(with = "amount")]
         price_cents: u128,
@@ -746,6 +717,8 @@ pub enum OptionEvent {
         /// Total contracts on each side.
         #[serde(with = "amount")]
         contracts: u128,
+        /// Inclusive end of the settlement transaction.
+        last_seq: u64,
     },
     /// An exercise, assignment or worthless expiration.
     #[serde(rename = "option_exercise")]
@@ -768,8 +741,14 @@ pub enum OptionEvent {
     Conversion {
         /// Settled series.
         book: SeriesId,
-        /// Covered short lot's sequence number.
+        /// Covered short lot's opening record number.
         lot: u64,
+        /// Zero-based contract ordinal within the opening short.
+        ordinal: u8,
+        /// Surviving long lot's opening record number.
+        long_lot: u64,
+        /// Zero-based contract ordinal within the opening long.
+        long_ordinal: u8,
         /// Satoshis transferred to the house.
         #[serde(with = "amount")]
         sats: u128,
@@ -800,8 +779,6 @@ impl OptionEvent {
             Self::Fill { .. } => "option_fill",
             Self::Rotation { .. } => "option_rotation",
             Self::Position { .. } => "option_position",
-            Self::Pledge { .. } => "option_pledge",
-            Self::Pair { .. } => "option_pair",
             Self::Balance { .. } => "option_balance",
             Self::Fixing { .. } => "option_fixing",
             Self::Settlement { .. } => "option_settlement",
@@ -828,8 +805,6 @@ impl OptionEvent {
             | Self::Fill { book, .. }
             | Self::Rotation { book, .. }
             | Self::Position { book, .. }
-            | Self::Pledge { book, .. }
-            | Self::Pair { book, .. }
             | Self::Balance { book, .. }
             | Self::Settlement { book, .. }
             | Self::Exercise { book, .. }
@@ -858,7 +833,12 @@ impl OptionEvent {
             .ok_or_else(|| JournalError::new("missing option record body", self.kind()))
     }
 
-    pub(crate) fn check(&self, account: Option<fbx_core::AccountId>) -> Result<(), JournalError> {
+    pub(crate) fn check(
+        &self,
+        account: Option<fbx_core::AccountId>,
+        sequence: u64,
+        time: UtcMicros,
+    ) -> Result<(), JournalError> {
         let needs_account = matches!(
             self,
             Self::Order { .. }
@@ -868,8 +848,6 @@ impl OptionEvent {
                 | Self::Fill { .. }
                 | Self::Rotation { .. }
                 | Self::Position { .. }
-                | Self::Pledge { .. }
-                | Self::Pair { .. }
                 | Self::Balance { .. }
                 | Self::Exercise { .. }
                 | Self::Conversion { .. }
@@ -883,58 +861,89 @@ impl OptionEvent {
                 self.kind(),
             ));
         }
-        self.check_body()
+        if !self.valid_body(sequence, time)? {
+            return Err(JournalError::new("invalid option record body", self.kind()));
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_lines, reason = "the match checks each option kind")]
-    fn check_body(&self) -> Result<(), JournalError> {
-        let valid = match self {
+    fn valid_body(&self, sequence: u64, time: UtcMicros) -> Result<bool, JournalError> {
+        let earlier = |number| (1..sequence).contains(&number);
+        let group_end = |last| last >= sequence;
+        Ok(match self {
             Self::Listed {
                 book,
                 cutoff,
                 expiry,
                 phase,
                 index_cents,
-            } => book.expiry() == *expiry && cutoff < expiry && *phase < 20 && *index_cents > 0,
-            Self::Cutoff { book, cutoff } => *cutoff < book.expiry(),
-            Self::Sample { slot, sources } => sources.iter().all(|source| match source {
-                OptionSource::Quote {
-                    bid,
-                    ask,
-                    bid_size_sats,
-                    ask_size_sats,
-                    provider_time,
-                    received_time,
-                    ..
-                } => {
-                    ordered_quotes(bid, ask)
-                        && *bid_size_sats > 0
-                        && *ask_size_sats > 0
-                        && provider_time <= slot
-                        && received_time <= slot
-                }
-                OptionSource::Missing | OptionSource::Stale | OptionSource::Diverged => true,
-            }),
+                sample,
+            } => {
+                book.expiry() == *expiry
+                    && cutoff < expiry
+                    && time < *cutoff
+                    && *phase == 0
+                    && index_price(*index_cents)
+                    && earlier(*sample)
+            }
+            Self::Cutoff {
+                book,
+                cutoff,
+                last_seq,
+            } => *cutoff < book.expiry() && *cutoff <= time && group_end(*last_seq),
+            Self::Sample {
+                slot,
+                sources,
+                clock_healthy,
+            } => {
+                *slot <= time
+                    && format_time(*slot)?.ends_with(":30.000000Z")
+                    && sources.iter().all(|source| match source {
+                        OptionSource::Quote {
+                            bid,
+                            ask,
+                            bid_size_sats,
+                            ask_size_sats,
+                            provider_time,
+                            received_time,
+                            ..
+                        } => {
+                            *clock_healthy
+                                && ordered_quotes(bid, ask)
+                                && *bid_size_sats > 0
+                                && *ask_size_sats > 0
+                                && provider_time <= slot
+                                && received_time <= slot
+                        }
+                        OptionSource::Missing => true,
+                        OptionSource::Invalid | OptionSource::Stale | OptionSource::OutOfDomain => {
+                            *clock_healthy
+                        }
+                    })
+            }
             Self::Mark {
                 sample,
                 model_version,
                 index_cents,
                 volatility_ppm,
+                mark_ticks,
                 band_ticks: [low, high],
                 ..
             } => {
-                *sample > 0
-                    && *model_version > 0
-                    && *index_cents > 0
-                    && *volatility_ppm > 0
+                earlier(*sample)
+                    && *model_version == 1
+                    && index_price(*index_cents)
+                    && (300_000..=2_000_000).contains(volatility_ppm)
+                    && *mark_ticks <= MAX_PREMIUM_TICKS
                     && *low > 0
                     && low <= high
+                    && *high <= MAX_PREMIUM_TICKS
             }
             Self::SkipRange {
                 book, first, last, ..
-            } => first <= last && *last < book.expiry(),
+            } => first <= last && *last <= time && *last < book.expiry(),
             Self::Order {
-                book,
                 effect,
                 cover,
                 lots,
@@ -942,20 +951,10 @@ impl OptionEvent {
                 mark_seq,
                 ..
             } => {
-                let covered = match cover {
-                    Some(OptionCover::Leg {
-                        book: long,
-                        long_lot,
-                    }) => compatible_pair(book, long) && *long_lot > 0,
-                    Some(OptionCover::Btc) => book.as_str().ends_with("-c"),
-                    Some(OptionCover::Cash) => book.as_str().ends_with("-p"),
-                    None => true,
-                };
-                *lots > 0
-                    && *limit_ticks > 0
-                    && *mark_seq > 0
+                (1..=MAX_ACCOUNT_LOTS).contains(lots)
+                    && premium_price(*limit_ticks)
+                    && earlier(*mark_seq)
                     && (*effect == OptionEffect::OpenShort) == cover.is_some()
-                    && covered
             }
             Self::Seal {
                 book,
@@ -966,23 +965,26 @@ impl OptionEvent {
                 commitment,
             } => {
                 parse_hex32(commitment)?;
-                *scheduled < book.expiry()
-                    && *model_version > 0
-                    && mark_seq.is_none_or(|number| number > 0)
-                    && reference_ticks.is_none_or(|ticks| ticks > 0)
-                    && (reference_ticks.is_none() || mark_seq.is_some())
+                *scheduled <= time
+                    && time < book.expiry()
+                    && *model_version == 1
+                    && mark_seq.is_none_or(earlier)
+                    && reference_ticks.is_none_or(premium_price)
+                    && reference_ticks.is_some() == mark_seq.is_some()
             }
             Self::Outcome {
                 batch,
                 price_ticks,
                 lots,
                 hold,
+                last_seq,
                 ..
             } => {
-                *batch > 0
+                earlier(*batch)
                     && (*lots > 0) == price_ticks.is_some()
-                    && *price_ticks != Some(0)
+                    && price_ticks.is_none_or(premium_price)
                     && (hold.is_none() || price_ticks.is_none())
+                    && group_end(*last_seq)
             }
             Self::Fill {
                 batch,
@@ -990,88 +992,147 @@ impl OptionEvent {
                 lots,
                 price_ticks,
                 ..
-            } => *batch > 0 && *order > 0 && *lots > 0 && *price_ticks > 0,
-            Self::Pledge {
-                book,
-                cover_book: other,
-                long_lot,
-                short_lot,
-                contracts,
-                ..
+            } => {
+                earlier(*batch)
+                    && earlier(*order)
+                    && *order < *batch
+                    && (1..=MAX_ACCOUNT_LOTS).contains(lots)
+                    && premium_price(*price_ticks)
             }
-            | Self::Pair {
-                book,
-                other_book: other,
-                long_lot,
-                short_lot,
-                contracts,
-                ..
-            } => compatible_pair(book, other) && *long_lot > 0 && *short_lot > 0 && *contracts > 0,
             Self::Fixing {
+                expiry,
+                evaluated_at,
                 step,
                 price_cents,
                 evidence,
                 valid_slots,
                 earlier_failures,
-                ..
             } => {
-                (1..=7).contains(step)
-                    && earlier_failures.len().checked_add(1) == Some(usize::from(*step))
-                    && *price_cents > 0
+                *evaluated_at <= time
+                    && format_time(*expiry)?.ends_with(":00.000000Z")
+                    && format_time(*evaluated_at)?.ends_with(":00.000000Z")
+                    && fixing_time(*step, *expiry, *evaluated_at)
+                    && valid_failures(*step, earlier_failures)
+                    && index_price(*price_cents)
                     && *valid_slots < (1 << 30)
-                    && evidence.first().is_some_and(|first| *first > 0)
+                    && (!matches!(step, 4 | 7) || *valid_slots == 0)
+                    && evidence.first().is_some_and(|first| earlier(*first))
+                    && evidence.last().is_some_and(|last| earlier(*last))
                     && evidence.windows(2).all(|pair| pair[0] < pair[1])
             }
-            Self::OrderRejected { mark_seq, .. } => mark_seq.is_none_or(|number| number > 0),
+            Self::OrderRejected {
+                mark_seq,
+                limit_ticks,
+                reason,
+                ..
+            } => {
+                mark_seq.is_none_or(earlier)
+                    && limit_ticks.is_none_or(|limit| limit <= MAX_PREMIUM_TICKS)
+                    && (limit_ticks.is_none() == (*reason == OptionOrderRejection::PriceDomain))
+            }
             Self::OrderChange {
                 order,
                 queued,
                 queued_at,
+                cancel_all,
                 change,
                 ..
             } => {
-                *order > 0
-                    && queued_at.is_none_or(|seq| seq > 0 && !queued)
-                    && match change {
-                        OptionOrderChange::Cancel | OptionOrderChange::Expire => true,
-                        OptionOrderChange::Reduce { lots } => *lots > 0,
-                        OptionOrderChange::Replace {
-                            lots,
-                            limit_ticks,
-                            mark_seq,
-                        } => *lots > 0 && *limit_ticks > 0 && *mark_seq > 0,
-                    }
+                earlier(*order)
+                    && queued_at.is_none_or(|seq| earlier(seq) && seq > *order && !queued)
+                    && cancel_all.is_none_or(|seq| {
+                        earlier(seq)
+                            && seq > *order
+                            && queued_at.is_none()
+                            && *change == OptionOrderChange::Cancel
+                    })
+                    && (!queued || *change == OptionOrderChange::Cancel)
+                    && (*change != OptionOrderChange::Expire || queued_at.is_none())
             }
-            Self::Reserve { order: seq, .. }
-            | Self::Archived {
-                settlement: seq, ..
+            Self::Settlement {
+                fixing, last_seq, ..
+            } => earlier(*fixing) && group_end(*last_seq),
+            Self::Reserve { order, .. } => earlier(*order),
+            Self::Archived { settlement, .. } => earlier(*settlement),
+            Self::Conversion {
+                lot,
+                ordinal,
+                long_lot,
+                long_ordinal,
+                sats,
+                in_kind_sats,
+                ..
+            } => {
+                earlier(*lot)
+                    && earlier(*long_lot)
+                    && lot != long_lot
+                    && u128::from(*ordinal) < MAX_ACCOUNT_LOTS
+                    && u128::from(*long_ordinal) < MAX_ACCOUNT_LOTS
+                    && sats
+                        .checked_add(*in_kind_sats)
+                        .is_some_and(|total| total <= COVER_SATS)
             }
-            | Self::Settlement { fixing: seq, .. }
-            | Self::Conversion { lot: seq, .. } => *seq > 0,
             Self::Rotation {
                 batch, rotation, ..
-            } => *batch > 0 && *rotation > 0,
-            Self::Position { lot, contracts, .. } | Self::Exercise { lot, contracts, .. } => {
-                *lot > 0 && *contracts > 0
+            } => earlier(*batch) && *rotation > 0,
+            Self::Position {
+                lot,
+                order,
+                contracts,
+                action,
+                ..
+            } => {
+                earlier(*order)
+                    && (1..=MAX_ACCOUNT_LOTS).contains(contracts)
+                    && match action {
+                        OptionLotAction::Open => *lot == sequence,
+                        OptionLotAction::Close => earlier(*lot),
+                    }
+            }
+            Self::Exercise { lot, contracts, .. } => {
+                earlier(*lot) && (1..=MAX_ACCOUNT_LOTS).contains(contracts)
             }
             Self::Balance { .. } => true,
-        };
-        if !valid {
-            return Err(JournalError::new("invalid option record body", self.kind()));
-        }
-        Ok(())
+        })
     }
 }
 
-fn compatible_pair(short: &SeriesId, long: &SeriesId) -> bool {
-    short != long
-        && short.expiry() == long.expiry()
-        && short.as_str().as_bytes().last() == long.as_str().as_bytes().last()
+fn index_price(price: u128) -> bool {
+    (1..=MAX_PRICE_CENTS).contains(&price)
+}
+
+fn premium_price(price: u128) -> bool {
+    (1..=MAX_PREMIUM_TICKS).contains(&price)
+}
+
+fn fixing_time(step: u8, expiry: UtcMicros, evaluated: UtcMicros) -> bool {
+    match step {
+        1 | 2 | 4 => evaluated == expiry,
+        6 => evaluated > expiry,
+        7 => evaluated >= expiry,
+        _ => false,
+    }
+}
+
+fn valid_failures(step: u8, failures: &[OptionFixingFailure]) -> bool {
+    use OptionFixingFailure::{Anchor, Coverage, Deadline, Disabled, Gap};
+
+    failures.len() + 1 == usize::from(step)
+        && failures.iter().enumerate().all(|(index, reason)| {
+            matches!(
+                (index, reason),
+                (0 | 1, Coverage | Gap) | (2 | 4, Disabled) | (3, Anchor) | (5, Deadline)
+            )
+        })
 }
 
 fn positive_decimal(value: &str) -> Option<(&str, &str)> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     let valid = !whole.is_empty()
+        && fraction.len() <= 12
+        && whole.parse::<u64>().is_ok_and(|amount| {
+            amount < MAX_PRICE_USDT || amount == MAX_PRICE_USDT && fraction.is_empty()
+        })
         && (whole == "0" || !whole.starts_with('0'))
         && whole.bytes().all(|byte| byte.is_ascii_digit())
         && fraction.bytes().all(|byte| byte.is_ascii_digit())

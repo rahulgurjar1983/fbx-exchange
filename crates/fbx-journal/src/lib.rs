@@ -47,7 +47,7 @@ pub use launch_terms::{
     check_money_v0_limits, check_money_v0_lowering,
 };
 pub use options::{
-    BookId, OptionAsset, OptionCover, OptionEffect, OptionEvent, OptionFixingFailure,
+    BookId, OptionAsset, OptionCover, OptionEffect, OptionEvent, OptionFixingFailure, OptionHold,
     OptionLotAction, OptionOrderChange, OptionOrderRejection, OptionSide, OptionSkipReason,
     OptionSource, OptionTimeInForce, SeriesId,
 };
