@@ -265,10 +265,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
+    use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
     fn address() -> SocketAddr {
