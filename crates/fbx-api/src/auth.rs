@@ -190,6 +190,13 @@ struct CompetitionSubmission {
     client: IpAddr,
 }
 
+#[derive(Default)]
+struct Submission {
+    held: Option<Held>,
+    competition: Option<CompetitionSubmission>,
+    enrolling: Option<String>,
+}
+
 struct Halt(Box<Response>);
 
 impl Halt {
@@ -1170,7 +1177,7 @@ impl Inner {
         form: Option<&[u8]>,
         headers: &HeaderMap,
         peer: Option<SocketAddr>,
-    ) -> Result<(Option<Held>, Option<CompetitionSubmission>, Option<String>), Halt> {
+    ) -> Result<Submission, Halt> {
         let parsed = read_form(form);
         let method = settings_method(&parsed)?;
         let session = self.session(cookie).await?;
@@ -1191,10 +1198,13 @@ impl Inner {
                 Session::Aal1(identity) if method == "totp" => Some(identity),
                 _ => None,
             };
-            return Ok((None, None, enrolling));
+            return Ok(Submission {
+                enrolling,
+                ..Submission::default()
+            });
         };
         if self.open.is_none() && self.holdings.competition_keys().is_none() {
-            return Ok((None, None, None));
+            return Ok(Submission::default());
         }
         let client = self.client(headers, peer)?;
         let held = if let Some(open) = &self.open {
@@ -1206,7 +1216,7 @@ impl Inner {
         } else {
             None
         };
-        let entry = match session {
+        let competition = match session {
             Session::Aal2(identity) => Some(CompetitionSubmission {
                 email: email.to_owned(),
                 identity: Some(identity),
@@ -1214,7 +1224,11 @@ impl Inner {
             }),
             Session::Aal1(_) => None,
         };
-        Ok((held, entry, None))
+        Ok(Submission {
+            held,
+            competition,
+            enrolling: None,
+        })
     }
 
     async fn serve(
@@ -1250,9 +1264,7 @@ impl Inner {
         } else {
             None
         };
-        let mut held: Option<Held> = None;
-        let mut competition = None;
-        let mut enrolling = None;
+        let mut submission = Submission::default();
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
@@ -1268,7 +1280,7 @@ impl Inner {
             }
             let parsed = read_form(form.as_deref());
             sign_up_fields(path, &parsed)?;
-            held = self.open_gate(client, path, form.as_deref()).await?;
+            submission.held = self.open_gate(client, path, form.as_deref()).await?;
             if self.invites.is_some() {
                 if path == "/self-service/registration" {
                     self.check_invite(parsed.get("traits").and_then(|traits| traits.get("email")))
@@ -1283,7 +1295,7 @@ impl Inner {
                 && (self.open.is_some() || self.holdings.competition_keys().is_some())
                 && let Some(email) = parsed["traits"]["email"].as_str()
             {
-                competition = Some(CompetitionSubmission {
+                submission.competition = Some(CompetitionSubmission {
                     email: email.to_owned(),
                     identity: None,
                     client,
@@ -1297,16 +1309,32 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                (held, competition, enrolling) = self
+                submission = self
                     .guard_settings(cookie, form.as_deref(), headers, peer)
                     .await?;
             }
         }
+        self.forward(method, target, joined, form, submission).await
+    }
+
+    async fn forward(
+        self: &Arc<Self>,
+        method: Method,
+        target: String,
+        cookie: Option<HeaderValue>,
+        form: Option<Vec<u8>>,
+        submission: Submission,
+    ) -> Result<Response, Halt> {
+        let Submission {
+            held,
+            competition,
+            enrolling,
+        } = submission;
         if let Some(entry) = competition {
             let inner = Arc::clone(self);
             let answer = tokio::spawn(async move {
                 let answer = inner
-                    .competition_submit(&target, joined.as_ref(), form, entry)
+                    .competition_submit(&target, cookie.as_ref(), form, entry)
                     .await;
                 if let Some(held) = held {
                     inner.settle(held, &answer);
@@ -1317,7 +1345,7 @@ impl Inner {
             .map_err(|_failed| unavailable())??;
             return Ok(into_response(answer));
         }
-        let answer = self.public(method, &target, cookie, form).await;
+        let answer = self.public(method, &target, cookie.as_ref(), form).await;
         if let (Some(identity), Ok(reply)) = (enrolling, &answer)
             && reply.status.is_success()
             && let Some(new) = new_session_cookie(&reply.headers)
