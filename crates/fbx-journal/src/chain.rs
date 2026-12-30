@@ -198,7 +198,10 @@ impl Chain {
     ) -> Result<Record, JournalError> {
         if matches!(
             body,
-            Body::Launch { .. } | Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. }
+            Body::Launch { .. }
+                | Body::RegionLossRecovery { .. }
+                | Body::FormatUpgrade { .. }
+                | Body::OptionsUpgrade { .. }
         ) {
             return Err(JournalError::new(
                 "launch, recovery and upgrade records come only from their constructors",

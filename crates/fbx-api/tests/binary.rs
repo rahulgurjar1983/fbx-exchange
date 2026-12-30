@@ -3576,6 +3576,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION public.fbx_append_format_3(bigint, text[]); \
              DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
              DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
              DROP FUNCTION IF EXISTS public.fbx_note_definition_attempt(bigint, bigint, bigint); \

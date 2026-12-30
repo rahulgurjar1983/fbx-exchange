@@ -49,7 +49,7 @@ impl Built {
         self.sha256
     }
 
-    /// Whether the segment holds a record format 2 outcome, so its put is confirmed before the
+    /// Whether the segment holds an outcome requiring its put to be confirmed before the
     /// next segment is defined.
     #[must_use]
     pub const fn holds_outcome(&self) -> bool {
@@ -246,7 +246,7 @@ fn note(trace: Option<&Trace>, op: Off) {
     }
 }
 
-/// Whether `records` hold a record format 2 outcome, or `None` once `stopped` asks the scan to end.
+/// Whether `records` hold a publishable outcome, or `None` once `stopped` ends the scan.
 fn holds_outcome(job: &Job, records: &[Record], stopped: &dyn Fn() -> bool) -> Option<bool> {
     let mut holds = false;
     for record in records {
@@ -259,7 +259,15 @@ fn holds_outcome(job: &Job, records: &[Record], stopped: &dyn Fn() -> bool) -> O
         }
         #[cfg(not(feature = "test-util"))]
         let _ = job;
-        if record.format == RecordFormat::Two && matches!(record.body, Body::Outcome { .. }) {
+        if (record.format != RecordFormat::One && matches!(record.body, Body::Outcome { .. }))
+            || matches!(
+                &record.body,
+                Body::Option(event) if matches!(
+                    **event,
+                    fbx_journal::OptionEvent::Outcome { .. } | fbx_journal::OptionEvent::Settlement { .. }
+                )
+            )
+        {
             holds = true;
         }
     }

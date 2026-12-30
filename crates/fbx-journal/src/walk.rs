@@ -148,8 +148,11 @@ impl<'a> Store<'a> {
                         .map(|k| k.generation())
                         .collect::<BTreeSet<_>>(),
                 )),
-                Body::FormatUpgrade { parent, .. } => Some((*parent, BTreeSet::new())),
+                Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent } => {
+                    Some((*parent, BTreeSet::new()))
+                }
                 Body::Launch { .. }
+                | Body::Option(_)
                 | Body::BookListed
                 | Body::Custody(_)
                 | Body::CustodyBalance(_)
@@ -271,7 +274,8 @@ fn rails_set_by(record: &Record) -> Option<Vec<String>> {
         Body::FormatUpgrade { custody, .. } => {
             Some(custody.rails().iter().map(|r| r.id.clone()).collect())
         }
-        Body::BookListed
+        Body::Option(_)
+        | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
         | Body::SegmentConfirmed { .. }
@@ -279,6 +283,7 @@ fn rails_set_by(record: &Record) -> Option<Vec<String>> {
         | Body::Seal { .. }
         | Body::SealSkipped { .. }
         | Body::RegionLossRecovery { .. }
+        | Body::OptionsUpgrade { .. }
         | Body::AccountOpened
         | Body::FaucetCredit { .. }
         | Body::OrderAccepted { .. }
@@ -324,6 +329,8 @@ fn follows(
     record.prev == end.hash
         && !starts_wrongly(record, end)
         && in_format(record, format)
+        && (!matches!(record.body, Body::OptionsUpgrade { .. })
+            || rails.is_none_or(<[_]>::is_empty))
         && on_its_rails(record, rails)
         && !older_encoding_after_switch(record, snapshot)
 }
@@ -342,7 +349,9 @@ fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
     match &record.body {
         Body::Launch { .. } => true,
         Body::FormatUpgrade { .. } => format == Some(RecordFormat::One),
-        Body::BookListed
+        Body::OptionsUpgrade { .. } => format == Some(RecordFormat::Two),
+        Body::Option(_)
+        | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
         | Body::SegmentConfirmed { .. }
@@ -388,7 +397,9 @@ impl Store<'_> {
             if let Some(rails) = rails_set_by(&first) {
                 return Some(rails);
             }
-            let Body::RegionLossRecovery { parent, .. } = first.body else {
+            let (Body::RegionLossRecovery { parent, .. } | Body::OptionsUpgrade { parent }) =
+                first.body
+            else {
                 return None;
             };
             generation = parent.position.generation();
@@ -417,10 +428,13 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
     let launch_due = end.position.seq() == 0;
     match &record.body {
         Body::Launch { .. } => !launch_due,
-        Body::RegionLossRecovery { parent, .. } | Body::FormatUpgrade { parent, .. } => {
+        Body::RegionLossRecovery { parent, .. }
+        | Body::FormatUpgrade { parent, .. }
+        | Body::OptionsUpgrade { parent } => {
             *parent != end || record.position.generation() == end.position.generation()
         }
-        Body::BookListed
+        Body::Option(_)
+        | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
         | Body::SegmentConfirmed { .. }

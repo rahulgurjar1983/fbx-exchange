@@ -142,6 +142,8 @@ impl Final {
             } => (*order, *q, Reply::Rejected(*reason)),
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
+            | Body::OptionsUpgrade { .. }
+            | Body::Option(_)
             | Body::BookListed
             | Body::Custody(_)
             | Body::CustodyBalance(_)
@@ -3513,7 +3515,7 @@ fn balance(
             reserved,
             book,
         },
-        RecordFormat::Two => Body::CustodyBalance(CustodyBalance {
+        RecordFormat::Two | RecordFormat::Three => Body::CustodyBalance(CustodyBalance {
             asset,
             available,
             held,

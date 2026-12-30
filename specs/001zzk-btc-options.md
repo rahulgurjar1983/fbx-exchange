@@ -587,6 +587,38 @@ and object store environment. The review walks place, see, cancel, restart, reco
 wrong builds that reserve after fill, change the fixing window on restart, publish part of a cash
 settlement, or round the BTC conversion down.
 
+### Format slice plan
+
+Format 3 keeps the format-2 spot and custody shapes. Its `format_upgrade` names a format-2
+parent and starts a new generation with inherited terms. The format-3 kinds use typed series
+IDs and the record envelope versions their shapes. Shared observations and fixing use a UTC
+instant instead of a series ID. Series terms, schedule, covers, lots, fixing and settlement use
+named integer units. Pin the wire shapes and the option book's seal preimage in golden vectors.
+Use the same sorted JSON record envelope and the existing fixed-width book field in seal
+commitments. The format-3 snapshot record names encoding 6. The writer's encoding-6 state
+and replay of option economics arrive with S1, when there is option state to restore.
+
+The existing exchange starts from its latest usable snapshot and replays the tail. The
+additive migration prepares a separate format-3 append function. It leaves the existing
+function and its grants in place. The exchange keeps its format-2 journal and the snapshot
+encoding selected by its existing settings, so the previous release can resume on the
+migrated schema. S1 must raise the schema floor beyond this release and authorize the new
+append function before a faucet-only opt-in can write the format-3 generation record.
+
+The format and compatibility fixtures run with
+`cargo +1.96.0 test --locked -p fbx-journal -p fbx-io -p fbx-server -p fbx-verifier`
+in the disposable wrapper environment. On the hosted rehearsal runner,
+`python3 -I check/upgrade_rehearsal.py --rollback --from "$FBX_UPGRADE_FROM"`
+checks both restart directions on a disposable format-2 journal. It uses rail-free terms and
+two signed test faucet seeds so the same order and account checks run in both directions.
+It checks for format drift and measures availability against the existing start bound.
+The large-journal check is
+`cargo +1.96.0 test --locked -p fbx-api --test http read_journal::`.
+The format review consulted the [Serde enum representations](https://serde.rs/enum-representations.html)
+and [PostgreSQL 17 function permissions](https://www.postgresql.org/docs/17/sql-createfunction.html)
+for the tagged bodies and additive append entry point. The fixture uses
+[OpenSSL pkeyutl](https://docs.openssl.org/3.0/man1/openssl-pkeyutl/) for standard Ed25519 signing.
+
 ## 9. Before real money and later margin
 
 35. **Real-money gate.** A separate owner-approved product plan must cover jurisdiction and market

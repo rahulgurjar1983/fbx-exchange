@@ -5,6 +5,7 @@ use fbx_core::{AccountId, Order, Price, Rotation, Side};
 use sha2::{Digest, Sha256};
 
 use crate::error::CommitError;
+use crate::options::SeriesId;
 use crate::position::{Position, UtcMicros};
 
 /// The domain tag that starts every encoded sealed state.
@@ -72,12 +73,13 @@ impl SealedState<'_> {
     /// # Errors
     ///
     /// Fails if the book id is outside its grammar (record format 1, section 3: 1 to
-    /// [`BOOK_BYTES`] characters of `A-Z`, `0-9` and single hyphens, neither first nor last),
+    /// [`BOOK_BYTES`] characters of `A-Z`, `0-9` and single hyphens, neither first nor last, or a
+    /// canonical option series ID),
     /// if an account with an open order has no rotation number, if an order's batch number is
     /// not its batch position's sequence number, or if there are 2^32 or more orders.
     pub fn encode(&self) -> Result<Vec<u8>, CommitError> {
         let book = self.book.as_bytes();
-        if !book_id_well_formed(book) {
+        if !book_id_well_formed(book) && self.book.parse::<SeriesId>().is_err() {
             return Err(CommitError::bad_book());
         }
         let mut orders: Vec<&SealedOrder> = self.orders.iter().collect();

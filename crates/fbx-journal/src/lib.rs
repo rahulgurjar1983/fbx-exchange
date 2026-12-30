@@ -11,6 +11,7 @@ mod error;
 mod hash;
 mod kinds;
 mod launch_terms;
+mod options;
 mod position;
 mod record;
 mod segment;
@@ -44,6 +45,11 @@ pub use kinds::{
 pub use launch_terms::{
     MONEY_V0_BTC_LIMIT, MONEY_V0_USDT_LIMIT, MoneyV0Refusal, check_money_v0_floor,
     check_money_v0_limits, check_money_v0_lowering,
+};
+pub use options::{
+    BookId, OptionAsset, OptionCover, OptionEffect, OptionEvent, OptionFixingFailure,
+    OptionLotAction, OptionOrderChange, OptionOrderRejection, OptionSide, OptionSkipReason,
+    OptionSource, OptionTimeInForce, SeriesId,
 };
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{

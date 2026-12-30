@@ -188,6 +188,7 @@ fn retain_until() -> i64 {
 pub struct World {
     pub storage: Storage,
     pub db: JournalDb,
+    admin_url: String,
     _database: Dropped,
 }
 
@@ -218,11 +219,30 @@ pub async fn world() -> World {
     World {
         storage,
         db,
+        admin_url,
         _database: database,
     }
 }
 
 impl World {
+    pub async fn append_format_3_fixture(&self, lines: &[String]) {
+        let admin = connect(&self.admin_url).await;
+        admin
+            .batch_execute(
+                "CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
+                 INSERT INTO public.schema_floor (release) VALUES (26)",
+            )
+            .await
+            .expect("fixture reader floor");
+        admin
+            .execute(
+                "SELECT public.fbx_append_format_3($1, $2)",
+                &[&self.db.epoch(), &lines],
+            )
+            .await
+            .expect("append format-3 fixture");
+    }
+
     pub async fn append(&mut self, records: &[Record]) {
         self.db.append(records).await.expect("records appended");
     }

@@ -595,7 +595,7 @@ class Sim:
             self.write("snapshot", covers_gen=GEN, covers_seq=len(self.journal))
 
     def write(self, kind, account=None, **body):
-        self.journal.append({"account": account, "body": body, "fmt": 1, "gen": GEN, "kind": kind, "seq": len(self.journal) + 1, "time": "t", "prev": "0"})
+        self.journal.append({"account": account, "body": body, "fmt": 2, "gen": GEN, "kind": kind, "seq": len(self.journal) + 1, "time": "t", "prev": "0"})
         return len(self.journal)
 
     def raw(self, method, path):
@@ -653,6 +653,8 @@ class Sim:
     def psql(self, db, sql):
         line = lambda e: json.dumps(e, sort_keys=True, separators=(",", ":"))
         after, account = re.search(r"WHERE seq > (\d+) GROUP BY kind", sql), re.search(r"line::jsonb->>'account' = '(\w+)'", sql)
+        if "IS DISTINCT FROM '2'" in sql:
+            return str(sum(e["fmt"] != 2 or e["kind"].startswith("option_") for e in self.journal))
         if sql == ur.CHAIN_SQL:
             return f"count={len(self.journal)} max={len(self.journal)} gaps=0 bad_hash=0 bad_prev=0"
         if after:
@@ -758,6 +760,7 @@ def a_whole_rollback_is_rehearsed():
             ("a replay that crossed no new user", ["U37"], lambda f: f["stages"]["own"]["crossed"].pop("account_opened", None)),
             ("a replay that crossed no faucet claim", ["U33"], lambda f: f["stages"]["forward"]["crossed"].pop("faucet_credit", None)),
             ("a replay that crossed no downtime", ["U37"], lambda f: f["stages"]["own"]["crossed"].pop("seal_skipped")),
+            ("an option record during a format-only upgrade", ["U34"], lambda f: f.update(unexpected_formats="1")),
             ("a chain gap", ["U36"], lambda f: f.update(chain_after=f["chain_after"].replace("gaps=0", "gaps=1"))),
             ("journal rows lost", ["U36"], lambda f: f.update(chain_after="count=1 max=1 gaps=0 bad_hash=0 bad_prev=0")),
             ("a new order refused", ["U36"], lambda f: f.update(order=(503, "stopped", None)))):
@@ -847,9 +850,14 @@ def main_wires_the_rollback():
     class Rehearsal(SimpleNamespace):
         def __init__(self, *args):
             super().__init__(log_bad=[], restarts=lambda: "1", teardown=lambda: ran.append(f"teardown {clock.ahead:.0f}"))
+            self.env = args[3]
+            self.files = args[0].FILES
 
         def upgrade(self, *args):
             ran.append((self.hosted is clock, self.settings))
+            need(str(HERE / "upgrade_prune.compose.yaml") in self.files
+                 and Path(self.env["FBX_PRUNE_TERMS"]).name == "pilot-launch-terms.json"
+                 and self.funding == ["seed"], "rollback launches the format-2 fixture and seeds its faucet")
             if opens is None:
                 raise ur.NeverServed("replay at 1:4101")
             return control() + ({},)
@@ -864,9 +872,13 @@ def main_wires_the_rollback():
 
     sys.path[:0] = [str(HERE), str(HERE / "page_e2e")]
     import pilot_identity_local as pil
+    def launch_terms(tmp, funded=False):
+        need(funded, "the rollback fixture funds both faucet assets")
+        return tmp / "pilot-launch-terms.json", ["seed"]
+
     fakes = [(ur, "HostedClock", lambda: clock), (ur, "Rehearsal", Rehearsal), (ur, "export_tree", export), (ur, "build", lambda *a: ran.append("build")), (ur, "tools", lambda: None),
              (ur, "git", lambda *a: (0, "", "")), (ur, "release_pair", lambda *a: (FROM, TO)), (ur, "docker", lambda *a: None), (sys, "argv", ["x", "--rollback"]),
-             (ur, "subprocess", SimpleNamespace(run=lambda *a, **k: None)), (pil.page_e2e, "feed_certificates", lambda path: None)]
+             (ur, "subprocess", SimpleNamespace(run=lambda *a, **k: None)), (ur, "launch_terms", launch_terms), (pil.page_e2e, "feed_certificates", lambda path: None)]
     for kind, opens, want in (("github-hosted", [], "None"), ("github-hosted", ["U35"], "['U35'] red"), ("github-hosted", None, "['U33', 'U34', 'U35', 'U36', 'U37', 'U38'] red"),
                               ("self-hosted", [], "GitHub-hosted"), ("", [], "GitHub-hosted")):
         ran.clear()

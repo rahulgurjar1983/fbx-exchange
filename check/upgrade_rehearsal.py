@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import hashlib
 import http.client
 import itertools
 import json
@@ -56,7 +57,7 @@ PRUNE_CHECK_IDS = list(PRUNE_NAMES)
 PRUNE_STAGES = ("s2a", "s2b", "s2b_again", "rollback")
 ROLLBACK_NAMES = {
     "U33": "every start of the new release in the pilot's own settings (the upgrade, forward again after a rollback, an hour later) was from the old release's snapshot, 0 passed over",
-    "U34": "the new release's next hourly snapshot is in the form its settings name, alone",
+    "U34": "the new release's next hourly snapshot is in the form its settings name, alone, and the journal stays on format 2 without option records",
     "U35": "the old release, rolled back on the migrated schema, started from the new release's snapshot, 0 passed over",
     "U36": "after the rollback the journal chain has no gap, bad hash or bad prev and loses no row, and the old release accepts a new order",
     "U37": "the old release, rolled back before the new one wrote a snapshot, started from its own snapshot, 0 passed over, over every record the new one wrote",
@@ -287,6 +288,8 @@ def judge_rollback(f):
         out["U34"].append("not asked, the new release wrote no snapshot")
     elif f["keys_new"] != key("new", "to"):
         out["U34"].append(f"the new release's snapshot {f['new']} is at {f['keys_new']}, not at {key('new', 'to')} alone")
+    if "unexpected_formats" in f and f["unexpected_formats"] != "0":
+        out["U34"].append(f"journal rows outside the format-2 spot fixture: {f['unexpected_formats']}")
     if "order" not in f:
         out["U36"].append("not asked, the old release did not serve on the new one's snapshot")
     else:
@@ -460,23 +463,42 @@ class HostedClock:
             die(f"something else moved the clock by {moved:.1f} s")
 
 
-def launch_terms(tmp):
+def launch_terms(tmp, funded=False):
     keys = []
     for n in (1, 2):
         pem = tmp / f"operator-{n}.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(pem)], check=True, capture_output=True)
         der = subprocess.run(["openssl", "pkey", "-in", str(pem), "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
-        keys.append(der[-32:].hex())
+        keys.append((der[-32:].hex(), pem))
     work = tmp / "terms"
     work.mkdir(mode=0o700)
-    r = subprocess.run(["bash", str(ROOT / "deploy" / "aws" / "launch-terms.sh"), *keys], env={**os.environ, "FBX_PILOT_CONFIG": str(work)},
+    r = subprocess.run(["bash", str(ROOT / "deploy" / "aws" / "launch-terms.sh"), *(key for key, _ in keys)], env={**os.environ, "FBX_PILOT_CONFIG": str(work)},
                        capture_output=True, text=True, check=False)
     if r.returncode != 0:
         die(f"launch-terms.sh exited {r.returncode}: {r.stderr[-500:]}")
     path = work / "pilot-launch-terms.json"
     os.chmod(work, 0o755)
     os.chmod(path, 0o600)
-    return path
+    if not funded:
+        return path, []
+    terms = json.loads(path.read_text())
+    terms.update(rails=[], faucet_assets=["BTC", "USDT"])
+    path.write_text(json.dumps(terms, sort_keys=True) + "\n")
+    funding = []
+    message = tmp / "rollback-seed-message"
+    for asset, amount in (("BTC", "1000000000"), ("USDT", "1000000000000")):
+        body = {"amount": amount, "asset": asset, "evidence": "disposable upgrade rehearsal",
+                "nonce": secrets.token_hex(16), "reason": "seed"}
+        message.write_bytes(b"fbx-house-adjusted-v1" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
+        operators = []
+        for key, pem in sorted(keys):
+            sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(pem), "-in", str(message)],
+                                 check=True, capture_output=True).stdout
+            operators.append({"operator": key, "signature": sig.hex()})
+        house = "ff01" + asset.encode().hex().rjust(28, "0")
+        funding.append(("house_adjusted", house, {**body, "operators": operators}))
+        funding.append(("balance", house, {"asset": asset, "available": amount, "book": None, "held": "0", "reserved": "0"}))
+    return path, funding
 
 
 def free_port():
@@ -529,6 +551,7 @@ class Rehearsal:
         self.snapshots = snapshots
         self.funded = True
         self.old_snapshot = None
+        self.funding = []
         self.hosted, self.settings = None, {}
         self.gone, self.repeats, self.rest, self.up, self.log_bad, self.margins = [], [], None, True, [], {}
         self.ran, self.rejections = "from", []
@@ -758,6 +781,8 @@ class Rehearsal:
         self.stack.base = f"http://127.0.0.1:{self.env['FBX_PORT']}"
         self.stack.auth = self.stack.base + "/auth"
         self.stack.mailpit = f"http://127.0.0.1:{self.env['FBX_MAIL_PORT']}"
+        if self.funding:
+            self.fund_rollback()
         self.populate()
         if self.snapshots:
             if self.started_at() >= boundary:
@@ -998,6 +1023,28 @@ class Rehearsal:
         stage["changed"] = state_changes(self.held, self.users_seen(), older) + self.gone_again()
         return stage
 
+    def fund_rollback(self):
+        stopped = self.compose("stop", "exchange", "front", timeout=900)
+        if stopped.returncode != 0 or self.running("exchange", "front"):
+            die("the format-2 rollback fixture could not stop the old exchange")
+        previous = self.psql("journal", "SELECT line FROM journal ORDER BY seq DESC LIMIT 1")
+        head = json.loads(previous)
+        if head["fmt"] != 2:
+            die("the rollback fixture must be launched by the old release in record format 2")
+        lines = []
+        for kind, account, body in self.funding:
+            record = {**head, "account": account, "body": body, "kind": kind,
+                      "prev": hashlib.sha256(previous.encode()).hexdigest(), "seq": head["seq"] + 1}
+            previous = json.dumps(record, sort_keys=True, separators=(",", ":"))
+            lines.append("'" + previous.replace("'", "''") + "'")
+            head = record
+        epoch = int(self.psql("journal", "SELECT fbx_acquire('rollback-rehearsal', 120000)"))
+        try:
+            self.psql("journal", f"SELECT fbx_append({epoch}, ARRAY[{','.join(lines)}]::text[])")
+        finally:
+            self.psql("journal", f"SELECT fbx_release({epoch})")
+        self.recreate("the funded format-2 rollback fixture")
+
     def journal_rejections(self):
         epoch = self.psql("journal", "SELECT fbx_acquire('rollback-rehearsal', 120000)")
         for k, (who, side, part, reason, again) in enumerate((("dave", "buy", 1, "funds", 2), ("dave", "buy", 1.2, "collar", 1), ("carol", "sell", 0.97, "self_trade", 1.05)), 1):
@@ -1128,6 +1175,8 @@ class Rehearsal:
                 f["order"] = self.place("bob", 9000, "sell", int(self.ticks * 1.25))
                 f["chain_after"] = self.psql("journal", CHAIN_SQL)
                 self.scan(STARTS["back"][3])
+        f["unexpected_formats"] = self.psql(
+            "journal", "SELECT count(*) FROM journal WHERE line::jsonb->>'fmt' IS DISTINCT FROM '2' OR left(kind, 7) = 'option_'")
         self.say("nearest its bound: " + "; ".join(text for _, text in self.margins.values()))
         return report_rollback(judge_rollback(f))
 
@@ -1294,7 +1343,7 @@ def main():
         files = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
                  "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"),
                  "-f", str(HERE / "upgrade_rehearsal.compose.yaml")]
-        if args.prune:
+        if args.prune or args.rollback:
             files += ["-f", str(HERE / "upgrade_prune.compose.yaml")]
         pil.FILES = files
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
@@ -1302,10 +1351,13 @@ def main():
                "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS"):
             env.pop(v, None)
-        if args.prune:
-            env["FBX_PRUNE_TERMS"] = str(launch_terms(tmp))
+        funding = []
+        if args.prune or args.rollback:
+            terms, funding = launch_terms(tmp, funded=args.rollback)
+            env["FBX_PRUNE_TERMS"] = str(terms)
         r = Rehearsal(pil, k, project, env, invites, keys, args.plants, args.prune)
         r.funded = not args.prune
+        r.funding = funding
         if args.rollback:
             r.hosted, r.settings = clock, {"from": pilot_compressed(from_tree), "to": pilot_compressed(ROOT)}
         try:
