@@ -1507,6 +1507,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// the reference. A faucet claim is for the UTC day of its record's time, whatever day it
     /// names.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
+        self.handle_with_open_cap(request, None).await
+    }
+
+    pub(crate) async fn handle_with_open_cap(
+        &mut self,
+        request: Request,
+        open_cap: Option<usize>,
+    ) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
         self.last_stamp = UtcMicros::new(0);
         let r = self.read();
@@ -1557,7 +1565,11 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             other => other,
         };
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
-        match self.writer.handle(request, at, reference).await {
+        match self
+            .writer
+            .handle_with_open_cap(request, at, reference, open_cap)
+            .await
+        {
             Ok(handled) => {
                 self.wrote();
                 Ok(handled)

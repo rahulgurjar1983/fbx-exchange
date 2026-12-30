@@ -553,7 +553,7 @@ impl Keys {
         Ok(())
     }
 
-    async fn finish(&self, tx: Transaction<'_>) -> Result<(), KeyError> {
+    pub(crate) async fn finish(&self, tx: Transaction<'_>) -> Result<(), KeyError> {
         if let Some(fence) = self.fence {
             if let Some(hook) = &self.hook {
                 hook(FencePoint::Before).await;

@@ -39,8 +39,9 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ### Market data and private history
 
-- Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes, as of the last clear, never the orders of the open batch.
+- Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes and the resting book after the last public batch, with its `as_of` time.
 - Leaderboard (test money, no prizes; only where the faucet exists): `GET /v1/leaderboard?period=all|day|week&limit=&sort=return|risk` ranks accounts by profit and loss in USDT, after deducting faucet claims and deposits. Linked accounts share one score and only one ranked row. Concentrated execution profits from two-party batches can be excluded. `GET /v1/leaderboard/me` shows your rank, and `POST /v1/leaderboard/me` with `{"name": ..., "hidden": ...}` picks a public name or hides you.
+- `GET /v1/ticker` gives the latest public clear and its time, and the rolling day through `as_of`: high, low, lots, micro-USDT, traded batches and the price at or before the window. The next scheduled seal and the exchange time are `next_batch_at` and `server_time` in `GET /v1/markets`.
 - Signed-in reads: `GET /v1/fills` and `GET /v1/orders/history` show your own fills (with fee and `arriving` or `resting` liquidity) and order events, newest first and paged by sequence.
 
 ### Limits
@@ -61,12 +62,16 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 `POST /v1/feedback` (no key) with `{"message":"...","may_reply":false,"view":"docs"}`, or Send feedback on the page. Do not put secrets in it. Feedback is deleted 90 days after you send it.
 
+## Try with a guest
+
+On a test-money exchange, send one unsigned `POST /v1/guest` with no body or cookies. The guest is funded and the reply gives `id` and `secret` once. Use them to sign normal trading and read requests. A guest gets one faucet claim, fewer open orders, and closes after seven days without an accepted order. If creation reaches a network or exchange limit, it returns 429 `guest_rate`. Use signed `DELETE /v1/guest` to close early. Guests are listed apart on the leaderboard. On the page, **Try it now** opens a guest session. Add a verified email in Account and set up an authenticator to keep the account and qualify for ranking.
+
 ## Route groups
 
-- **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
+- **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/ticker`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
 - **Trading**: `POST /v1/orders`, `DELETE /v1/orders`, `PATCH` and `DELETE /v1/orders/{id}`, `GET /v1/orders/open`, `GET /v1/orders/history` and `GET /v1/fills`. Needs a trade or read key.
 - **Account**: `GET /v1/balance`, `GET /v1/history`, `POST /v1/faucet`, `GET` and `POST /v1/leaderboard/me`, `POST /v1/feedback` and `POST /v1/page-error`.
-- **Keys and session**: `GET /v1/session` and `/v1/keys`; keys are made on the page, in Account.
+- **Keys and session**: `GET /v1/session`, `/v1/keys`, `POST` and `DELETE /v1/guest`, and the browser-only `POST /v1/guest/browser` and `POST /v1/guest/upgrade`.
 - **Health**: `GET /v1/status`, `GET /v1/live` and `GET /v1/backup-position`.
 - **Funds (not offered)**: `/v1/rails`, `/v1/deposit-address`, `/v1/deposits` and `/v1/withdrawals`. Not available to pilot testers.
 
@@ -74,7 +79,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## MCP server
 
-Run `uvx fbatchex-mcp`. Tools: get_market, get_live, get_leaderboard, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
+Run `uvx fbatchex-mcp`. Tools include get_market, get_ticker, get_live, get_leaderboard, create_guest, place_order, cancel_order, cancel_all, list_open_orders, get_balances and claim_test_money. `create_guest` returns a funded guest key and uses it for subsequent tools in the same process when no key is configured. Not in the MCP server: public trades, candles and the book, the account's fills, order history and history, API key management, and feedback.
 
 ## API
 

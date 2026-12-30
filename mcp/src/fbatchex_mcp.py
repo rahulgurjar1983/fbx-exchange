@@ -151,6 +151,10 @@ def main():
     async def get_market() -> CallToolResult:
         return await exchange.call("GET", "/v1/markets")
 
+    @server.tool(description="Read the last clearing price and rolling 24-hour market statistics. Test money only.", annotations=READ_ONLY)
+    async def get_ticker() -> CallToolResult:
+        return await exchange.call("GET", "/v1/ticker")
+
     @server.tool(description="Read the exchange process state. Test money only.", annotations=READ_ONLY)
     async def get_live() -> CallToolResult:
         return await exchange.call("GET", "/v1/live")
@@ -194,6 +198,20 @@ def main():
     @server.tool(description="Read the account's balances with an API key. Test money only.", annotations=READ_ONLY)
     async def get_balances() -> CallToolResult:
         return await exchange.call("GET", "/v1/balance", signed=True)
+
+    @server.tool(description="Create a funded guest and return its trade key and secret once. Test money only.")
+    async def create_guest() -> CallToolResult:
+        async with exchange.signed_calls:
+            result = await exchange.call("POST", "/v1/guest")
+            if result.isError:
+                return result
+            credentials = result.structuredContent or {}
+            key, secret = credentials.get("id"), credentials.get("secret")
+            if not isinstance(key, str) or not HEX_ID.fullmatch(key) or not isinstance(secret, str) or not HEX_SECRET.fullmatch(secret):
+                return tool_result({"code": "invalid_response", "message": "The exchange returned an invalid guest credential."}, error=True)
+            if not exchange.key and not exchange.secret:
+                exchange.key, exchange.secret = key, secret
+            return result
 
     @server.tool(description="Claim funds from the exchange faucet with a trade key. Test money only.")
     async def claim_test_money() -> CallToolResult:

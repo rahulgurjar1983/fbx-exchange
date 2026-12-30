@@ -56,13 +56,25 @@ class Broken(Exception):
     pass
 
 
+def http_source(root):
+    path = root / FILES["http"]
+    source = path.read_text(encoding="utf-8")
+    modules = []
+    for module in re.findall(r"^mod (\w+);$", source, re.M):
+        child = path.with_suffix("") / f"{module}.rs"
+        if not child.is_file():
+            raise Broken(f"{child.relative_to(root)} does not exist")
+        modules.append(child.read_text(encoding="utf-8"))
+    return "\n".join([*modules, source])
+
+
 def load():
     out = {}
     for name, rel in FILES.items():
         path = ROOT / rel
         if not path.is_file():
             raise Broken(f"{rel} does not exist")
-        out[name] = path.read_text(encoding="utf-8")
+        out[name] = http_source(ROOT) if name == "http" else path.read_text(encoding="utf-8")
     return out
 
 
@@ -88,7 +100,7 @@ def balanced(text, start):
 
 
 def function_body(text, name):
-    m = re.search(rf"\nasync fn {re.escape(name)}\b", text)
+    m = re.search(rf"\n(?:pub\(super\) )?async fn {re.escape(name)}\b", text)
     if not m:
         raise Broken(f"http.rs has no handler named {name}")
     end = text.find("\n}\n", m.end())
@@ -131,10 +143,10 @@ def routes(http):
 
 
 def free_calls(http):
-    defs = set(re.findall(r"\n(?:async )?fn (\w+)", http))
+    defs = set(re.findall(r"\n(?:pub\(super\) )?(?:async )?fn (\w+)", http))
 
     def body(name):
-        m = re.search(rf"\n(?:async )?fn {name}\b", http)
+        m = re.search(rf"\n(?:pub\(super\) )?(?:async )?fn {name}\b", http)
         return http[m.start():http.find("\n}\n", m.end())]
 
     def closure(handler):

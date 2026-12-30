@@ -276,6 +276,24 @@ pub const OPEN_EMAILS_PER_DAY: u32 = 1_000;
 /// Verification emails signed-in testers ask for in one UTC day by changing their address, with
 /// registration open.
 pub const OPEN_TESTER_EMAILS_PER_DAY: u32 = 100;
+/// New guests from one address unit in a UTC hour.
+pub const GUESTS_PER_UNIT_HOUR: i32 = 3;
+/// New guests from one address unit in a UTC day.
+pub const GUESTS_PER_UNIT_DAY: i32 = 6;
+/// New guests from an IPv6 /48 in a UTC hour.
+pub const GUESTS_PER_WIDE_HOUR: i32 = 9;
+/// New guests from an IPv6 /48 in a UTC day.
+pub const GUESTS_PER_WIDE_DAY: i32 = 18;
+/// New guests across the exchange in a UTC day.
+pub const GUESTS_PER_DAY: i32 = 100;
+/// The most resting orders an unupgraded guest can hold.
+pub const GUEST_OPEN_ORDERS: usize = 4;
+/// A guest that has not placed an accepted order in this long is closed.
+pub const GUEST_IDLE: Duration = ms(604_800_000);
+/// How often the exchange looks for idle guests or unfinished closures.
+pub const GUEST_SWEEP_EVERY: Duration = ms(60_000);
+/// The most accounts a guest expiry sweep attempts to close.
+pub const GUEST_SWEEP_BATCH: i64 = 32;
 /// Faucet claims the whole exchange pays in one UTC day, whatever the accounts.
 pub const FAUCET_CLAIMS_PER_DAY: u32 = 500;
 /// The window of the faucet's per-network limit.

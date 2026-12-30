@@ -262,6 +262,7 @@ impl Entry {
             drawdown: self.drawdown,
             excluded,
             linked,
+            guest: false,
             min_days,
         }
     }
@@ -311,12 +312,15 @@ pub struct Row {
     pub drawdown: i128,
     excluded: i128,
     linked: bool,
+    guest: bool,
     min_days: u64,
 }
 
 impl Row {
     fn reason(&self, period: Period) -> Option<&'static str> {
-        if self.linked {
+        if self.guest {
+            Some("guest")
+        } else if self.linked {
             Some("shares a network with another account")
         } else if self.claimed <= 0 {
             Some("no_claim")
@@ -364,6 +368,7 @@ pub struct Board {
     rules: Rules,
     groups: BTreeMap<String, Entry>,
     links: HashMap<String, String>,
+    guests: std::collections::HashSet<String>,
     opening_order: u64,
     first_reference: Option<u64>,
     deposits: HashMap<(String, u64), Deposit>,
@@ -652,6 +657,10 @@ impl Board {
         self.reference
     }
 
+    pub(crate) fn set_guests(&mut self, guests: std::collections::HashSet<String>) {
+        self.guests = guests;
+    }
+
     /// Each account's standing at `now` (microseconds since 1970), with BTC at `reference`
     /// ticks, or at the last one the fold saw.
     #[must_use]
@@ -672,9 +681,10 @@ impl Board {
         let cut = period.span().map(|span| hour_of(now.saturating_sub(span)));
         let mut first = HashMap::new();
         for (account, group) in &self.links {
-            if !profiles
-                .get(account)
-                .is_some_and(|profile| profile.operator)
+            if !self.guests.contains(account)
+                && !profiles
+                    .get(account)
+                    .is_some_and(|profile| profile.operator)
                 && let Some(entry) = self.accounts.get(account)
             {
                 let candidate = (entry.opened.unwrap_or(u64::MAX), account.as_str());
@@ -700,14 +710,16 @@ impl Board {
                     cut,
                     i128::from(self.rules.pair_share_bps),
                 );
-                scored.row(
+                let mut row = scored.row(
                     account,
                     ticks,
                     cut,
                     excluded,
                     link.is_some() && joint.is_none(),
                     self.rules.min_days,
-                )
+                );
+                row.guest = self.guests.contains(account);
+                row
             })
             .collect()
     }
@@ -835,18 +847,23 @@ fn listing<'a, S: BuildHasher>(
         .iter()
         .map(|row| {
             let profile = profiles.get(&row.account).cloned().unwrap_or_default();
-            let reason = if profile.operator {
+            let operator = profile.operator && !row.guest;
+            let reason = if operator {
                 Some("operator")
             } else {
                 row.reason(period)
             };
             Listed {
                 row,
-                name: profile
-                    .name
-                    .unwrap_or_else(|| default_name(salt, &row.account)),
+                name: if row.guest {
+                    "guest".to_owned()
+                } else {
+                    profile
+                        .name
+                        .unwrap_or_else(|| default_name(salt, &row.account))
+                },
                 reason,
-                operator: profile.operator,
+                operator,
                 hidden: profile.hidden,
                 rank: None,
             }
@@ -965,13 +982,14 @@ pub fn standing<S: BuildHasher>(
         drawdown: 0,
         excluded: 0,
         linked: false,
+        guest: false,
         min_days: MIN_DAYS,
     };
     let row = own.map_or(&empty, |l| l.row);
     json!({
         "period": period.name(),
         "sort": sort.name(),
-        "name": profile.name.unwrap_or_else(|| default_name(salt, account)),
+        "name": own.map_or_else(|| profile.name.unwrap_or_else(|| default_name(salt, account)), |listed| listed.name.clone()),
         "hidden": profile.hidden,
         "rank": rank,
         "ranked": rank.is_some(),

@@ -4,10 +4,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from openapi_check import Broken, routes
+from openapi_check import Broken, http_source, routes
 
 ROOT = HERE.parent
-HTTP = ROOT / "crates/fbx-api/src/http.rs"
 CASES = ROOT / "crates/fbx-api/tests/read_journal/routes.tsv"
 
 
@@ -39,7 +38,7 @@ def check(source, cases):
 
 def main():
     try:
-        count = check(HTTP.read_text(), CASES.read_text())
+        count = check(http_source(ROOT), CASES.read_text())
     except Broken as exc:
         sys.exit(f"FAIL: {exc}")
     print(f"PASS: {count} registered GET routes have large-journal cases")

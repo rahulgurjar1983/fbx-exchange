@@ -531,16 +531,18 @@ fn settings_target(path: &str, query: Option<&str>) -> Result<String, Halt> {
     ))
 }
 
-fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
-    let parts: Vec<&[u8]> = headers
+pub(crate) fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+    let parts: Vec<&str> = headers
         .get_all(header::COOKIE)
         .iter()
-        .map(HeaderValue::as_bytes)
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';').map(str::trim))
+        .filter(|part| !part.is_empty() && !part.starts_with("fbx_guest="))
         .collect();
     if parts.is_empty() {
         return None;
     }
-    HeaderValue::from_bytes(&parts.join(&b"; "[..])).ok()
+    HeaderValue::from_str(&parts.join("; ")).ok()
 }
 
 fn error_id(body: &[u8]) -> Option<String> {

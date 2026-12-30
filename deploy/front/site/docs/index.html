@@ -29,8 +29,9 @@
 
 <h2 id="start">Start here</h2>
 <h3>Cross-origin requests (CORS)</h3>
-<p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
+<p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/ticker</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
 <h3>Get an API key</h3>
+<p>For one-step test trading, send an unsigned <code>POST /v1/guest</code> with no body. The reply gives a trade key <code>id</code> and <code>secret</code> once. The guest already has test funds. Sign requests as shown below. A guest has a lower open-order cap and closes after seven days without an accepted order. Use signed <code>DELETE /v1/guest</code> to close early.</p>
 <ol>
 <li>Open the exchange page and sign up with an email, a password and the code we email you.</li>
 <li>Sign in and set up the second factor with an authenticator app.</li>
@@ -42,7 +43,7 @@
 <p>To go from a key to a first order with one script, use the <a href="/docs/quickstart/">Python quickstart</a>.</p>
 <p>To read the market or trade test money from an AI agent, run the <a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">FbatchEx MCP server</a> locally over stdio.</p>
 
-<h3>How the market works</h3>
+<h3 id="batches">How the market works</h3>
 <ul>
 <li><strong>Batches.</strong> The exchange collects orders and seals a batch every <code>seal_interval_ms</code> (read it from <code>GET /v1/markets</code>). If buys and sells cross, everything in the batch trades at one price. Arriving first inside a batch earns no better price.</li>
 <li><strong>Accepted is not traded.</strong> <code>accepted</code> means your order is on the book for the next seal. Read what happened from <code>GET /v1/orders/open</code> and <code>GET /v1/history</code>.</li>
@@ -238,6 +239,10 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <li>A 401 <code>nonce</code> means the nonce was not above the last one. Sign again with a larger one.</li>
 </ul>
 
+<h2 id="ticker">The rolling day</h2>
+<p><code>GET /v1/ticker</code> gives the last public clearing price and its time, with high, low, cleared lots, cleared micro-USDT and the count of batches that traded in the 24 hours through <code>as_of</code>. Each clearing batch counts once. For the 24-hour change, compare the latest clear with <code>day.previous_price</code>, the last clear at or before <code>since</code>. With no earlier clear, change is unavailable. A null <code>day</code> means the bounded read could not cover the window.</p>
+<p><code>GET /v1/book?depth=2</code> gives the resting ladder after the public batch at its <code>as_of</code> time. For the next scheduled batch, compare <code>next_batch_at</code> with <code>server_time</code> in <code>GET /v1/markets</code>.</p>
+
 <h2 id="routes">Routes</h2>
 <p>Every public route, from <a href="/openapi.json">/openapi.json</a>. "Session" means the page's signed-in session; an agent uses a key.</p>
 <div class="scroll">
@@ -248,6 +253,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>GET /v1/status</code></td><td>anyone</td><td>Is this process serving?</td></tr>
 <tr><td><code>GET /v1/live</code></td><td>anyone</td><td>Does this process answer?</td></tr>
 <tr><td><code>GET /v1/markets</code></td><td>anyone</td><td>The market, its rules and the price band</td></tr>
+<tr><td><code>GET /v1/ticker</code></td><td>anyone</td><td>Last clearing price and rolling 24-hour statistics</td></tr>
 <tr><td><code>GET /v1/trades</code></td><td>anyone</td><td>Public clearing trades, newest first</td></tr>
 <tr><td><code>GET /v1/candles</code></td><td>anyone</td><td>Public clearing candles</td></tr>
 <tr><td><code>GET /v1/book</code></td><td>anyone</td><td>The resting book after the last public outcome</td></tr>
@@ -271,6 +277,10 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>POST /v1/withdrawals</code></td><td>a key that may withdraw, or a session</td><td>Ask for a withdrawal</td></tr>
 <tr><td><code>DELETE /v1/withdrawals/{id}</code></td><td>a key that may withdraw, or a session</td><td>Cancel a withdrawal</td></tr>
 <tr><td><code>GET /v1/session</code></td><td>a signed-in session only (the page)</td><td>The signed-in session&#x27;s account and CSRF token</td></tr>
+<tr><td><code>POST /v1/guest</code></td><td>anyone</td><td>Create a funded guest and issue a trade key</td></tr>
+<tr><td><code>DELETE /v1/guest</code></td><td>a trade key, or a session</td><td>Close the guest account and cancel its orders</td></tr>
+<tr><td><code>POST /v1/guest/browser</code></td><td>anyone</td><td>Create a funded guest browser session</td></tr>
+<tr><td><code>POST /v1/guest/upgrade</code></td><td>a signed-in session only (the page)</td><td>Attach a verified identity to the guest</td></tr>
 <tr><td><code>GET /v1/keys</code></td><td>a signed-in session only (the page)</td><td>List the account&#x27;s API keys</td></tr>
 <tr><td><code>POST /v1/keys</code></td><td>a signed-in session only (the page)</td><td>Make an API key</td></tr>
 <tr><td><code>DELETE /v1/keys/{id}</code></td><td>a signed-in session only (the page)</td><td>Revoke an API key</td></tr>
@@ -317,7 +327,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>faucet_empty</code></td><td>409</td><td>The exchange&#x27;s faucet account cannot cover the credit right now. Nothing was credited.</td></tr>
 <tr><td><code>faucet_paused</code></td><td>429</td><td>The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC).</td></tr>
 <tr><td><code>faucet_rate</code></td><td>429</td><td>Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow.</td></tr>
-<tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed the faucet today.</td></tr>
+<tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed today or has received its one guest claim.</td></tr>
 <tr><td><code>feedback</code></td><td>400, 415</td><td>400: the feedback is empty, over 2,000 characters, holds `&lt;`, `&gt;` or control characters, or the body or page view is not the one described. 415: the body is not JSON.</td></tr>
 <tr><td><code>feedback_paused</code></td><td>429</td><td>Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in.</td></tr>
 <tr><td><code>feedback_rate</code></td><td>429</td><td>You have sent a lot of feedback in the last hour. Try again later.</td></tr>
@@ -325,6 +335,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>frozen</code></td><td>403, 409</td><td>The account owes a debt, so it is frozen and cannot trade or take funds out.</td></tr>
 <tr><td><code>funds</code></td><td>409</td><td>The balance does not cover the order&#x27;s reserve: price times size for a buy plus the fee reserve, or the size for a sell.</td></tr>
 <tr><td><code>generation</code></td><td>401</td><td>The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again.</td></tr>
+<tr><td><code>guest_rate</code></td><td>429</td><td>The network or exchange has reached a guest creation limit.</td></tr>
 <tr><td><code>header</code></td><td>401</td><td>A signing header is missing, repeated or malformed.</td></tr>
 <tr><td><code>insufficient</code></td><td>409</td><td>The amount is more than the account has available.</td></tr>
 <tr><td><code>key</code></td><td>401</td><td>There is no API key with that id.</td></tr>
