@@ -4455,6 +4455,8 @@ def host_facts_class_each_generation_by_its_first_record_as_the_checker_does(rig
     n = 0
     for path in sorted(vectors.glob("record_lines*.json")):
         doc = json.loads(path.read_text())
+        if isinstance(doc, dict) and "journals" not in doc:
+            continue
         journals = [{"lines": doc}] if isinstance(doc, list) else doc["journals"]
         for k, journal in enumerate(journals):
             items = journal["lines"]

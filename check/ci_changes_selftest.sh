@@ -237,7 +237,10 @@ fresh; put check/github_aws_login_selftest.py; head="$(commit images-login)"
 pr "the hosted image build's login selftest runs in deploy-records" "deploy-records"
 
 fresh; put check/journal_lines.py; head="$(commit journal-reader)"
-pr "the journal reader: the spec checks and its own planted lines" "selftests journal-tools"
+pr "the journal reader: the spec checks, its own planted lines and the rollout suite that classes generations as it does" "selftests journal-tools deploy-rollout"
+
+fresh; put crates/fbx-journal/tests/record_lines_vectors.json; head="$(commit vectors)"
+pr "the journal vectors: the crate jobs and the rollout suite that replays them" "$core_pr deploy-rollout"
 
 fresh; put docs/pilot-runbook.md changed; head="$(commit runbook)"
 pr "the pilot runbook, which a Rust test and the records suite read" "check deploy-records deploy-host deploy-rollout"
