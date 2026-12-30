@@ -958,7 +958,7 @@
     signupStep = "";
   }
 
-  function showSignUp() {
+  function showSignUp(guestRefused = false) {
     abandonSignup();
     signupStep = "email";
     visitorEvent("sign_up_opened", "sign-up");
@@ -975,7 +975,7 @@
       return;
     }
     const words = signUpWords();
-    screen("Sign up",
+    screen(guestRefused ? "Create an account" : "Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { text: words ? words.line : SIGN_UP_UNKNOWN }),
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
@@ -992,6 +992,12 @@
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
       fields,
       el("button", { type: "button", text: "I already have an account", on: { click: () => { say(""); showSignIn(); } } }));
+    if (guestRefused) {
+      const heading = app.querySelector("h2");
+      heading.dataset.view = "sign-up";
+      heading.tabIndex = -1;
+      heading.focus();
+    }
   }
 
   async function signUp() {
@@ -1171,6 +1177,13 @@
     try {
       let r = await request("POST", "/v1/guest/browser");
       if (r.status === 401) r = await request("POST", "/v1/guest/browser");
+      if (r.status === 429 && r.data?.code === "faucet_rate") {
+        if (document.getElementById("try-guest")) {
+          say("Guests from this network are used up for today.");
+          showSignUp(true);
+        }
+        return;
+      }
       if (r.status !== 200) return say(refusedWords(r));
       forgetView();
       await enterTrading();
@@ -1761,6 +1774,7 @@
     if (trading) return viewName();
     if (app.firstElementChild?.classList.contains("front")) return "sign-in";
     const h = app.querySelector("h2");
+    if (h?.dataset.view) return h.dataset.view;
     const slug = String((h && h.textContent) || "page").toLowerCase().replace(/[^a-z]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
     return slug || "page";
   }

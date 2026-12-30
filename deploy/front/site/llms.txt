@@ -65,7 +65,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## Try with a guest
 
-On a test-money exchange, send one unsigned `POST /v1/guest` with no body or cookies. The guest is funded and the reply gives `id` and `secret` once. Use them to sign normal trading and read requests. A guest gets one faucet claim, fewer open orders, and closes after seven days without an accepted order. If creation reaches a network or exchange limit, it returns 429 `guest_rate`. Use signed `DELETE /v1/guest` to close early. Guests are listed apart on the leaderboard. On the page, **Try it now** opens a guest session. Add a verified email in Account and set up an authenticator to keep the account and qualify for ranking.
+On a test-money exchange, send one unsigned `POST /v1/guest` with no body or cookies. The guest is funded and the reply gives `id` and `secret` once. Use them to sign normal trading and read requests. A guest gets one faucet claim, fewer open orders, and closes after seven days without an accepted order. If the network has used its daily faucet claims, both guest creation routes return 429 `faucet_rate` with a `signup` field set to `/#signup`, the normal email sign-up page. The separate guest creation limits return 429 `guest_rate`. Use signed `DELETE /v1/guest` to close early. Guests are listed apart on the leaderboard. On the page, **Try it now** opens a guest session. Add a verified email in Account and set up an authenticator to keep the account and qualify for ranking.
 
 ## Route groups
 
