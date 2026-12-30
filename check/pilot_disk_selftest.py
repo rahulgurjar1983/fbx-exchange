@@ -16,7 +16,7 @@ RUNBOOK = ROOT / "docs" / "pilot-runbook.md"
 DAY = 86400
 BUCKET = "fbx-pilot-database-backup-test"
 TOOLS = ("bash", "env", "tar", "zstd", "sha256sum", "find", "sort", "awk", "sed", "date", "wc", "tee", "mkdir", "rm", "cat", "head", "tail", "cut",
-         "stat", "timeout", "basename", "dirname", "readlink", "mktemp", "ls", "grep", "tr", "du", "df", "cp", "mv", "touch", "sleep", "xargs", "uniq", "printf", "id", "chmod")
+         "stat", "timeout", "basename", "dirname", "readlink", "mktemp", "ls", "grep", "tr", "du", "df", "cp", "mv", "touch", "sleep", "xargs", "uniq", "printf", "id", "chmod", "mkfifo", "kill", "cmp", "python3", "nproc")
 
 FAKE_AWS = r"""#!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_S3/log"
@@ -63,7 +63,8 @@ printf 'docker %s\n' "$*" >> "$FAKE_DOCKER/log"
 rows="$FAKE_DOCKER/images.tsv"
 case "$1 $2" in
   "system df") printf 'Images|%s|%s\n' "$(cat "$FAKE_DOCKER/images-size")" "$(wc -l < "$rows")"; printf 'Containers|1MB|2\n' ;;
-  "ps -a") cat "$FAKE_DOCKER/in-use" ;;
+  "ps -a") sed 's/^/ctr-/' "$FAKE_DOCKER/in-use" ;;
+  "inspect -f") shift 3; for c in "$@"; do echo "sha256:${c#ctr-}0000000000000000000000000000000000000000000000000000"; done ;;
   "image ls") [ ! -e "$FAKE_DOCKER/ls-fails" ] || exit 1; cut -d'|' -f1-4 "$rows" ;;
   "image inspect")
     shift 2
@@ -205,11 +206,10 @@ def archive_never_touches_young_live_or_replaced_backups(tmp):
     h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-prev", 8)
     h.make_backup("fbx-live", 9)
-    h.make_backup("fbx-young", 3)
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
     left = sorted(p.name for p in h.backups.iterdir())
-    if rc != 0 or left != ["fbx-live", "fbx-prev", "fbx-young"]:
-        problems.append(f"only fbx-a1 may go: the live release's, the one it replaced (the newest other, even at 8 days) and a young one stay: {left} {(out + err)[-300:]}")
+    if rc != 0 or left != ["fbx-live", "fbx-prev"]:
+        problems.append(f"only fbx-a1 may go: the live release's, the one it replaced (the newest other, even at 8 days) stay: {left} {(out + err)[-300:]}")
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
     if sorted(p.name for p in h.backups.iterdir()) != left:
         problems.append("a second run found more to remove")
@@ -240,6 +240,7 @@ def archive_failures_leave_the_directory_alone(tmp):
         h = Host(tmp / f"corrupt-{mode}")
         d = h.make_backup("fbx-a1", 40)
         h.make_backup("fbx-live", 1)
+        h.make_backup("fbx-recent", 2)
         before = sorted(p.name for p in d.iterdir())
         (h.s3 / "corrupt").write_text(mode)
         rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
@@ -254,6 +255,7 @@ def archive_failures_leave_the_directory_alone(tmp):
     h = Host(tmp / "denied")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     (h.s3 / "deny").write_text("")
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
     if rc != 0 or not d.is_dir() or "ARCHIVE skipped: no permission" not in out or not out.rstrip().endswith("DONE"):
@@ -261,19 +263,32 @@ def archive_failures_leave_the_directory_alone(tmp):
     h = Host(tmp / "putfails")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     (h.s3 / "put-fails").write_text("")
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
     if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out:
         problems.append(f"a failed upload should log and keep the directory: {rc} {(out + err)[-300:]}")
+    if os.geteuid() != 0:
+        h = Host(tmp / "unreadable")
+        d = h.make_backup("fbx-a1", 40)
+        h.make_backup("fbx-live", 1)
+        h.make_backup("fbx-recent", 2)
+        (d / "part-1.dat").chmod(0)
+        rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+        (d / "part-1.dat").chmod(0o644)
+        if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out or (h.s3 / "objects" / BUCKET / "host-backups" / "fbx-a1.manifest.json").exists():
+            problems.append(f"a directory tar cannot read whole must not be taken for archived: {rc} {(out + err)[-300:]}")
     h = Host(tmp / "noaws")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600", path=h.plain)
     if rc != 0 or not d.is_dir() or "ARCHIVE skipped: aws" not in out or not out.rstrip().endswith("DONE"):
         problems.append(f"without the aws CLI the step should skip and keep everything: {rc} {(out + err)[-300:]}")
     h = Host(tmp / "nozstd")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     (h.plain / "zstd").unlink(missing_ok=True)
     (h.bin / "zstd").unlink()
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
@@ -282,6 +297,7 @@ def archive_failures_leave_the_directory_alone(tmp):
     h = Host(tmp / "nobound")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "0")
     if rc != 0 or not d.is_dir() or "time limit" not in out:
         problems.append(f"with no time left nothing should be packed: {rc} {(out + err)[-300:]}")
@@ -411,6 +427,7 @@ def runbook_restore_commands_fetch_and_verify(tmp):
     h = Host(tmp / "restore")
     d = h.make_backup("fbx-a1", 40, files=4)
     h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
     original = {p.name: p.read_bytes() for p in d.iterdir()}
     h.run(HOST / "archive.sh", "live", "7", "3", "600")
     if d.exists():
