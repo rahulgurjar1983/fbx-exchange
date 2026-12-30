@@ -22,7 +22,7 @@ pub struct OptionMark {
 }
 
 fn number(n: u128) -> Float {
-    Float::from_int(&Int::from(n), PRECISION, NEAREST)
+    Float::from_int(&Int::from_u128(n), PRECISION, NEAREST)
 }
 
 fn nearest_down(value: &Float) -> Option<u128> {

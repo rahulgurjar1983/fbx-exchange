@@ -6,7 +6,7 @@ use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
 use fbx_journal::{
     Body, Chain, CustodyEvent, Generation, Position, Record, RecordFormat, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SNAPSHOT_FORMAT_6, SegmentKey,
+    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey,
 };
 
 use crate::book::{Book, Confirmed, RecoveryFinal, Tx};
@@ -342,7 +342,7 @@ impl Replaying {
             pace.pace(Op::ReplayChunk).await?;
             self.in_chunk = 0;
         }
-        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5 || format == SNAPSHOT_FORMAT_6)
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5 || format == snapshot::OPTIONS_ENCODING)
         {
             pace.pace(Op::Decode).await?;
             self.in_chunk = REPLAY_CHUNK;
@@ -1093,7 +1093,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 snapshot::FORMAT => snapshot::encode(head, book)?,
                 SNAPSHOT_FORMAT_2 => snapshot::encode_4(head, book)?,
                 SNAPSHOT_FORMAT_5 => snapshot::encode_5(head, book)?,
-                SNAPSHOT_FORMAT_6 => snapshot::encode_6(head, book)?,
+                snapshot::OPTIONS_ENCODING => snapshot::encode_6(head, book)?,
                 other => {
                     return Err(WriterError::replay(
                         r.position,

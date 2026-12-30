@@ -16,8 +16,8 @@ use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, OptionSkipReason, OptionSource,
     PilotEvent, PilotKind, Position, ProofAttempt, RULE_VERSION_2, Record, RecordFormat,
-    RecordHash, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SNAPSHOT_FORMAT_6,
-    SegmentKey, SkipReason, UtcMicros,
+    RecordHash, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason,
+    UtcMicros,
 };
 
 use crate::book::options::{
@@ -648,17 +648,7 @@ impl Writer {
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
-        if writer
-            .book
-            .options
-            .as_ref()
-            .is_some_and(Options::pending_seal)
-        {
-            writer.option_complete(now).await?;
-        } else if writer.book.options.is_some() {
-            writer.drain_option_cancels(now).await?;
-        }
-        writer.recover_option_slots(now).await?;
+        writer.recover_options(now).await?;
         Ok(writer)
     }
 
@@ -919,7 +909,17 @@ impl Writer {
         Ok(settled)
     }
 
-    async fn recover_option_slots(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+    async fn recover_options(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+        if self
+            .book
+            .options
+            .as_ref()
+            .is_some_and(Options::pending_seal)
+        {
+            self.option_complete(now).await?;
+        } else {
+            self.drain_option_cancels(now).await?;
+        }
         if let Some((first, last)) = self
             .book
             .options
@@ -1757,7 +1757,10 @@ impl Writer {
             && !self.book.pruned
             && self.pruned_snapshots;
         let (bytes, format) = if self.chain.format() == RecordFormat::Three {
-            (snapshot::encode_6(head, &self.book)?, SNAPSHOT_FORMAT_6)
+            (
+                snapshot::encode_6(head, &self.book)?,
+                snapshot::OPTIONS_ENCODING,
+            )
         } else if self.book.ledgers.is_some() {
             if self.book.pruned || switch {
                 (snapshot::encode_5(head, &self.book)?, SNAPSHOT_FORMAT_5)

@@ -2,7 +2,7 @@ use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
     Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
-    SNAPSHOT_FORMAT_6, SNAPSHOT_FORMATS,
+    SNAPSHOT_FORMATS, option_snapshot_encoding,
 };
 use sha2::{Digest, Sha256};
 
@@ -16,6 +16,8 @@ use crate::restore4;
 
 /// The snapshot encoding this writer makes and can check (record format 1, section 8).
 pub const FORMAT: u32 = encoding3::FORMAT;
+
+pub(crate) const OPTIONS_ENCODING: u32 = option_snapshot_encoding();
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     encoding3::encode(head, book)
@@ -70,7 +72,7 @@ pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
         (encode_4(head, book)?, SNAPSHOT_FORMAT_2)
     };
     let envelope = EncodingSix {
-        format: SNAPSHOT_FORMAT_6,
+        format: OPTIONS_ENCODING,
         options: options.clone(),
         spot: snapshot_hex(&spot),
         spot_format,
@@ -82,7 +84,7 @@ pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
     let envelope: EncodingSix = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let sorted = serde_json::to_value(&envelope).map_err(|error| error.to_string())?;
-    if envelope.format != SNAPSHOT_FORMAT_6
+    if envelope.format != OPTIONS_ENCODING
         || serde_json::to_vec(&sorted).map_err(|error| error.to_string())? != bytes
     {
         return Err("noncanonical encoding 6".to_owned());
@@ -379,7 +381,7 @@ pub(crate) async fn restore(
         if format != FORMAT
             && format != SNAPSHOT_FORMAT_2
             && format != SNAPSHOT_FORMAT_5
-            && format != SNAPSHOT_FORMAT_6
+            && format != OPTIONS_ENCODING
         {
             let why = if SNAPSHOT_FORMATS.contains(&format) {
                 format!(
@@ -484,7 +486,7 @@ async fn load(
             Ok(state) => restore4::restore(db, &state).await?,
             Err(why) => Err(why),
         }
-    } else if format == SNAPSHOT_FORMAT_6 {
+    } else if format == OPTIONS_ENCODING {
         match decode_6(&bytes) {
             Ok((state, options)) => match restore4::restore_with_options(db, &state, true).await? {
                 Ok((head, mut book)) => {
@@ -566,7 +568,7 @@ fn undecodable(format: u32, bytes: &[u8]) -> Option<String> {
         encoding4::decode(bytes).err()
     } else if format == encoding4::FORMAT_5 {
         encoding4::decode_5(bytes).err()
-    } else if format == SNAPSHOT_FORMAT_6 {
+    } else if format == OPTIONS_ENCODING {
         decode_6(bytes).err()
     } else {
         None
