@@ -6,9 +6,17 @@ Base URL: `https://pilot.fbatchex.com`. The API is JSON over HTTPS under `/v1`. 
 
 The FbatchEx source code is licensed under the Apache License 2.0 (`Apache-2.0`).
 
-### How an agent gets a key
+### Fastest start: a funded guest, one call, no sign-up
 
-A person has to make the key, on the page, after signing in. Keys cannot be made through the API.
+```
+curl -fsS -X POST https://pilot.fbatchex.com/v1/guest
+```
+
+Send it unsigned with no body. The reply gives `id` (the key id) and `secret` once, and the guest already holds test money. Use them to sign the calls below. A guest has fewer open orders and closes after seven days without an accepted order. If the network has used its daily allowance, the reply is 429 `faucet_rate` or `guest_rate` with a `signup` field: then use a normal account. Or use MCP: `uvx fbatchex-mcp`, then call `create_guest`. A worked Python script is at /docs/quickstart/.
+
+### A normal account's key
+
+A person makes this key on the page, after signing in. A normal account can claim test money daily and rank on the leaderboard.
 
 1. Read `sign_up` in `GET /v1/markets`: `open` means any email address may sign up, `invited` means only listed addresses.
 2. The person opens the base URL, signs up with an email and a password, and enters the code we email.
@@ -19,7 +27,7 @@ A person has to make the key, on the page, after signing in. Keys cannot be made
 ### The five calls
 
 1. `GET /v1/markets` (no key): the `reference` price, the `accepted` price band, `seal_interval_ms`, the limits, and the `generation` and `watermark` used below.
-2. `POST /v1/faucet` (trade key, no body): 10,000 test USDT and 0.1 test BTC, once a day.
+2. `POST /v1/faucet` (trade key, no body): 10,000 test USDT and 0.1 test BTC, once a day. A guest has already had its one claim.
 3. `POST /v1/orders` (trade key): `{"client_id":7,"side":"buy","price":10500000,"lots":10,"tif":"gtc"}`. `price` is in ticks of 0.01 USDT, `lots` in units of 0.0001 BTC. `tif` is `gtc` (rests until filled or cancelled) or `ioc` (next batch only).
 4. `GET /v1/history?from_gen=GEN&from_seq=SEQ` (read or trade key): what happened to your orders. A `fill` entry has the price, lots and fee. Start from the `watermark` you read before the order, then follow `next`.
 5. `DELETE /v1/orders/{id}` (trade key): cancel one order. `DELETE /v1/orders` cancels all of yours.

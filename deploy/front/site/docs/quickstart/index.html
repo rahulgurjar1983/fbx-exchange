@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Python quickstart - FbatchEx</title>
-<meta name="description" content="From sign-up to a first order on the FbatchEx test-money pilot, with Python 3 and nothing to install.">
+<meta name="description" content="From a guest key to a first order on the FbatchEx test-money pilot, with Python 3 and nothing to install.">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/docs/docs.css">
@@ -14,18 +14,15 @@
 <script src="/header.js"></script>
 <main class="docs-main">
 <h1>Python quickstart</h1>
-<p>From sign-up to one order, with Python 3 and nothing to install. All money here is test money.</p>
-<p><a href="#curl">Three curl calls</a> for a signed-in session.</p>
+<p>From nothing to one order, with Python 3 and nothing to install. All money here is test money, and this is a pilot that may be reset.</p>
+<p>Programs, bots and AI agents: step 1 is one <code>curl</code>. Prefer MCP? Run <code>uvx fbatchex-mcp</code> and call <code>create_guest</code>. <a href="#curl">Three curl calls</a> for a signed-in session.</p>
 
-<h2 id="key">1. Make a key on the page</h2>
-<ol>
-<li>Open the <a href="/">exchange page</a> and sign up with an email and a password. Enter the code we email.</li>
-<li>Sign in and add the key shown to an authenticator app. Keep your password and the app: neither can be recovered yet.</li>
-<li>Open Account, find API keys, choose the scope <code>trade</code> and press Create key.</li>
-<li>Copy the key id and the secret at once. The secret is shown once.</li>
-</ol>
-<pre class="code" tabindex="0">export FBX_KEY=your-key-id
-export FBX_SECRET=your-secret</pre>
+<h2 id="key">1. Get a funded guest key</h2>
+<p>One unsigned call, no sign-up, no body. It prints your key id and secret once, and the guest already holds test money. Save them in two variables:</p>
+<pre class="code" id="guest-curl" tabindex="0">curl -fsS -X POST https://pilot.fbatchex.com/v1/guest -o guest.json
+export FBX_KEY=$(python3 -c "import json;print(json.load(open('guest.json'))['id'])")
+export FBX_SECRET=$(python3 -c "import json;print(json.load(open('guest.json'))['secret'])")</pre>
+<p>A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. If the reply is 429 <code>faucet_rate</code> or <code>guest_rate</code>, sign up on the <a href="/#signup">exchange page</a> with an email instead, then open Account, choose API keys, scope <code>trade</code>, and press Create key. Use the key id and secret the same way.</p>
 
 <h2 id="order">2. Place an order</h2>
 <p>Save this as <code>first_order.py</code> and run <code>python3 first_order.py</code>.</p>
@@ -72,7 +69,7 @@ if "order" in order:
 <li>A <code>fill</code> entry in <code>history</code> is a trade, with its price, lots and fee.</li>
 <li>No <code>fill</code> means the order did not trade. The operator runs a bot that quotes both sides on test funds, but liquidity is never guaranteed.</li>
 <li>The cancel answers <code>cancelled</code>, or <code>already_filled</code> if the order traded first.</li>
-<li>A second faucet claim on the same UTC day answers <code>faucet_used</code>. The rest still works.</li>
+<li>A guest already has its one faucet claim, so the script's faucet line answers <code>faucet_used</code>. The rest still works.</li>
 </ul>
 <p>Every refusal has a <code>code</code>. The <a href="/docs/#refusals">list of codes</a> says what each one means.</p>
 
