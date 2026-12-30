@@ -116,6 +116,7 @@ def accepted(tmp):
 MARKED = {
     "docs/index.html": "/docs/",
     "docs/quickstart/index.html": "/docs/",
+    "agents/index.html": "/docs/",
     "leaderboard/index.html": "/leaderboard/",
     "market/index.html": "/market/",
     "terms/index.html": "/terms/",

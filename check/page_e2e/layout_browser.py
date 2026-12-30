@@ -1403,7 +1403,7 @@ def front_door(run):
 
 
 SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
-SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
+SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("For agents and bots", "/agents/"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
@@ -1415,6 +1415,7 @@ SITE_REACHED = {
     "the API docs": ["/docs/"],
     "the Python quickstart": ["/docs/quickstart/"],
     "the API description": ["/openapi.json"],
+    "the agent page": ["/agents/"],
     "the summary for AI agents": ["/llms.txt"],
     "the MCP server": ["https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"],
     "the terms, feedback and what test money is": ["/terms/"],

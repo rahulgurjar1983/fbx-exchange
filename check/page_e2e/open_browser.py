@@ -37,7 +37,7 @@ HINT = "You are not signed in. If you want an answer, include your email address
 OUTAGE = "the exchange is not answering; try again shortly"
 STEPS = ["Type the code we send to your email.", "Sign in, add the key we show you to your app, and type the 6-digit code the app makes.",
          "Get test money.", "Place your first order."]
-FOOT = {"API docs": "/docs/index.html", "API description": "/openapi.json", "Summary for AI agents": "/llms.txt", "Terms": "/terms/index.html"}
+FOOT = {"API docs": "/docs/index.html", "API description": "/openapi.json", "For agents and bots": "/agents/index.html", "Summary for AI agents": "/llms.txt", "Terms": "/terms/index.html"}
 
 
 def shoot(page, name):
