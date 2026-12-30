@@ -10,6 +10,8 @@
   const TRADE_ROWS = 15;
   const FILL_PAGE = 1000;
   const OUTSIDE_SAMPLES = 2000;
+  const BAND_PERCENT = 5n;
+  const AXIS_MIN_WIDTH = 84;
   const MAX_TIMELINE_POINTS = 30 * DAY / 60 + 1;
   const INTERVALS = { "1m": 60, "5m": 300, "1h": 3600, "1d": DAY };
   const RANGES = { "1D": DAY, "1W": 7 * DAY, "1M": 30 * DAY, All: Infinity };
@@ -34,6 +36,9 @@
   let shownFills = new Map();
   let inspected = null;
   let followRange = true;
+  let showAll = false;
+  let lastBook = null;
+  let axisSeen = [];
 
   function fixed(value, places) {
     if (value == null) return "—";
@@ -158,11 +163,30 @@
     return list.map((level) => ({ time: level.price / 100, value: Number(level.total) / 10000 }));
   }
 
-  function renderBook(book) {
-    const bids = levels(book.bids);
-    const asks = levels(book.asks);
+  function bandOf(bids, asks) {
     const bid = bids[0]?.price;
     const ask = asks[0]?.price;
+    const mid = bid != null && ask != null ? (BigInt(bid) + BigInt(ask)) / 2n : BigInt(bid ?? ask ?? 0);
+    return { low: mid * (100n - BAND_PERCENT) / 100n, high: mid * (100n + BAND_PERCENT) / 100n, known: bid != null || ask != null };
+  }
+
+  function outsideLine(list, word) {
+    if (!list.length) return "";
+    const lots = list.reduce((sum, level) => sum + BigInt(level.size), 0n);
+    return `${btc(lots)} BTC ${word} outside the band (${list.length} ${list.length === 1 ? "level" : "levels"}).`;
+  }
+
+  function renderBook(book) {
+    lastBook = book;
+    const band = bandOf(book.bids, book.asks);
+    const near = (level, side) => showAll || !band.known
+      || (side === "bid" ? BigInt(level.price) >= band.low : BigInt(level.price) <= band.high);
+    const bids = levels(book.bids.filter((level) => near(level, "bid")));
+    const asks = levels(book.asks.filter((level) => near(level, "ask")));
+    const farBids = book.bids.filter((level) => !near(level, "bid"));
+    const farAsks = book.asks.filter((level) => !near(level, "ask"));
+    const bid = book.bids[0]?.price;
+    const ask = book.asks[0]?.price;
     $("mk-bid").textContent = usdt(bid);
     $("mk-offer").textContent = usdt(ask);
     $("mk-spread").textContent = usdt(bid != null && ask != null ? BigInt(ask) - BigInt(bid) : null);
@@ -171,12 +195,24 @@
     const max = Math.max(Number(bids.at(-1)?.total ?? 0n), Number(asks.at(-1)?.total ?? 0n), 1);
     depthTable("mk-bids", bids, max, "mk-up", "No resting bids.");
     depthTable("mk-asks", asks, max, "mk-down", "No resting offers.");
+    const far = [outsideLine(farBids, "bid"), outsideLine(farAsks, "offer")].filter(Boolean);
+    const control = $("mk-depth-all");
+    control.hidden = !showAll && !far.length;
+    control.setAttribute("aria-pressed", String(showAll));
+    $("mk-depth-band").textContent = showAll ? "Showing all depth, nearest the best prices first."
+      : `Showing levels within ${BAND_PERCENT}% of the middle price, nearest first. ${far.join(" ")}`.trim();
     const empty = $("mk-depth-empty");
     empty.hidden = !depth || bids.length + asks.length > 0;
     empty.textContent = "No resting depth.";
     if (depth) {
-      bidSeries.setData(depthData(bids).reverse());
-      askSeries.setData(depthData(asks));
+      const drawnBids = depthData(bids).reverse();
+      const drawnAsks = depthData(asks);
+      bidSeries.setData(drawnBids);
+      askSeries.setData(drawnAsks);
+      const prices = [...drawnBids, ...drawnAsks].map((point) => point.time);
+      const chartBox = $("mk-depth-chart");
+      chartBox.dataset.low = prices.length ? String(Math.min(...prices)) : "";
+      chartBox.dataset.high = prices.length ? String(Math.max(...prices)) : "";
       depth.timeScale().fitContent();
     }
   }
@@ -229,10 +265,30 @@
     return {
       layout: { background: { color: colors.bg }, textColor: colors.text, attributionLogo: false },
       grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
-      rightPriceScale: { borderColor: colors.grid },
+      rightPriceScale: { borderColor: colors.grid, minimumWidth: AXIS_MIN_WIDTH },
       timeScale: { borderColor: colors.grid },
     };
   }
+
+  function noteAxis() {
+    if (!chart) return;
+    const box = $("mk-chart");
+    box.dataset.axis = JSON.stringify(axisSeen);
+    box.dataset.axisWidth = String(chart.priceScale("right").width());
+  }
+
+  const axisFormat = {
+    type: "custom",
+    minMove: 0.01,
+    formatter: (price) => {
+      const text = price.toFixed(2);
+      if (!axisSeen.includes(text)) {
+        axisSeen = [...axisSeen, text].slice(-10);
+        requestAnimationFrame(noteAxis);
+      }
+      return text;
+    },
+  };
 
   function candleColors(colors) {
     return { upColor: colors.buy, downColor: colors.sell, wickUpColor: colors.buy, wickDownColor: colors.sell, borderVisible: false };
@@ -256,12 +312,13 @@
       timeScale: { borderColor: colors.grid, timeVisible: true, secondsVisible: false, minBarSpacing: 0.01 },
     });
     const undecorated = { priceLineVisible: false, lastValueVisible: false };
-    candleSeries = chart.addSeries(lib.CandlestickSeries, { ...candleColors(colors), ...undecorated });
+    candleSeries = chart.addSeries(lib.CandlestickSeries, { ...candleColors(colors), ...undecorated, priceFormat: axisFormat });
     candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.12, bottom: 0.27 } });
     volumeSeries = chart.addSeries(lib.HistogramSeries, { ...undecorated, priceScaleId: "", priceFormat: { type: "volume" } });
     volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.79, bottom: 0 } });
     outsideSeries = chart.addSeries(lib.LineSeries, {
       ...undecorated,
+      priceFormat: axisFormat,
       color: colors.ink,
       lineWidth: 1,
       lineStyle: lib.LineStyle.Dashed,
@@ -422,6 +479,7 @@
       if (followRange || !visible) scale.fitContent();
       else if (times.size && visible.from < visible.to) scale.setVisibleRange(visible);
       readCrosshair(inspected);
+      requestAnimationFrame(noteAxis);
     }
     const rows = shownCandles.slice().reverse().map((c) => {
       const own = shownFills.get(c.time);
@@ -513,6 +571,11 @@
   });
 
   $("mk-older").addEventListener("click", () => loadCandles(true));
+
+  $("mk-depth-all").addEventListener("click", () => {
+    showAll = !showAll;
+    if (lastBook) renderBook(lastBook);
+  });
 
   function showTabs() {
     for (const name of ["depth", "trades"]) {
