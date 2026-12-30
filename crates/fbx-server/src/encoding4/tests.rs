@@ -2946,7 +2946,6 @@ async fn format_2_replay_keeps_the_published_hash_and_writer_refuses_format_3() 
         .collect();
     let refused = replay(&records, &mut Free)
         .await
-        .err()
-        .expect("writer refuses");
+        .expect_err("writer refuses");
     assert!(refused.to_string().contains("record format 3"), "{refused}");
 }
