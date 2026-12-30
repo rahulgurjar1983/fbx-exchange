@@ -55,7 +55,7 @@ include_header() {
   if [ "$1" != "$page" ]; then
     rel="${1#"$site"/}"
     here="/${rel%index.html}"
-    [ "$here" != "/docs/quickstart/" ] || here="/docs/"
+    [ "$here" != "/docs/quickstart/" ] && [ "$here" != "/agents/" ] || here="/docs/"
     sed -i "s#<a href=\"$here\">#<a href=\"$here\" aria-current=\"page\">#g" "$part"
     case "$rel" in
       terms/index.html)
