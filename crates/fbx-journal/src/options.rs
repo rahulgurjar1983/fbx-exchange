@@ -22,11 +22,11 @@ pub enum BookId {
 impl FromStr for BookId {
     type Err = JournalError;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == BOOK {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == BOOK {
             Ok(Self::Spot)
         } else {
-            value.parse().map(Self::Option)
+            s.parse().map(Self::Option)
         }
     }
 }
@@ -64,9 +64,9 @@ impl SeriesId {
 impl FromStr for SeriesId {
     type Err = JournalError;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let bad = || JournalError::new("invalid option book", value);
-        let mut parts = value.split('-');
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = || JournalError::new("invalid option book", s);
+        let mut parts = s.split('-');
         let (Some("btc"), Some(date), Some(clock), Some(strike), Some("c" | "p"), None) = (
             parts.next(),
             parts.next(),
@@ -99,7 +99,7 @@ impl FromStr for SeriesId {
         ))
         .map_err(|error| JournalError::new("invalid option book expiry", error))?;
         Ok(Self {
-            name: value.to_owned(),
+            name: s.to_owned(),
             expiry,
         })
     }
