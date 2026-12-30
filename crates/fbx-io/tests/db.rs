@@ -4836,6 +4836,70 @@ fn amended_format_3_lines(lines: &[String], amendment: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn journal_append_paths_use_v27_after_migrating_from_v26() {
+    let tag: u64 = rand::rng().random();
+    let base = admin_base();
+    let root = connect(&base).await;
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("disposable database");
+    let _database = Dropped::new(&base, &name);
+    let admin_url = with_database(&base, &name);
+    let mut admin = connect(&admin_url).await;
+    let runner = prior_journal_migrations::migrations::runner();
+    runner
+        .set_target(refinery::Target::Version(26))
+        .run_async(&mut admin)
+        .await
+        .expect("apply through V26");
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    let schema = install(&mut admin, &role, &password)
+        .await
+        .expect("migrate the V26 database forward");
+    assert_eq!(schema.database, Some(26));
+    let runner = prior_journal_migrations::migrations::runner();
+    let upgraded = fbx_io::schema_against(&admin, runner.get_migrations())
+        .await
+        .expect("the upgraded migration history matches");
+    assert_eq!(upgraded.database, Some(27));
+    let writer_url = with_user(&admin_url, &role, &password);
+    let mut writer = JournalDb::connect(&writer_url, "s1", MAX_LEASE)
+        .await
+        .expect("lease");
+    let lines = format_3_lines();
+    let records: Vec<_> = lines
+        .iter()
+        .map(|line| Record::parse_line(line).expect("fixture record"))
+        .collect();
+    writer.append(&records[..2]).await.expect("format-2 launch");
+    admin
+        .batch_execute(&format!(
+            "GRANT EXECUTE ON FUNCTION public.fbx_append_format_3_s1(bigint,text[]) TO {role};
+             CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
+             INSERT INTO public.schema_floor (release) VALUES (28)"
+        ))
+        .await
+        .expect("disposable-only floor and grant");
+    writer
+        .append(&records[2..3])
+        .await
+        .expect("normal append commits format-3 upgrade through V27");
+    assert!(
+        writer
+            .append_by(
+                &records[3..],
+                Instant::now() + fbx_budget::WRITER_TRANSACTION_BOUND,
+                fbx_budget::COMMIT_MARGIN,
+            )
+            .await
+            .expect("deadline append commits V27 records")
+    );
+    assert_eq!(journal_lines(&admin).await, lines);
+}
+
+#[tokio::test]
 async fn format_3_migration_allows_rollback_while_format_2_is_active() {
     let db = fresh().await;
     let admin = connect(&db.admin_url).await;
