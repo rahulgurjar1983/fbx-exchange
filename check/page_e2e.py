@@ -759,6 +759,18 @@ def main_stack(page_test, leaderboard=False):
             line = r.stdout.strip()
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
+            if leaderboard:
+                r = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", "new",
+                            "--scope", "trade", check=False, timeout=120)
+                if r.returncode != 0:
+                    fail(f"the operator bot's key was not made: {r.stderr[-1000:]}")
+                bot = json.loads(r.stdout.strip())
+                if set(bot) != {"account", "id", "scope", "secret"} or not re.fullmatch(r"[0-9a-f]{32}", bot["account"]):
+                    fail("the key command printed something other than one key line for the operator bot")
+                compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1",
+                        "-U", "postgres", "-d", "identity", "-c",
+                        f"INSERT INTO leaderboard_profile (account, name, operator) VALUES (decode('{bot['account']}', 'hex'), 'house-bot', true)")
+                line = json.dumps({**json.loads(line), "operator": bot})
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)

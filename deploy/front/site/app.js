@@ -591,6 +591,7 @@
     if (!mine.marketGood) return;
     mine.market = m.data;
     learnMode(m.data);
+    window.fbxChallenge?.setMarket(m.data);
     mine.marketAt = Date.now();
     mine.marketMono = performance.now();
     mine.marketSentMono = sentMono;
@@ -927,6 +928,8 @@
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
       await showTotpLogin(w.data.flow);
+    } else if (location.hash === "#signup" && certification() && s.market?.faucet === true) {
+      showSignUp();
     } else {
       showSignIn();
     }
@@ -1105,6 +1108,7 @@
     const shown = () => s === mine && front.isConnected;
     const draw = (asked) => {
       renderFront(asked);
+      window.fbxChallenge?.updateFront(front, mine.market);
       if (mine.marketGood && recent(mine.marketAt)) setTimeout(() => shown() && renderFront(true), mine.marketAt + BALANCE_FRESH_MS - Date.now());
     };
     const read = async () => {
@@ -1134,6 +1138,7 @@
     const front = el("div", { class: "front" },
       el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
       app.firstChild,
+      window.fbxChallenge?.front() || "",
       el("ul", { id: "front-facts", "aria-label": "Good to know" }),
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
@@ -1390,6 +1395,7 @@
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       learnMode(m.data);
+      window.fbxChallenge?.setMarket(m.data);
       s.marketGood = true;
       s.marketAt = Date.now();
       s.marketMono = performance.now();

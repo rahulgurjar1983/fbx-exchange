@@ -329,6 +329,9 @@ async fn every_read_stays_bounded_on_a_large_journal() {
                 if nonempty != "-" && body[nonempty].as_array().is_none_or(Vec::is_empty) {
                     problems.push(format!("GET {target} returned no {nonempty}: {body}"));
                 }
+                if path == "/v1/leaderboard" && !body["challenge"]["last_week"]["top"].is_array() {
+                    problems.push(format!("GET {target} returned no last week: {body}"));
+                }
                 if path == "/v1/ticker"
                     && (body["day"]["batches"] != 12
                         || body["day"]["volume_lots"] != "12"

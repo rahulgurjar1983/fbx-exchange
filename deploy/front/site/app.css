@@ -1862,3 +1862,75 @@ p.line {
 .lb-own { font-weight: 700; background: var(--color-surface-2); color: var(--color-text); }
 .lb input[type="text"] { min-height: 44px; max-width: 100%; }
 .lb form button { min-height: 44px; min-width: 44px; }
+
+.challenge {
+  min-width: 0;
+}
+
+#front-challenge {
+  grid-column: 1 / -1;
+  border-top: var(--border-width) solid var(--color-border);
+  padding-top: var(--space-4);
+}
+
+.challenge h1,
+.challenge h2 {
+  margin: 0 0 var(--space-2);
+}
+
+#front-challenge [data-challenge-scores] h2 {
+  font-size: var(--text-md);
+}
+
+.challenge ul,
+.challenge ol {
+  padding-inline-start: var(--space-5);
+}
+
+.challenge-score {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  margin: var(--space-2) 0;
+}
+
+.challenge-score dt {
+  font-weight: var(--weight-bold);
+}
+
+.challenge-score dd {
+  margin: 0;
+}
+
+.challenge-top li {
+  padding-block: var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.challenge-top li span + span {
+  margin-inline-start: var(--space-3);
+}
+
+.challenge > div > section,
+.challenge [data-challenge-scores] h2:not(:first-child) {
+  margin-top: var(--space-5);
+}
+
+.challenge-join {
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  padding-inline: var(--space-3);
+}
+
+.challenge pre,
+.challenge textarea {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.challenge textarea {
+  display: block;
+  width: 100%;
+  margin: var(--space-2) 0;
+}

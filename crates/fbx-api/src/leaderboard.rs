@@ -62,6 +62,8 @@ impl Default for Rules {
 
 const HOUR: i64 = 3_600_000_000;
 const DAY: i64 = 24 * HOUR;
+const WEEK: i64 = 7 * DAY;
+const CHALLENGE_LIMIT: usize = 5;
 pub(crate) const KEEP: i64 = 8 * DAY;
 const SATS_PER_LOT: i128 = 10_000;
 const FLOOR: i128 = 1_000_000;
@@ -95,7 +97,7 @@ pub enum Period {
     All,
     /// The last day.
     Day,
-    /// The last seven days.
+    /// From Monday at 00:00 UTC.
     Week,
 }
 
@@ -121,11 +123,11 @@ impl Period {
         }
     }
 
-    const fn span(self) -> Option<i64> {
+    fn cut(self, now: i64) -> Option<i64> {
         match self {
             Self::All => None,
-            Self::Day => Some(DAY),
-            Self::Week => Some(7 * DAY),
+            Self::Day => Some(hour_of(now.saturating_sub(DAY))),
+            Self::Week => Some(week_start(now)),
         }
     }
 }
@@ -204,6 +206,19 @@ fn hour_of(time: i64) -> i64 {
     time.div_euclid(HOUR).saturating_mul(HOUR)
 }
 
+pub(crate) fn week_start(now: i64) -> i64 {
+    let day = now.div_euclid(DAY);
+    let since_monday = day.saturating_add(3).rem_euclid(7);
+    day.saturating_sub(since_monday).saturating_mul(DAY)
+}
+
+pub(crate) fn week_text(start: i64) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start).saturating_mul(1_000))
+        .ok()?
+        .format(TIME_FORMAT)
+        .ok()
+}
+
 impl Entry {
     fn add_principal(&mut self, priced: i128, unpriced: i128, time: i64) {
         self.claimed = self.claimed.saturating_add(priced);
@@ -228,7 +243,6 @@ impl Entry {
         ticks: u64,
         cut: Option<i64>,
         excluded: i128,
-        linked: bool,
         min_days: u64,
     ) -> Row {
         let pnl_all = self.pnl(ticks);
@@ -261,7 +275,7 @@ impl Entry {
             days: u64::try_from(self.days.len()).unwrap_or(u64::MAX),
             drawdown: self.drawdown,
             excluded,
-            linked,
+            linked: false,
             min_days,
         }
     }
@@ -368,6 +382,13 @@ pub struct Board {
     first_reference: Option<u64>,
     deposits: HashMap<(String, u64), Deposit>,
     execution: Execution,
+    closed_week: Option<(i64, Scores)>,
+}
+
+#[derive(Debug, Clone)]
+struct Scores {
+    accounts: Vec<Row>,
+    groups: HashMap<String, Row>,
 }
 
 #[derive(Debug)]
@@ -442,6 +463,7 @@ impl Board {
         let time = parse_time(record["time"].as_str().ok_or("a record without a time")?)?;
         if !self.started || time != self.at {
             self.settle();
+            self.close_week(time);
             self.at = time;
             self.started = true;
         }
@@ -478,6 +500,20 @@ impl Board {
             _ => {}
         }
         Ok(())
+    }
+
+    fn close_week(&mut self, time: i64) {
+        if !self.started {
+            return;
+        }
+        let start = week_start(self.at);
+        let next = week_start(time);
+        if next > start {
+            self.closed_week = (start.saturating_add(WEEK) == next).then(|| {
+                let ticks = self.reference.unwrap_or(0);
+                (start, self.scores(ticks, Some(start), None))
+            });
+        }
     }
 
     fn refer(&mut self, ticks: u64) {
@@ -669,47 +705,85 @@ impl Board {
         profiles: &HashMap<String, Profile>,
     ) -> Vec<Row> {
         let ticks = reference.or(self.reference).unwrap_or(0);
-        let cut = period.span().map(|span| hour_of(now.saturating_sub(span)));
+        let cut = period.cut(now);
+        let quiet_base = (period == Period::Week && cut.is_some_and(|start| self.at < start))
+            .then_some(self.reference.unwrap_or(0));
+        self.linked_scores(self.scores(ticks, cut, quiet_base), profiles)
+    }
+
+    /// Scores from the last complete week, using the journal reference at its close.
+    #[must_use]
+    pub fn previous_week_rows(&self, now: i64, profiles: &HashMap<String, Profile>) -> Vec<Row> {
+        let start = week_start(now).saturating_sub(WEEK);
+        if self.started && week_start(self.at) == start {
+            let ticks = self.reference.unwrap_or(0);
+            return self.linked_scores(self.scores(ticks, Some(start), None), profiles);
+        }
+        self.closed_week
+            .as_ref()
+            .filter(|(closed, _)| *closed == start)
+            .map_or_else(Vec::new, |(_, scores)| {
+                self.linked_scores(scores.clone(), profiles)
+            })
+    }
+
+    fn scores(&self, ticks: u64, cut: Option<i64>, quiet_base: Option<u64>) -> Scores {
+        let score = |id: &str, entry: &Entry, group| {
+            let excluded =
+                self.execution
+                    .excluded(id, group, cut, i128::from(self.rules.pair_share_bps));
+            let mut row = entry.row(id, ticks, cut, excluded, self.rules.min_days);
+            if let Some(base) = quiet_base {
+                row.pnl = entry.pnl(ticks).saturating_sub(entry.pnl(base));
+            }
+            row
+        };
+        Scores {
+            accounts: self
+                .accounts
+                .iter()
+                .map(|(id, entry)| score(id, entry, false))
+                .collect(),
+            groups: self
+                .groups
+                .iter()
+                .map(|(id, entry)| (id.clone(), score(id, entry, true)))
+                .collect(),
+        }
+    }
+
+    fn linked_scores(&self, mut scores: Scores, profiles: &HashMap<String, Profile>) -> Vec<Row> {
         let mut first = HashMap::new();
-        for (account, group) in &self.links {
-            if !profiles
-                .get(account)
-                .is_some_and(|profile| profile.operator)
-                && let Some(entry) = self.accounts.get(account)
+        for row in &scores.accounts {
+            let account = &row.account;
+            if let Some(group) = self.links.get(account)
+                && !profiles
+                    .get(account)
+                    .is_some_and(|profile| profile.operator)
             {
-                let candidate = (entry.opened.unwrap_or(u64::MAX), account.as_str());
-                let current = first.entry(group.as_str()).or_insert(candidate);
-                *current = (*current).min(candidate);
+                let opened = self.accounts.get(account).and_then(|entry| entry.opened);
+                let candidate = (opened.unwrap_or(u64::MAX), account.clone());
+                let current = first.entry(group).or_insert_with(|| candidate.clone());
+                if candidate < *current {
+                    *current = candidate;
+                }
             }
         }
-        self.accounts
-            .iter()
-            .map(|(account, entry)| {
-                let link = self.links.get(account);
-                let joint = link
-                    .filter(|group| {
-                        first
-                            .get(group.as_str())
-                            .is_some_and(|(_, owner)| *owner == account.as_str())
-                    })
-                    .and_then(|group| self.groups.get(group).map(|entry| (group, entry)));
-                let (scored, id) = joint.map_or((entry, account), |(id, entry)| (entry, id));
-                let excluded = self.execution.excluded(
-                    id,
-                    joint.is_some(),
-                    cut,
-                    i128::from(self.rules.pair_share_bps),
-                );
-                scored.row(
-                    account,
-                    ticks,
-                    cut,
-                    excluded,
-                    link.is_some() && joint.is_none(),
-                    self.rules.min_days,
-                )
-            })
-            .collect()
+        for row in &mut scores.accounts {
+            if let Some(group) = self.links.get(&row.account) {
+                if first
+                    .get(group)
+                    .is_some_and(|(_, owner)| *owner == row.account)
+                    && let Some(mut joint) = scores.groups.remove(group)
+                {
+                    joint.account.clone_from(&row.account);
+                    *row = joint;
+                } else {
+                    row.linked = true;
+                }
+            }
+        }
+        scores.accounts
     }
 }
 
@@ -824,6 +898,26 @@ struct Listed<'a> {
     rank: Option<u64>,
 }
 
+impl<'a> Listed<'a> {
+    fn new(row: &'a Row, profile: Profile, salt: &[u8], period: Period) -> Self {
+        let reason = if profile.operator {
+            Some("operator")
+        } else {
+            row.reason(period)
+        };
+        Self {
+            row,
+            name: profile
+                .name
+                .unwrap_or_else(|| default_name(salt, &row.account)),
+            reason,
+            operator: profile.operator,
+            hidden: profile.hidden,
+            rank: None,
+        }
+    }
+}
+
 fn listing<'a, S: BuildHasher>(
     rows: &'a [Row],
     profiles: &HashMap<String, Profile, S>,
@@ -834,22 +928,12 @@ fn listing<'a, S: BuildHasher>(
     let mut listed: Vec<Listed<'a>> = rows
         .iter()
         .map(|row| {
-            let profile = profiles.get(&row.account).cloned().unwrap_or_default();
-            let reason = if profile.operator {
-                Some("operator")
-            } else {
-                row.reason(period)
-            };
-            Listed {
+            Listed::new(
                 row,
-                name: profile
-                    .name
-                    .unwrap_or_else(|| default_name(salt, &row.account)),
-                reason,
-                operator: profile.operator,
-                hidden: profile.hidden,
-                rank: None,
-            }
+                profiles.get(&row.account).cloned().unwrap_or_default(),
+                salt,
+                period,
+            )
         })
         .collect();
     let key = |l: &Listed<'_>| {
@@ -929,6 +1013,71 @@ pub fn render<S: BuildHasher>(
         "ranked": ranked,
         "unranked": apart,
         "operator": operator,
+    })
+}
+
+fn challenge_week<S: BuildHasher>(
+    rows: &[Row],
+    profiles: &HashMap<String, Profile, S>,
+    salt: &[u8],
+    bot_id: Option<&str>,
+    start: i64,
+) -> Value {
+    let listed = listing(rows, profiles, salt, Period::Week, Sort::Return);
+    let bot = listed
+        .iter()
+        .find(|row| Some(row.row.account.as_str()) == bot_id && row.row.claimed > 0);
+    let ranked = || listed.iter().filter(|row| row.rank.is_some());
+    let versus_bot =
+        |row: &Listed<'_>| bot.map(|bot| row.row.return_bp().cmp(&bot.row.return_bp()));
+    let count = |order| {
+        bot.map(|_| {
+            ranked()
+                .filter(|row| versus_bot(row) == Some(order))
+                .count()
+        })
+    };
+    let top: Vec<Value> = ranked()
+        .take(CHALLENGE_LIMIT)
+        .map(|row| {
+            let mut shown = row_json(row);
+            shown["beat_bot"] = json!(versus_bot(row).map(std::cmp::Ordering::is_gt));
+            shown
+        })
+        .collect();
+    json!({
+        "starts_at": week_text(start),
+        "bot": bot.map(row_json),
+        "ahead": count(std::cmp::Ordering::Greater),
+        "behind": count(std::cmp::Ordering::Less),
+        "tied": count(std::cmp::Ordering::Equal),
+        "top": top,
+    })
+}
+
+/// The same public return scores, compared with the visible operator's bot.
+#[must_use]
+pub fn challenge<S: BuildHasher>(
+    all: &[Row],
+    current: &[Row],
+    last: &[Row],
+    profiles: &HashMap<String, Profile, S>,
+    salt: &[u8],
+    now: i64,
+) -> Value {
+    let bot = all
+        .iter()
+        .filter(|row| row.claimed > 0)
+        .filter_map(|row| profiles.get(&row.account).map(|profile| (row, profile)))
+        .filter(|(_, profile)| profile.operator && !profile.hidden)
+        .min_by_key(|(row, _)| row.account.as_str())
+        .map(|(row, profile)| Listed::new(row, profile.clone(), salt, Period::All));
+    let bot_id = bot.as_ref().map(|row| row.row.account.as_str());
+    let start = week_start(now);
+    json!({
+        "this_week": challenge_week(current, profiles, salt, bot_id, start),
+        "last_week": challenge_week(last, profiles, salt, bot_id, start.saturating_sub(WEEK)),
+        "bot_all_time": bot.as_ref().map(row_json),
     })
 }
 
