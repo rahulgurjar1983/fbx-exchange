@@ -1,0 +1,234 @@
+.mk {
+  max-width: 90rem;
+  padding: var(--space-4);
+  margin-inline: auto;
+  font-variant-numeric: var(--font-numeric);
+}
+
+.mk-heading,
+.mk-toolbar,
+.mk-timestamps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-4);
+}
+
+.mk h1,
+.mk h2,
+.mk h3,
+.mk p {
+  margin: 0;
+}
+
+.mk h1 {
+  font-size: var(--text-xl);
+}
+
+.mk h2 {
+  font-size: var(--text-lg);
+}
+
+.mk h3 {
+  font-size: var(--text-sm);
+}
+
+.mk-clock {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-surface-2);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.mk-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  padding: var(--space-2);
+  margin: var(--space-3) 0 var(--space-1);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+.mk-stats > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mk-stats dt,
+.mk-guide,
+.mk-timestamps,
+#mk-status {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+
+.mk-stats dd:first-of-type {
+  font-weight: var(--weight-bold);
+}
+
+.mk-stats time {
+  display: block;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.mk-grid,
+.mk-activity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.mk-grid {
+  margin-block: var(--space-3);
+}
+
+.mk .card {
+  padding: var(--space-2);
+}
+
+.mk-controls {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.mk-controls button {
+  min-height: var(--size-target);
+  min-width: var(--size-target);
+  padding: var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.mk-controls button[aria-pressed="true"],
+.mk-controls button[aria-selected="true"] {
+  color: var(--color-on-accent);
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.mk-tabs button {
+  flex: 1;
+}
+
+.mk-chart-frame {
+  position: relative;
+}
+
+.mk-chart-frame > p {
+  position: absolute;
+  inset: 45% var(--space-3) auto;
+  text-align: center;
+  pointer-events: none;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.mk #mk-chart {
+  height: clamp(16rem, 48vh, 36rem);
+  margin-block: var(--space-2);
+}
+
+.mk #mk-depth-chart {
+  height: 7rem;
+}
+
+.mk .mk-guide,
+.mk summary,
+.mk #mk-chart-status,
+.mk-ladder {
+  margin-block: var(--space-1);
+}
+
+.mk-ladder {
+  max-height: 13rem;
+  overflow-y: auto;
+}
+
+.mk table {
+  display: table;
+  table-layout: fixed;
+}
+
+.mk th,
+.mk td {
+  padding: var(--space-1);
+  font-size: var(--text-xs);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mk-candle-time {
+  width: 17%;
+}
+
+.mk-up {
+  color: var(--color-buy);
+}
+
+.mk-down {
+  color: var(--color-sell);
+}
+
+.mk-total {
+  position: relative;
+  isolation: isolate;
+}
+
+.mk-total meter {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  appearance: none;
+  background: transparent;
+  opacity: 0.16;
+  border: 0;
+}
+
+.mk-total meter::-webkit-meter-bar {
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.mk-total meter::-webkit-meter-optimum-value {
+  background: currentColor;
+}
+
+.mk-total meter::-moz-meter-bar {
+  background: currentColor;
+}
+
+@media (min-width: 40rem) {
+  .mk-stats {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    padding: var(--space-3);
+  }
+
+  .mk .card {
+    padding: var(--space-3);
+  }
+}
+
+@media (min-width: 64rem) {
+  .mk-grid {
+    grid-template-columns: minmax(0, 7fr) minmax(19rem, 3fr);
+  }
+
+  .mk-tabs {
+    display: none;
+  }
+
+  .mk .card {
+    padding: var(--space-4);
+  }
+}

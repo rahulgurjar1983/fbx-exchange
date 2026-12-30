@@ -22,6 +22,7 @@ For hosts that use an `mcpServers` configuration, the public tools need only thi
 ```
 
 `get_market` returns the market settings, reference price and `seal_interval_ms` batch cadence.
+`get_ticker` returns the last clearing price and rolling 24-hour market statistics.
 `get_leaderboard` reads the public leaderboard of profit and loss on test money, with its `period`, `limit` and `sort`.
 `get_challenge` reads this week’s and last week’s top five and bot scores, plus the bot’s all-time score. Weeks start Monday at 00:00 UTC. No key needed.
 `get_live` returns the exchange process state. These three are public.

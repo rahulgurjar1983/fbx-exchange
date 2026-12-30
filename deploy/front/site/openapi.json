@@ -8,7 +8,7 @@
       "identifier": "Apache-2.0"
     },
     "summary": "The public /v1 API of a test-money BTC/USDT exchange with frequent batch auctions.",
-    "description": "The public API of the FbatchEx pilot: a test-money exchange for BTC/USDT that matches orders in frequent batch auctions. All balances are test money; nothing here moves real money. Deposits and withdrawals are not offered to pilot testers.\n\n## Cross-origin requests\nCORS is supported for public reads. Browsers on any origin can read `/v1/markets`, `/v1/live`, `/v1/status`, `/v1/trades`, `/v1/candles`, `/v1/book`, `/openapi.json`, `/llms.txt` and the pages under `/docs/` without credentials. These routes send `Access-Control-Allow-Origin: *` and answer `OPTIONS` preflights for `GET` and `HEAD`. Account routes, sign-in and writes do not allow CORS.\n\n## How a batch works\nOrders are not matched one by one. The exchange seals a batch on a fixed clock, every `seal_interval_ms` (read it from `GET /v1/markets`). Every order that was accepted before the seal takes part. If buys and sells cross, the whole batch trades at one clearing price, so arriving first inside a batch earns no better price. An order you place belongs to the batch that is open when the exchange accepts it. A reply of `accepted` means the order is on the book for the next seal; it does not mean it has traded. Read the result from `GET /v1/orders/open` (an order still resting) and `GET /v1/history` (its `fill`, with price, lots and fee).\n\n## Units\n- `price` is a whole number of ticks. One tick is 0.01 USDT, so 100000.00 USDT is 10000000.\n- `lots` is a whole number of lots. One lot is 0.0001 BTC.\n- Only limit orders exist: every order has a price. A buy is refused above the edge of the price band; a sell below it. `GET /v1/markets` gives the `reference` price, the `collar_percent` and the `accepted` band (`buy_max`, `sell_min`), as decimal strings in USDT. Convert them to ticks before you send.\n- `tif` is `gtc` (rests, batch after batch, until it fills or you cancel) or `ioc` (takes part in the next batch only, then any unfilled part is cancelled).\n- Balances come as strings: BTC in satoshis (0.00000001 BTC) and USDT in micro-USDT (0.000001 USDT) for the five balance fields. Whole numbers you send are integers from 0 to 2^53 - 1.\n- Fee: `taker_fee_micros` (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. A resting order that fills in a later batch pays nothing. A buy reserves the fee with its funds; a sell's fee is taken from its proceeds and never exceeds them.\n\n## Signing a request\nSend these five headers on each call to a route that needs a key. Header names are not case sensitive.\n- `FBX-Key`: the key id, 32 lowercase hex characters.\n- `FBX-Generation`: the `generation` from your latest answer (every answer carries it; `GET /v1/markets` is the usual source), 32 lowercase hex characters. When the exchange recovers it starts a new generation, and requests signed for the old one are refused with `generation`: read `GET /v1/markets` again.\n- `FBX-Timestamp`: Unix time in milliseconds, in decimal. It must be within 5 seconds of the exchange's clock, or the request is refused with `timestamp`.\n- `FBX-Nonce`: a whole number from 1 to 2^53 - 1, in decimal, larger than the nonce of the last request your key sent. A good choice is the current time in microseconds. A repeat or an older one is refused with `nonce`; sign again with a new one. Requests sent at once need distinct, rising nonces.\n- `FBX-Signature`: 64 lowercase hex characters: HMAC-SHA256, keyed with the 32 bytes your 64-hex secret decodes to, over six fields joined by one line feed (byte 0x0A) with none at the end: the generation, the timestamp, the nonce, the HTTP method in upper case, the request target exactly as sent (path plus query), and the lowercase hex SHA-256 of the body bytes (of nothing, for a request with no body).\n\nThe request target must start `/v1/`, use only lowercase letters, digits, `/`, `_` and `-` in the path, and in the query only `key=value` pairs (keys of lowercase letters, digits and `_`; values of letters, digits, `_` and `-`), each key once, with nothing percent-encoded. Anything else is refused with `target`. Do not send `Transfer-Encoding`; frame the body with `Content-Length`.\n\nA key has a scope. `read` keys read; `trade` keys also place, change and cancel orders and claim the faucet. A key may be limited to address ranges, and a key with no ranges remembers up to 64 addresses it is used from. Your keys are made, listed, confirmed and revoked on the page (Account view) with a signed-in session, never with a key.\n\nThe page itself calls the same routes with a session cookie instead of a key; a write then carries the `X-CSRF-Token` the `GET /v1/session` answer gives and the page's `Origin`. An agent should use a key.\n\n## Answers and refusals\nEvery answer is JSON and carries `watermark` (the last record the answer reflects, `{gen, seq}`) and `generation`. A refusal is `{code, message, watermark, generation}` with a typed `code`; the full list, each with its status and plain meaning, is in `x-refusals` and in the `Error` schema. A 503 also carries `Retry-After` in whole seconds and `outcome`: `not_applied` means the request surely changed nothing, so send it again as it was; `unknown` means it may have been applied. Resend an order only with the same `client_id`, signed again with a fresh timestamp and nonce, which returns the first answer and places nothing twice. After an `unknown` answer to a modify, cancel or cancel-all, read `GET /v1/orders/open` and `GET /v1/history` first and never resend blind. A 502 `upstream_lost` from the front means the exchange did not answer and the outcome is unknown.\n\n## Limits\nThere are 20 requests a second for each account (all its keys and sessions together) and 100 requests a second from each address; over a limit the answer is 429 `rate`. An account may have a limited number of open orders (`max_open_orders` in `GET /v1/markets`), and the largest order and the price range are in `limits`.\n\n## Out of scope\nThe `/auth/` routes (sign-up, email verification, sign-in, the second factor, password change, sign-out) are a proxy to the identity service and are not described in this file. The page uses them; an agent uses a key, which is made on the page.\n\n## Test money\n`POST /v1/faucet` gives a test account 10,000 USDT and 0.1 BTC a day when the exchange has the faucet on (`faucet` in `GET /v1/markets`).\n"
+    "description": "The public API of the FbatchEx pilot: a test-money exchange for BTC/USDT that matches orders in frequent batch auctions. All balances are test money; nothing here moves real money. Deposits and withdrawals are not offered to pilot testers.\n\n## Cross-origin requests\nCORS is supported for public reads. Browsers on any origin can read `/v1/markets`, `/v1/live`, `/v1/status`, `/v1/ticker`, `/v1/trades`, `/v1/candles`, `/v1/book`, `/openapi.json`, `/llms.txt` and the pages under `/docs/` without credentials. These routes send `Access-Control-Allow-Origin: *` and answer `OPTIONS` preflights for `GET` and `HEAD`. Account routes, sign-in and writes do not allow CORS.\n\n## How a batch works\nOrders are not matched one by one. The exchange seals a batch on a fixed clock, every `seal_interval_ms` (read it from `GET /v1/markets`). Every order that was accepted before the seal takes part. If buys and sells cross, the whole batch trades at one clearing price, so arriving first inside a batch earns no better price. An order you place belongs to the batch that is open when the exchange accepts it. A reply of `accepted` means the order is on the book for the next seal; it does not mean it has traded. Read the result from `GET /v1/orders/open` (an order still resting) and `GET /v1/history` (its `fill`, with price, lots and fee).\n\n## Units\n- `price` is a whole number of ticks. One tick is 0.01 USDT, so 100000.00 USDT is 10000000.\n- `lots` is a whole number of lots. One lot is 0.0001 BTC.\n- Only limit orders exist: every order has a price. A buy is refused above the edge of the price band; a sell below it. `GET /v1/markets` gives the `reference` price, the `collar_percent` and the `accepted` band (`buy_max`, `sell_min`), as decimal strings in USDT. Convert them to ticks before you send.\n- `tif` is `gtc` (rests, batch after batch, until it fills or you cancel) or `ioc` (takes part in the next batch only, then any unfilled part is cancelled).\n- Balances come as strings: BTC in satoshis (0.00000001 BTC) and USDT in micro-USDT (0.000001 USDT) for the five balance fields. Whole numbers you send are integers from 0 to 2^53 - 1.\n- Fee: `taker_fee_micros` (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. A resting order that fills in a later batch pays nothing. A buy reserves the fee with its funds; a sell's fee is taken from its proceeds and never exceeds them.\n\n## Signing a request\nSend these five headers on each call to a route that needs a key. Header names are not case sensitive.\n- `FBX-Key`: the key id, 32 lowercase hex characters.\n- `FBX-Generation`: the `generation` from your latest answer (every answer carries it; `GET /v1/markets` is the usual source), 32 lowercase hex characters. When the exchange recovers it starts a new generation, and requests signed for the old one are refused with `generation`: read `GET /v1/markets` again.\n- `FBX-Timestamp`: Unix time in milliseconds, in decimal. It must be within 5 seconds of the exchange's clock, or the request is refused with `timestamp`.\n- `FBX-Nonce`: a whole number from 1 to 2^53 - 1, in decimal, larger than the nonce of the last request your key sent. A good choice is the current time in microseconds. A repeat or an older one is refused with `nonce`; sign again with a new one. Requests sent at once need distinct, rising nonces.\n- `FBX-Signature`: 64 lowercase hex characters: HMAC-SHA256, keyed with the 32 bytes your 64-hex secret decodes to, over six fields joined by one line feed (byte 0x0A) with none at the end: the generation, the timestamp, the nonce, the HTTP method in upper case, the request target exactly as sent (path plus query), and the lowercase hex SHA-256 of the body bytes (of nothing, for a request with no body).\n\nThe request target must start `/v1/`, use only lowercase letters, digits, `/`, `_` and `-` in the path, and in the query only `key=value` pairs (keys of lowercase letters, digits and `_`; values of letters, digits, `_` and `-`), each key once, with nothing percent-encoded. Anything else is refused with `target`. Do not send `Transfer-Encoding`; frame the body with `Content-Length`.\n\nA key has a scope. `read` keys read; `trade` keys also place, change and cancel orders and claim the faucet. A key may be limited to address ranges, and a key with no ranges remembers up to 64 addresses it is used from. Your keys are made, listed, confirmed and revoked on the page (Account view) with a signed-in session, never with a key.\n\nThe page itself calls the same routes with a session cookie instead of a key; a write then carries the `X-CSRF-Token` the `GET /v1/session` answer gives and the page's `Origin`. An agent should use a key.\n\n## Answers and refusals\nEvery answer is JSON and carries `watermark` (the last record the answer reflects, `{gen, seq}`) and `generation`. A refusal is `{code, message, watermark, generation}` with a typed `code`; the full list, each with its status and plain meaning, is in `x-refusals` and in the `Error` schema. A 503 also carries `Retry-After` in whole seconds and `outcome`: `not_applied` means the request surely changed nothing, so send it again as it was; `unknown` means it may have been applied. Resend an order only with the same `client_id`, signed again with a fresh timestamp and nonce, which returns the first answer and places nothing twice. After an `unknown` answer to a modify, cancel or cancel-all, read `GET /v1/orders/open` and `GET /v1/history` first and never resend blind. A 502 `upstream_lost` from the front means the exchange did not answer and the outcome is unknown.\n\n## Limits\nThere are 20 requests a second for each account (all its keys and sessions together) and 100 requests a second from each address; over a limit the answer is 429 `rate`. An account may have a limited number of open orders (`max_open_orders` in `GET /v1/markets`), and the largest order and the price range are in `limits`.\n\n## Out of scope\nThe `/auth/` routes (sign-up, email verification, sign-in, the second factor, password change, sign-out) are a proxy to the identity service and are not described in this file. The page uses them; an agent uses a key, which is made on the page.\n\n## Test money\n`POST /v1/faucet` gives a test account 10,000 USDT and 0.1 BTC a day when the exchange has the faucet on (`faucet` in `GET /v1/markets`).\n"
   },
   "servers": [
     {
@@ -108,6 +108,36 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/ticker": {
+      "get": {
+        "operationId": "getTicker",
+        "summary": "Last clearing price and rolling 24-hour statistics",
+        "description": "Public batch outcomes through the confirmation gate, as of the exchange clock. To compute change subtract day.previous_price from last.price. To compute percent change divide that difference by day.previous_price and multiply by 100. If the prior price is null the change is unavailable. This no-store read seeks at most 10,001 clears.",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The market ticker.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ticker"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -2384,13 +2414,22 @@
           },
           "generation": {
             "type": "string"
+          },
+          "as_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Time of the last public batch outcome, or null before the first outcome.",
+            "format": "date-time"
           }
         },
         "required": [
           "bids",
           "asks",
           "watermark",
-          "generation"
+          "generation",
+          "as_of"
         ]
       },
       "Fill": {
@@ -2903,6 +2942,19 @@
               "open"
             ],
             "description": "Who may sign up now: `invited` (only addresses the operator listed) or `open` (any email address)."
+          },
+          "server_time": {
+            "type": "string",
+            "description": "Exchange UTC clock sample used for price ages and the batch countdown.",
+            "format": "date-time"
+          },
+          "next_batch_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next scheduled batch seal time, or null while the schedule is unknown or the clock is untrusted.",
+            "format": "date-time"
           }
         },
         "required": [
@@ -2925,7 +2977,9 @@
           "mode",
           "faucet",
           "rails",
-          "sign_up"
+          "sign_up",
+          "server_time",
+          "next_batch_at"
         ]
       },
       "OrderRequest": {
@@ -4202,6 +4256,121 @@
           "name",
           "hidden",
           "name_changeable_at",
+          "watermark",
+          "generation"
+        ]
+      },
+      "TickerLast": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "integer",
+            "description": "Clearing price in ticks."
+          },
+          "time": {
+            "type": "string",
+            "description": "Time of the public batch outcome.",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "price",
+          "time"
+        ]
+      },
+      "TickerDay": {
+        "type": "object",
+        "properties": {
+          "high": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Highest clearing price in ticks, or null when no batch traded in the window."
+          },
+          "low": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Lowest clearing price in ticks, or null when no batch traded in the window."
+          },
+          "volume_lots": {
+            "type": "string",
+            "description": "Cleared lots as a decimal string. Each batch counts once."
+          },
+          "volume_microusdt": {
+            "type": "string",
+            "description": "Cleared quote volume in micro-USDT as a decimal string. Sum of each clearing price in ticks times lots."
+          },
+          "batches": {
+            "type": "integer",
+            "description": "Number of batches that traded in the window."
+          },
+          "previous_price": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Clearing price at or before the start of the window in ticks, or null if no earlier clear exists."
+          }
+        },
+        "required": [
+          "high",
+          "low",
+          "volume_lots",
+          "volume_microusdt",
+          "batches",
+          "previous_price"
+        ]
+      },
+      "Ticker": {
+        "type": "object",
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "description": "End of the rolling 24-hour window, inclusive.",
+            "format": "date-time"
+          },
+          "since": {
+            "type": "string",
+            "description": "Start of the rolling 24-hour window, exclusive.",
+            "format": "date-time"
+          },
+          "last": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TickerLast"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last public clear, or null before the first."
+          },
+          "day": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TickerDay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The 24-hour statistics, or null when the bounded read cannot cover the window."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "as_of",
+          "since",
+          "last",
+          "day",
           "watermark",
           "generation"
         ]

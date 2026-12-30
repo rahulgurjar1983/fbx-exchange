@@ -8,7 +8,7 @@ use super::{
     A, App, BackupSource, Client, FixedFeed, G1, HEALTHY, IDENTITY_X, Keys, ManualClock, MasterKey,
     Parts, Position, Price, Quote, Scope, Server, ServiceConfig, Sessions, Startup, archive_all,
     connect, custody_address_writer, fenced_keys, kratos_session, kratos_whoami, listen,
-    now_micros, parts, session_config,
+    now_micros, parts, session_config, time_text,
 };
 
 const ROW_BOUND: u64 = 50_000;
@@ -138,7 +138,7 @@ async fn start(p: Parts, journal: &Client) -> Server {
 
     let started = Instant::now();
     let inserted = journal
-        .execute(include_str!("journal.sql"), &[])
+        .execute(include_str!("journal.sql"), &[&time_text(now)])
         .await
         .expect("bulk insert the sparse journal");
     journal
@@ -331,6 +331,16 @@ async fn every_read_stays_bounded_on_a_large_journal() {
                 }
                 if path == "/v1/leaderboard" && !body["challenge"]["last_week"]["top"].is_array() {
                     problems.push(format!("GET {target} returned no last week: {body}"));
+                }
+                if path == "/v1/ticker"
+                    && (body["day"]["batches"] != 12
+                        || body["day"]["volume_lots"] != "12"
+                        || body["day"]["volume_microusdt"] != "120000000"
+                        || body["day"]["previous_price"] != 10_000_000)
+                {
+                    problems.push(format!(
+                        "GET {target} did not count the rolling day and its prior close: {body}"
+                    ));
                 }
                 if path == "/v1/leaderboard/me" && body["not_counted"] != not_counted.as_str() {
                     problems.push(format!(

@@ -1,6 +1,7 @@
 /v1/status	public	-	-	-
 /v1/live	public	-	-	-
 /v1/markets	public	-	-	-
+/v1/ticker	public	-	journal	-
 /v1/trades	public	limit=10	journal	trades
 /v1/candles	public	interval=1m&limit=10	journal	candles
 /v1/book	public	depth=1	-	-

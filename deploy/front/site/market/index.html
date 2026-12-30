@@ -4,34 +4,107 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Market - FbatchEx</title>
-<meta name="description" content="Recent trades, the top of the book and candles on the FbatchEx test-money exchange.">
+<meta name="description" content="BTC/USDT clearing prices, depth and recent trades on FbatchEx.">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/market/market.css">
 </head>
 <body class="sitetop">
 <header>
 <a class="brand-link" href="/">FbatchEx</a>
-<span class="pill-test">test money</span>
+<span class="pill-test" id="money" hidden></span>
 </header>
-<main class="plain mk">
-<h2>Market</h2>
-<p class="hint">BTC/USDT with test money. Prices are in USDT, sizes in BTC. These tables read the public routes and need no sign-in.</p>
-<p role="status" id="mk-status">Loading the market.</p>
-<section>
-<h3 id="mk-trades-title">Recent trades</h3>
-<div class="lb-wrap"><table id="mk-trades" aria-labelledby="mk-trades-title"><thead><tr><th scope="col">Time (UTC)</th><th scope="col">Price</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+<main class="mk">
+<div class="mk-heading">
+<h1>BTC/USDT market</h1>
+<p class="mk-clock"><span>Next batch in</span> <strong id="mk-clock">—</strong></p>
+</div>
+<dl class="mk-stats" aria-label="Market statistics" aria-describedby="mk-day-at mk-book-at">
+<div><dt>Last clearing price</dt><dd id="mk-last">—</dd><dd><time id="mk-last-at"></time></dd></div>
+<div><dt>24 h change</dt><dd id="mk-change">—</dd></div>
+<div><dt>24 h high</dt><dd id="mk-high">—</dd></div>
+<div><dt>24 h low</dt><dd id="mk-low">—</dd></div>
+<div><dt>24 h volume (BTC)</dt><dd id="mk-base">—</dd></div>
+<div><dt>24 h volume (USDT)</dt><dd id="mk-quote">—</dd></div>
+<div><dt>24 h batches traded</dt><dd id="mk-count">—</dd></div>
+<div><dt>Reference price</dt><dd id="mk-reference">—</dd><dd><time id="mk-reference-at"></time></dd></div>
+<div><dt>Outside price</dt><dd id="mk-outside">—</dd><dd><time id="mk-outside-at"></time></dd></div>
+<div><dt>Best bid</dt><dd id="mk-bid">—</dd></div>
+<div><dt>Best offer</dt><dd id="mk-offer">—</dd></div>
+<div><dt>Spread</dt><dd id="mk-spread">—</dd></div>
+</dl>
+<div class="mk-timestamps">
+<p id="mk-day-at">24 h window awaiting data.</p>
+<p id="mk-book-at">Best bid, offer and spread await a published batch.</p>
+</div>
+<div class="mk-grid">
+<section class="card mk-price" aria-labelledby="mk-price-title">
+<div class="mk-toolbar">
+<h2 id="mk-price-title">Price chart</h2>
+<div class="mk-controls" role="group" aria-label="Candle interval" id="mk-intervals">
+<button type="button" data-interval="1m" aria-pressed="false">1m</button>
+<button type="button" data-interval="5m" aria-pressed="false">5m</button>
+<button type="button" data-interval="1h" aria-pressed="true">1h</button>
+<button type="button" data-interval="1d" aria-pressed="false">1d</button>
+</div>
+<div class="mk-controls" role="group" aria-label="Visible range" id="mk-ranges">
+<button type="button" data-range="1D" aria-pressed="true">1D</button>
+<button type="button" data-range="1W" aria-pressed="false">1W</button>
+<button type="button" data-range="1M" aria-pressed="false">1M</button>
+<button type="button" data-range="All" aria-pressed="false">All</button>
+</div>
+</div>
+<p class="mk-guide" id="mk-chart-help">Price in USDT · Volume in BTC · Outside price sampled during this visit</p>
+<div class="mk-chart-frame">
+<div id="mk-chart" role="region" aria-label="Interactive price chart" aria-describedby="mk-chart-help mk-chart-keys" tabindex="0"></div>
+<p id="mk-chart-empty">Loading candles…</p>
+</div>
+<p id="mk-crosshair" class="mk-guide">Move over the chart to see candle values.</p>
+<p class="vh" id="mk-key-readout" role="status"></p>
+<p id="mk-chart-keys" class="mk-guide">Drag or use ← → to pan. Use the wheel, pinch, or + and − to zoom. Shift + ← → reads candles. Home resets the view.</p>
+<p id="mk-fills-note" class="mk-guide" hidden>Markers show the most recent 1,000 fills on your account.</p>
+<p id="mk-chart-status" role="status" hidden></p>
+<button type="button" id="mk-older" hidden>Load older candles</button>
+<details>
+<summary>Candle data</summary>
+<table id="mk-candles" aria-label="Candle data">
+<thead><tr><th scope="col" class="mk-candle-time">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">BTC</th><th scope="col">Outside</th><th scope="col">Own fills</th></tr></thead>
+<tbody></tbody>
+</table>
+</details>
+<p class="mk-guide"><a href="https://www.tradingview.com/">TradingView Lightweight Charts™</a> · Copyright © 2025 TradingView, Inc.</p>
 </section>
-<section>
-<h3 id="mk-book-title">Top of the book</h3>
-<div class="lb-wrap"><table id="mk-book" aria-labelledby="mk-book-title"><thead><tr><th scope="col">Side</th><th scope="col">Price</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+<aside class="mk-activity" aria-label="Market activity">
+<div class="mk-controls mk-tabs" role="tablist" aria-label="Market activity">
+<button type="button" role="tab" id="mk-depth-tab" aria-controls="mk-depth-panel" aria-selected="true">Depth</button>
+<button type="button" role="tab" id="mk-trades-tab" aria-controls="mk-trades-panel" aria-selected="false" tabindex="-1">Trades</button>
+</div>
+<section class="card" id="mk-depth-panel" aria-labelledby="mk-book-title">
+<h2 id="mk-book-title">Order book</h2>
+<p class="mk-guide">As of the last batch. Resting orders only.</p>
+<div class="mk-chart-frame">
+<div id="mk-depth-chart" aria-hidden="true"></div>
+<p id="mk-depth-empty">Loading depth…</p>
+</div>
+<p class="mk-guide">Cumulative BTC by price (USDT)</p>
+<div class="mk-ladder" role="region" aria-label="Book levels" tabindex="0">
+<h3 id="mk-bids-title">Bids</h3>
+<table id="mk-bids" aria-labelledby="mk-bids-title"><thead><tr><th scope="col">Price</th><th scope="col">BTC</th><th scope="col">Total BTC</th></tr></thead><tbody></tbody></table>
+<h3 id="mk-asks-title">Offers</h3>
+<table id="mk-asks" aria-labelledby="mk-asks-title"><thead><tr><th scope="col">Price</th><th scope="col">BTC</th><th scope="col">Total BTC</th></tr></thead><tbody></tbody></table>
+</div>
 </section>
-<section>
-<h3 id="mk-candles-title">Candles</h3>
-<p class="hint">One hour each.</p>
-<div class="lb-wrap"><table id="mk-candles" aria-labelledby="mk-candles-title"><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Size</th></tr></thead><tbody></tbody></table></div>
+<section class="card" id="mk-trades-panel" aria-labelledby="mk-trades-title">
+<h2 id="mk-trades-title">Recent trades</h2>
+<div class="mk-ladder" role="region" aria-label="Recent trade history" tabindex="0">
+<table id="mk-trades" aria-labelledby="mk-trades-title"><thead><tr><th scope="col">Time (UTC)</th><th scope="col">Price</th><th scope="col">BTC</th><th scope="col">Change</th></tr></thead><tbody></tbody></table>
+</div>
 </section>
-<noscript><p>This page needs JavaScript. The same numbers are at <a class="touch" href="/v1/trades">/v1/trades</a>, <a class="touch" href="/v1/book">/v1/book</a> and <a class="touch" href="/v1/candles">/v1/candles</a>.</p></noscript>
-<p><a class="touch" href="/">Back to the exchange</a></p>
+</aside>
+</div>
+<p class="mk-guide">Each batch chooses the price that trades the most BTC, and every fill in that batch gets that price. <a href="/docs/#batches">How batches work</a></p>
+<p id="mk-status">Loading the market.</p>
+<noscript><p>Read the <a href="/v1/ticker">ticker</a>, <a href="/v1/trades">trades</a>, <a href="/v1/book?depth=2">book</a> and <a href="/v1/candles?interval=1h">candles</a> as JSON.</p></noscript>
 </main>
 <div class="sitebar">
 <nav class="sitenav" aria-label="Site">
@@ -62,6 +135,7 @@
 </nav>
 </details>
 </div>
+<script src="/vendor/lightweight-charts-5.4.0.js" integrity="sha256-xGyM8Ozm27LIJyIKw8T1MLg5dms/h+xgTG5KRYf0jL0="></script>
 <script src="/market/market.js"></script>
 <script src="/challenge/challenge.js"></script>
 </body>

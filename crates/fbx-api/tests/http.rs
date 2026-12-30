@@ -1055,6 +1055,7 @@ async fn markets_say_whether_sign_up_is_open_or_by_invitation() {
     for body in [&mut invited, &mut open] {
         let fields = body.as_object_mut().expect("an object");
         fields.remove("sign_up");
+        fields.remove("server_time").expect("a server time");
         fields.remove("watermark").expect("a watermark");
     }
     assert_eq!(invited, open, "the setting changes nothing else");
@@ -1893,7 +1894,13 @@ async fn assert_market_read_blocks(
 async fn the_trades_read_skips_empty_batches_between_clears() {
     let (_db, client) = sparse_trade_journal().await;
     let query = market_read_sql("TRADES_SQL");
-    assert_market_read_blocks(&client, "two trades", &query, &[&40_006_i64, &2_i64]).await;
+    assert_market_read_blocks(
+        &client,
+        "two trades",
+        &query,
+        &[&40_006_i64, &2_i64, &None::<&str>],
+    )
+    .await;
     for (upper, fetch, expected) in [
         (40_008_i64, 1_i64, vec![40_006_i64]),
         (40_006, 2, vec![40_006, 2]),
@@ -1901,7 +1908,7 @@ async fn the_trades_read_skips_empty_batches_between_clears() {
         (1, 2, vec![]),
     ] {
         let outcomes: Vec<i64> = client
-            .query(&query, &[&upper, &fetch])
+            .query(&query, &[&upper, &fetch, &None::<&str>])
             .await
             .expect("read the trade page")
             .iter()
@@ -23769,6 +23776,17 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     assert_eq!(v["trades"][1]["price"], json!(10_100_000), "{v}");
     assert!(v["next"].is_null() || v["next"].is_number(), "{v}");
 
+    let (status, ticker) = s.call_unsigned("GET", "/v1/ticker").await;
+    assert_eq!(status, 200, "{ticker}");
+    assert_eq!(ticker["last"]["price"], v["trades"][0]["price"], "{ticker}");
+    assert_eq!(ticker["last"]["time"], v["trades"][0]["time"], "{ticker}");
+    assert_eq!(
+        ticker["day"],
+        json!({"high": 10_200_000, "low": 10_100_000, "volume_lots": "3",
+               "volume_microusdt": "30500000", "batches": 2, "previous_price": null}),
+        "{ticker}"
+    );
+
     let (status, page1) = s.call_unsigned("GET", "/v1/trades?limit=1").await;
     assert_eq!(status, 200, "{page1}");
     assert_eq!(page1["trades"].as_array().map(Vec::len), Some(1), "{page1}");
@@ -23825,6 +23843,10 @@ async fn trades_and_candles_wait_for_public(format: RecordFormat) {
         Some(0),
         "not public yet: {candles}"
     );
+    let (status, ticker) = s.call_unsigned("GET", "/v1/ticker").await;
+    assert_eq!(status, 200, "{ticker}");
+    assert_eq!(ticker["last"], Value::Null, "{ticker}");
+    assert_eq!(ticker["day"]["batches"], json!(0), "{ticker}");
     let (status, book) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{book}");
     assert_eq!(book["bids"], json!([]), "not public yet: {book}");
@@ -24455,7 +24477,12 @@ async fn market_reads_share_the_network_limit() {
 #[tokio::test]
 async fn public_market_reads_answer_no_store_without_credentials() {
     let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    for target in ["/v1/trades", "/v1/candles?interval=1m", "/v1/book?depth=1"] {
+    for target in [
+        "/v1/trades",
+        "/v1/candles?interval=1m",
+        "/v1/book?depth=1",
+        "/v1/ticker",
+    ] {
         let (status, headers, body) = s
             .http
             .send_with_headers(s.addr, "GET", target, &[], Vec::new())

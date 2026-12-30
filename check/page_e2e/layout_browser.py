@@ -1527,20 +1527,64 @@ def site_on_other_pages(run):
 def market_page(run):
     ctx, page = run.context(viewport=DESKTOP)
     page.goto("/market/")
-    trades = page.request.get("/v1/trades?limit=10").json()["trades"]
-    for name in ("Recent trades", "Top of the book", "Candles"):
-        expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+    heading = page.get_by_role("heading", name="BTC/USDT market", exact=True)
+    expect(heading).to_be_visible()
+    ticker = page.request.get("/v1/ticker")
+    if ticker.status != 200:
+        b.fail(f"DN6 Market ticker answered HTTP {ticker.status}")
+    chart = page.get_by_role("region", name="Interactive price chart")
+    depth = page.get_by_role("heading", name="Order book", exact=True)
+    trades = page.get_by_role("heading", name="Recent trades", exact=True)
+    expect(chart.locator("canvas").first).to_be_visible()
+    expect(depth).to_be_visible()
+    expect(trades).to_be_visible()
+    if depth.bounding_box()["x"] <= chart.bounding_box()["x"] + chart.bounding_box()["width"]:
+        b.fail("DN6 the Market chart and the order book are not in two desktop columns")
+    for label in ("Last clearing price", "24 h change", "24 h high", "24 h low",
+                  "24 h volume (BTC)", "24 h volume (USDT)", "24 h batches traded",
+                  "Reference price", "Outside price", "Best bid", "Best offer", "Spread"):
+        expect(page.get_by_text(label, exact=True)).to_be_visible()
+    expect(page.get_by_text("As of the last batch", exact=False)).to_be_visible()
+    expect(page.get_by_text("Next batch in", exact=True)).to_be_visible()
+    expect(page.get_by_role("link", name="How batches work")).to_have_attribute("href", "/docs/#batches")
+    expect(page.get_by_role("link", name="TradingView", exact=False)).to_be_visible()
     expect(page.locator("#mk-status")).to_contain_text("Updated")
-    rows = page.locator("#mk-trades tbody tr")
-    expect(rows).to_have_count(max(len(trades), 1))
-    expect(page.locator("#mk-book tbody tr")).not_to_have_count(0)
-    expect(page.locator("#mk-candles tbody tr")).not_to_have_count(0)
-    for size in (NARROW, PHONE):
-        page.set_viewport_size(size)
-        if b.sideways(page) > 0:
-            b.fail(f"DN6 the_market_page_shows_trades_book_and_candles: scrolls sideways at {size['width']} px")
+    with page.expect_request(lambda r: "/v1/candles?interval=5m&" in r.url):
+        page.get_by_role("button", name="5m", exact=True).press("Enter")
+    for label in ("1m", "5m", "1h", "1d", "1D", "1W", "1M", "All"):
+        expect(page.get_by_role("button", name=label, exact=True)).to_be_visible()
+    page.get_by_role("button", name="1W", exact=True).click()
+    expect(page.get_by_role("button", name="1W", exact=True)).to_have_attribute("aria-pressed", "true")
+    page.get_by_text("Candle data", exact=True).click()
+    expect(page.get_by_role("table", name="Candle data")).to_be_visible()
     run.close(ctx)
-    b.passed("DN6 the_market_page_shows_trades_book_and_candles: /market/ shows a table of recent trades with one row per trade /v1/trades serves, the top of the book and the candles, says Updated, and does not scroll sideways at 320 or 390 px")
+    b.passed("DN6 desktop Market shows a local canvas chart, interval and range controls, candle table, batch time and the ticker alongside depth and trades")
+
+    for size in (NARROW, PHONE):
+        ctx, page = run.context(viewport=size, is_mobile=True, has_touch=True)
+        page.goto("/market/")
+        chart = page.get_by_role("region", name="Interactive price chart")
+        depth = page.get_by_role("tab", name="Depth", exact=True)
+        trades = page.get_by_role("tab", name="Trades", exact=True)
+        expect(chart.locator("canvas").first).to_be_visible()
+        expect(depth).to_have_attribute("aria-selected", "true")
+        if chart.bounding_box()["y"] >= depth.bounding_box()["y"]:
+            b.fail(f"DN6 the Market chart does not precede the activity tabs at {size['width']} px")
+        depth.focus()
+        page.keyboard.press("ArrowRight")
+        expect(trades).to_be_focused()
+        expect(trades).to_have_attribute("aria-selected", "true")
+        expect(page.get_by_role("table", name="Recent trades")).to_be_visible()
+        expect(page.get_by_role("columnheader", name="Change")).to_be_visible()
+        if page.evaluate(NO_SIDEWAYS) > 0:
+            b.fail(f"DN6 Market scrolls sideways at {size['width']} px")
+        depth.tap()
+        expect(page.get_by_role("table", name="Bids")).to_be_visible()
+        expect(page.get_by_role("table", name="Offers")).to_be_visible()
+        if page.evaluate(NO_SIDEWAYS) > 0:
+            b.fail(f"DN6 Market depth scrolls sideways at {size['width']} px")
+        run.close(ctx)
+    b.passed("DN6 phone Market shows the chart first and keyboard and touch switch between Depth and Trades without horizontal scroll at 320 and 390 px")
 
 
 def whats_new(run):
