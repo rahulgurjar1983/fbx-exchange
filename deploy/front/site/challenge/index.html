@@ -9,10 +9,8 @@
 <link rel="stylesheet" href="/app.css">
 </head>
 <body class="sitetop">
-<header>
-<a class="brand-link" href="/">FbatchEx</a>
-<span class="pill-test" id="challenge-money" hidden>test money</span>
-</header>
+<site-header></site-header>
+<script src="/header.js"></script>
 <main class="plain challenge">
 <p id="challenge-status" role="status">Loading the challenge.</p>
 <div id="challenge-page" hidden>
@@ -40,35 +38,6 @@
 </div>
 <noscript><p>Read the <a class="touch" href="/v1/leaderboard?period=week&amp;limit=5">weekly scores</a>.</p></noscript>
 </main>
-<div class="sitebar">
-<nav class="sitenav" aria-label="Site">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/challenge/" data-challenge-link aria-current="page" hidden>Challenge</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/">API and agents</a>
-<a href="/terms/">Help</a>
-</nav>
-<details class="sitemenu">
-<summary>Menu</summary>
-<nav aria-label="Site menu">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/challenge/" data-challenge-link aria-current="page" hidden>Challenge</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/">API and agents</a>
-<a href="/terms/">Help</a>
-<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
-<a href="/docs/quickstart/">Python quickstart</a>
-<a href="/openapi.json">OpenAPI description</a>
-<a href="/api-index.json">API index</a>
-<a href="/llms.txt">Summary for AI agents</a>
-<a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
-</nav>
-</details>
-</div>
 <script src="/challenge/challenge.js"></script>
 </body>
 </html>

@@ -88,7 +88,7 @@ proves() {
     cmp -s "$work/live" "$site/${file:-index.html}" || { echo "the live /$ref is not byte-identical to $1's deploy/front/site/${file:-index.html} as the image build makes it" >&2; return 1; }
     tr -d '\r' < "$work/headers" | grep -qix 'cache-control: no-cache' || { echo "the live /$ref does not answer Cache-Control: no-cache, as deploy/aws/Caddyfile.pilot.j2 promises" >&2; return 1; }
     count=$((count + 1))
-  done < <(printf '\n'; grep -oE '(href|src)="/[^"]+"' "$site/index.html" | sed -E 's/^(href|src)="\/(.*)"$/\2/')
+  done < <(printf '\n'; grep -oE '(href|src)="/[^"?]+\?v=[0-9a-f]{64}"' "$site/index.html" | sed -E 's/^(href|src)="\/(.*)"$/\2/')
   [ "$count" -ge 2 ] || { echo "$1's built index.html names no file of the site" >&2; return 1; }
   echo "the live / and the $((count - 1)) addresses its index.html loads answer 200 with Cache-Control: no-cache and are byte-identical to $1's build"
   printf '{"new_routes":[]}\n' > "$work/routes-input.json"

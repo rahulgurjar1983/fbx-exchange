@@ -888,11 +888,7 @@
     const mode = data.mode === "mainnet" || data.mode === "certification" ? data.mode : "unknown";
     if (MODE === mode) return;
     MODE = mode;
-    const pill = document.getElementById("money");
-    if (!pill) return;
-    pill.textContent = mainnet() ? "REAL MONEY" : certification() ? "TEST MONEY" : "";
-    pill.className = mainnet() ? "pill-real" : "pill-test";
-    pill.hidden = !mainnet() && !certification();
+    window.fbxSetMoneyMode(MODE);
   }
 
   async function readMode() {
@@ -1730,7 +1726,6 @@
       news.textContent = latest.text;
       news.hidden = false;
     }
-    const menu = document.getElementById("sitemenu");
     document.addEventListener("click", (e) => {
       const link = e.target.closest("[data-site]");
       if (!link || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey) return;
@@ -1738,14 +1733,6 @@
         e.preventDefault();
         location.hash = "#trade";
       }
-    });
-    menu.addEventListener("click", (e) => {
-      if (e.target.closest("nav a")) menu.open = false;
-    });
-    menu.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !menu.open) return;
-      menu.open = false;
-      menu.querySelector("summary").focus();
     });
   }
 

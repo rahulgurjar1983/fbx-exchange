@@ -225,7 +225,10 @@ h1 {
 }
 
 .brand {
-  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--size-target);
+  margin: -0.5rem 0;
   line-height: 0;
 }
 
@@ -266,7 +269,7 @@ p {
 body > header {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1594,7 +1597,7 @@ body:has(.trading) > .site-links {
 }
 
 .sitebar {
-  position: fixed;
+  position: absolute;
   top: 0;
   right: var(--space-4);
   z-index: 3;
@@ -1603,14 +1606,71 @@ body:has(.trading) > .site-links {
   height: var(--size-bar);
 }
 
+body:not(:has(.trading)) .sitebar {
+  position: relative;
+  top: auto;
+  right: auto;
+  margin-left: auto;
+  height: calc(var(--size-bar) - var(--border-width));
+}
+
+.sitebar.sitebar-late,
+body:not(:has(.trading)) .sitebar.sitebar-late {
+  position: fixed;
+  top: 0;
+  right: var(--space-4);
+  margin-left: 0;
+}
+
+body:has(> .sitebar-late) > header {
+  padding-right: calc(2 * var(--space-4) + 4rem);
+}
+
+@media (min-width: 64rem) {
+  body:has(> .sitebar-late):not(:has(.trading)) > header {
+    padding-right: var(--space-4);
+  }
+}
+
 @media (max-width: 39.999rem) {
   .sitebar {
     height: var(--size-bar-phone);
   }
+
+  body:not(:has(.trading)) .sitebar {
+    height: auto;
+  }
+
+  body:not(:has(.trading)) .sitebar.sitebar-late {
+    height: var(--size-bar-phone);
+  }
 }
 
-body:has(.sitebar) > header {
-  padding-right: calc(var(--space-4) + 6rem);
+body:has(.trading) > header:has(.sitebar) {
+  padding-right: calc(2 * var(--space-4) + 4rem);
+}
+
+@media (max-width: 22rem) {
+  body > header:has(.sitebar),
+  body:has(> .sitebar-late) > header {
+    padding-left: var(--space-3);
+  }
+
+  body:has(> .sitebar-late):not(:has(.trading)) > header {
+    padding-right: calc(var(--space-3) + 4rem);
+  }
+
+  body:not(:has(.trading)) > header:has(.sitebar) {
+    padding-right: var(--space-3);
+  }
+
+  .wordmark {
+    height: 1.25rem;
+  }
+
+  .sitemenu summary {
+    padding-inline: var(--space-2);
+  }
 }
 
 .sitemenu {
@@ -1656,15 +1716,6 @@ body:has(.sitebar) > header {
   color: var(--color-text);
 }
 
-.brand-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: var(--size-target);
-  font-weight: var(--weight-bold);
-  color: var(--color-text);
-  text-decoration: none;
-}
-
 .whatsnew {
   margin: 0;
   padding: var(--space-1) var(--space-4);
@@ -1688,10 +1739,6 @@ body:has(.trading) .whatsnew {
 }
 
 @media (min-width: 64rem) {
-  body.sitetop:not(:has(.trading)) > header {
-    padding-right: var(--space-4);
-  }
-
   body.sitetop:not(:has(.trading)) .sitenav {
     display: flex;
   }

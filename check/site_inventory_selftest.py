@@ -36,19 +36,24 @@ def page_unlisted_in_spec(site, spec):
 def nav_dropped(site, spec):
     page = site / "terms" / "index.html"
     text = page.read_text(encoding="utf-8")
-    page.write_text(text.replace('aria-label="Site"', 'aria-label="Other"'), encoding="utf-8")
+    page.write_text(text.replace(c.HEADER_SLOT, "").replace('aria-label="Site"', 'aria-label="Other"'), encoding="utf-8")
 
 
 def nav_link_dropped(site, spec):
     page = site / "docs" / "index.html"
     text = page.read_text(encoding="utf-8")
+    header = site / "header.html"
+    if header.is_file():
+        text = text.replace(c.HEADER_SLOT, header.read_text(encoding="utf-8"))
     page.write_text(text.replace('<a href="/leaderboard/">Leaderboard</a>', "", 1), encoding="utf-8")
 
 
 def dead_link(site, spec):
-    page = site / "index.html"
+    page = site / "header.html"
+    if not page.is_file():
+        page = site / "index.html"
     text = page.read_text(encoding="utf-8")
-    page.write_text(text.replace('data-to="/terms/"', 'data-to="/nowhere/"', 1), encoding="utf-8")
+    page.write_text(text.replace('="/terms/"', '="/nowhere/"', 1), encoding="utf-8")
 
 
 def new_view(site, spec):

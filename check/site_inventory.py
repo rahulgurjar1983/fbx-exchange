@@ -10,6 +10,7 @@ HREF = re.compile(r'(?:href|data-to)="([^"]+)"')
 NEWS = re.compile(r"window\.fbxNews\s*=\s*(\[.*\]);?\s*\Z", re.S)
 NEWS_KEYS = {"date", "text", "path"}
 NOT_PAGES = {"vendor"}
+HEADER_SLOT = "<site-header></site-header>"
 
 
 class Broken(Exception):
@@ -42,12 +43,14 @@ def check(site=SITE, spec=SPEC):
     problems = []
     found = pages(site)
     text = spec.read_text(encoding="utf-8")
-    front = nav_links(found["/"].read_text(encoding="utf-8"))
+    header = site / "header.html"
+    fragment = header.read_text(encoding="utf-8") if header.is_file() else ""
+    front = nav_links(found["/"].read_text(encoding="utf-8").replace(HEADER_SLOT, fragment))
     if front is None:
         raise Broken("the front page has no Site navigation and Site menu")
     reached = {clean(h) for h in front[0] + front[1]}
     for path, index in found.items():
-        page = index.read_text(encoding="utf-8")
+        page = index.read_text(encoding="utf-8").replace(HEADER_SLOT, fragment)
         if path not in text:
             problems.append(f"the page {path} is not in the inventory in specs/001zk-page-discover.md")
         links = nav_links(page)

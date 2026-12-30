@@ -1458,7 +1458,6 @@ def site_nav_at(page, size, state):
 
 
 def site_nav_keyboard(page):
-    page.set_viewport_size(PHONE)
     nav = page.get_by_role("navigation", name="Site menu", exact=True)
     summary = page.locator("details.sitemenu summary")
     summary.focus()
@@ -1524,6 +1523,52 @@ def site_on_other_pages(run):
     b.passed("DN5 every_page_has_the_site_navigation: the API docs, the quickstart, the Leaderboard, the Challenge, the terms and the Market page each carry the same Site navigation, with their own entry marked current, at 320, 390 and 1280 wide, with 44 px targets and no sideways scroll")
 
 
+HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False),
+                ("/leaderboard/", "Leaderboard", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
+                ("/market/", "Market", True)]
+
+
+def shared_header_matches(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    problems = []
+    for size in (NARROW, PHONE, DESKTOP):
+        page.set_viewport_size(size)
+        reference = None
+        for path, current, inline in HEADER_PAGES:
+            page.goto(path)
+            header = page.locator("body > header")
+            wordmark = header.get_by_role("img", name="FbatchEx", exact=True)
+            pill = header.get_by_text("TEST MONEY", exact=True)
+            expect(wordmark).to_be_visible()
+            expect(pill).to_be_visible()
+            boxes = [header.bounding_box()["height"], wordmark.bounding_box(), pill.bounding_box()]
+            if reference is None:
+                reference = boxes
+            elif boxes != reference:
+                problems.append(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
+            use_inline = inline and size == DESKTOP
+            if use_inline:
+                nav = page.get_by_role("navigation", name="Site", exact=True)
+            else:
+                if path != "/terms/":
+                    site_nav_keyboard(page)
+                page.locator("details.sitemenu summary").click()
+                nav = page.get_by_role("navigation", name="Site menu", exact=True)
+            expect(nav).to_be_visible()
+            links = nav.get_by_role("link")
+            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+            wanted = SITE_PRIMARY if use_inline else SITE_PRIMARY + SITE_API
+            marked = nav.locator('a[aria-current="page"]').all_text_contents()
+            sideways = page.evaluate(NO_SIDEWAYS)
+            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            if seen != wanted or marked != [current] or sideways > 0 or small:
+                problems.append(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
+    run.close(ctx)
+    if problems:
+        b.fail("\n".join(problems))
+    b.passed("shared header: all pages match the front page's wordmark, money pill and navigation at 320, 390 and 1280 px")
+
+
 def market_page(run):
     ctx, page = run.context(viewport=DESKTOP)
     page.goto("/market/")
@@ -1585,6 +1630,12 @@ def market_page(run):
             b.fail(f"DN6 Market depth scrolls sideways at {size['width']} px")
         run.close(ctx)
     b.passed("DN6 phone Market shows the chart first and keyboard and touch switch between Depth and Trades without horizontal scroll at 320 and 390 px")
+
+
+def public_pages(run):
+    site_on_other_pages(run)
+    shared_header_matches(run)
+    market_page(run)
 
 
 FAR_BOOK = {
@@ -1704,6 +1755,7 @@ def site_navigation(run, page):
     site_nav_keyboard(page)
     b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
     site_on_other_pages(run)
+    shared_header_matches(run)
     market_page(run)
     market_axis_shows_full_prices(run)
     market_depth_stays_near_the_middle(run)

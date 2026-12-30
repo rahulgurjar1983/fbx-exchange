@@ -184,7 +184,6 @@
       }[state];
       if (challenge && page.hidden) start();
       page.hidden = state === "absent" || (page.hidden && !challenge);
-      $("challenge-money").hidden = page.hidden;
       setLinks(!page.hidden);
       if (state === "ready") {
         scores(page.querySelector("[data-challenge-scores]"), challenge);
