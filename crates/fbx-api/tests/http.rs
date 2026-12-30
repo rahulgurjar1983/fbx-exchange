@@ -24738,6 +24738,38 @@ async fn the_weekly_leaderboard_serves_public_challenge_scores_and_keeps_the_bot
 }
 
 #[tokio::test]
+async fn the_weekly_board_keeps_its_scores_when_a_later_refresh_fails() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    leaderboard_at_the_head(&s, &clock).await;
+    let week = "/v1/leaderboard?period=week&limit=5";
+    let (status, ready) = s.call_unsigned("GET", week).await;
+    assert_eq!(status, 200, "{ready}");
+    assert_eq!(ready["warming"], json!(false), "{ready}");
+    let admin = connect(&s.parts.identity_admin).await;
+    admin
+        .batch_execute("ALTER TABLE competition_mail RENAME TO competition_mail_unavailable")
+        .await
+        .expect("disable competition reads");
+    for _ in 0..40 {
+        clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "lets the leaderboard worker take its refresh and fail it"
+        )]
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (status, board) = s.call_unsigned("GET", week).await;
+        assert_eq!(status, 200, "{board}");
+        assert_eq!(
+            board["warming"],
+            json!(false),
+            "a failed refresh must not unpublish the weekly scores: {board}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_signed_account_names_itself_once_a_day_and_can_hide() {
     let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;
