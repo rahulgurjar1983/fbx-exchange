@@ -23682,6 +23682,7 @@ async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed)
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
     until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
+    s.app.beat_at_for_test(clock.monotonic()).await;
 }
 
 #[tokio::test]
