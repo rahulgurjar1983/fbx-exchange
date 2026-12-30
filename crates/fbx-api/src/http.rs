@@ -2754,7 +2754,7 @@ impl App {
         let st = &self.state;
         let mut fold = leaderboard_fold_start(st);
         let mut readers = LeaderboardReaders::default();
-        while st.leaderboard.view().warming() {
+        while st.leaderboard.view().warming(st.public_cap_seq()) {
             let (journal, identity) = readers.get(st).await.expect("the leaderboard readers");
             fold.step(st, journal, identity)
                 .await
@@ -9232,7 +9232,6 @@ struct LeaderboardView {
     salt: Vec<u8>,
     reference: Option<u64>,
     watermark: Option<Position>,
-    rebuilding: bool,
 }
 
 impl Leaderboard {
@@ -9254,15 +9253,15 @@ impl LeaderboardView {
         }]
     }
 
-    fn warming(&self) -> bool {
-        self.watermark.is_none() || self.rebuilding
+    fn warming(&self, cap: u64) -> bool {
+        self.watermark.is_none_or(|watermark| watermark.seq() > cap)
     }
 
-    fn period_rows(&self, period: Period, now: i64) -> (&[Row], bool) {
+    fn period_rows(&self, period: Period, now: i64, cap: u64) -> (&[Row], bool) {
         if period == Period::Week && self.week_start != Some(crate::leaderboard::week_start(now)) {
             return (&[], true);
         }
-        (self.rows(period), self.warming())
+        (self.rows(period), self.warming(cap))
     }
 }
 
@@ -9373,7 +9372,6 @@ impl LeaderboardFold {
                     }
                 }
             } else if self.cursor > upper || self.board.links() != &links {
-                st.leaderboard.view_mut().rebuilding = true;
                 self.reset();
                 self.board.set_links(links);
             }
@@ -9496,7 +9494,6 @@ impl LeaderboardFold {
             profiles,
             reference,
             watermark: Some(watermark),
-            rebuilding: false,
         };
         Ok(())
     }
@@ -9620,7 +9617,7 @@ fn leaderboard_answer(
     });
     let view = st.leaderboard.view();
     let now = leaderboard_now(st);
-    let (rows, warming) = view.period_rows(period, now);
+    let (rows, warming) = view.period_rows(period, now, st.public_cap_seq());
     let mut board =
         crate::leaderboard::render(rows, &view.profiles, &view.salt, period, sort, limit);
     if let Value::Object(map) = &mut board {
@@ -9698,7 +9695,7 @@ async fn leaderboard_me_answer(
         .await?;
     let view = st.leaderboard.view();
     let now = leaderboard_now(st);
-    let (rows, warming) = view.period_rows(period, now);
+    let (rows, warming) = view.period_rows(period, now, st.public_cap_seq());
     let id = format!("{:032x}", account.get());
     let mut me = crate::leaderboard::standing(rows, &view.profiles, &view.salt, period, sort, &id);
     if let Value::Object(map) = &mut me {
