@@ -1650,8 +1650,13 @@ body:has(.trading) > header:has(.sitebar) {
 }
 
 @media (max-width: 22rem) {
-  body > header:has(.sitebar) {
+  body > header:has(.sitebar),
+  body:has(> .sitebar-late) > header {
     padding-left: var(--space-3);
+  }
+
+  body:has(> .sitebar-late):not(:has(.trading)) > header {
+    padding-right: calc(var(--space-3) + 4rem);
   }
 
   body:not(:has(.trading)) > header:has(.sitebar) {
