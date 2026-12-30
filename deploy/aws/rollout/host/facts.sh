@@ -8,6 +8,7 @@ echo "FACT exchange_restarts $(docker inspect -f '{{.RestartCount}}' "$exch")"
 echo "FACT exchange_started $(docker inspect -f '{{.State.StartedAt}}' "$exch")"
 echo "FACT exchange_config $({ docker inspect -f '{{.Config.Image}}' "$exch"; docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$exch" | sort; } | sha256sum | cut -c1-16)"
 for c in fbx-postgres-1 fbx-kratos-1; do echo "FACT started $c $(docker inspect -f '{{.State.StartedAt}}' "$c")"; done
+echo "FACT visitor_counter $(systemctl show -p ActiveState --value fbx-visitor-count 2>/dev/null || echo unread)"
 if [ -f "$log" ] && grep -q 'WATCH end' "$log"; then echo "FACT watch_done 1"; else echo "FACT watch_done 0"; fi
 if [ -f "$log" ]; then
   python3 -I - "$log" <<'PY'

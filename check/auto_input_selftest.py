@@ -353,6 +353,12 @@ def main():
         check("a_site_template_change_lists_the_site_task_and_the_front_restart_and_the_caddyfile",
               auto(repo, base, tmp, "site", lambda r: append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), "stack",
                    {"expected_changed_tasks": ["The pilot's site file", "Restart the front"], "expected_changed_files": ["Caddyfile.pilot"]}))
+        check("a_site_template_change_with_a_front_image_change_expects_no_front_restart_because_the_reload_recreates_the_front",
+              auto(repo, base, tmp, "site-front", lambda r: (append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), append(r, "deploy/front/Caddyfile", "\n")), "stack",
+                   {"expected_changed_tasks": ["The pilot's site file", "The stack's settings", "Restart the stack"], "expected_changed_files": ["Caddyfile.pilot"]}))
+        check("a_new_package_in_the_play_expects_the_packages_task_to_change",
+              auto(repo, base, tmp, "packages", lambda r: edit(r, "deploy/aws/ansible/pilot-common.yml", "logrotate]", "logrotate, tree]"), "stack",
+                   {"expected_changed_tasks": ["Packages"]}, notes=("host-commands:packages",)))
         check("a_wipe_script_copied_to_the_host_answers_auto_with_a_host_commands_note",
               auto_notes(repo, base, tmp, "wipe-copy", lambda r: append(r, "deploy/aws/pilot-wipe.sh", "true\n"),
                          ["host-commands:the-script-that-wipes-the-host-s-state"]))

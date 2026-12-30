@@ -16,6 +16,21 @@
     - name: The host's common ground
       ansible.builtin.import_tasks: pilot-common.yml
 
+    - name: The group of the page server's files and of the visitor counter
+      ansible.builtin.group:
+        name: fbx-front
+        gid: 65532
+        system: true
+
+    - name: The user of the visitor counter, the page server's own user number
+      ansible.builtin.user:
+        name: fbx-front
+        uid: 65532
+        group: fbx-front
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
     - name: Caddy's directories
       ansible.builtin.file:
         path: "{{ item.path }}"
