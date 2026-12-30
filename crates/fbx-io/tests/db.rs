@@ -4819,9 +4819,13 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
     let db = fresh().await;
     let admin = connect(&db.admin_url).await;
     let runner = prior_journal_migrations::migrations::runner();
-    let known = runner.get_migrations();
-    let previous = &known[..known.partition_point(|migration| migration.version() <= 24)];
-    let schema = fbx_io::schema_against(&admin, previous)
+    let previous: Vec<_> = runner
+        .get_migrations()
+        .iter()
+        .filter(|migration| migration.version() <= 24)
+        .cloned()
+        .collect();
+    let schema = fbx_io::schema_against(&admin, &previous)
         .await
         .expect("the previous release can use the upgraded schema");
     assert_eq!(schema.database, Some(25));
@@ -4853,7 +4857,7 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
         )
         .await
         .expect("a fixture crossing the future reader floor");
-    let refused = fbx_io::schema_against(&admin, previous)
+    let refused = fbx_io::schema_against(&admin, &previous)
         .await
         .expect_err("the previous release must stop at the floor");
     assert!(refused.contains("schema floor is V26"), "{refused}");
