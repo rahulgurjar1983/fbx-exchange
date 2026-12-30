@@ -32,10 +32,10 @@ impl FromStr for BookId {
 }
 
 impl fmt::Display for BookId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spot => formatter.write_str(BOOK),
-            Self::Option(series) => fmt::Display::fmt(series, formatter),
+            Self::Spot => f.write_str(BOOK),
+            Self::Option(series) => fmt::Display::fmt(series, f),
         }
     }
 }
@@ -106,8 +106,8 @@ impl FromStr for SeriesId {
 }
 
 impl fmt::Display for SeriesId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.name)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
