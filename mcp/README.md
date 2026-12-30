@@ -72,6 +72,11 @@ From the repository root, run the stdio tests against the fake exchange.
 uv run --locked --no-editable --project mcp --python /usr/bin/python3 python -I mcp/test_server.py
 ```
 
+## Changelog
+
+- 0.1.1: every tool description says when to call it and what to call next; the README leads with the guest path (no sign-up).
+- 0.1.0: first release.
+
 ## Directory entries
 
 [`server.json`](server.json) is the draft for the official MCP Registry. Its PyPI package and the
