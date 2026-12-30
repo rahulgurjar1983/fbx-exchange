@@ -13,11 +13,13 @@
   };
 
   if (path === "/") {
-    document.querySelector(".brand").tabIndex = -1;
-    const bar = document.querySelector(".sitebar");
+    const bar = document.querySelector("body > header");
     const late = () => {
-      bar.classList.add("sitebar-late");
+      bar.classList.add("header-late");
       document.body.append(bar);
+      const pad = () => { document.body.style.paddingTop = bar.offsetHeight + "px"; };
+      new ResizeObserver(pad).observe(bar);
+      pad();
     };
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", late);
     else late();
