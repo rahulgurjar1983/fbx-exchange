@@ -201,7 +201,7 @@ def lost(answer, wait, what):
 
 def cors(caddy, upstream):
     origin = "https://reader.example.test"
-    public = ("/v1/markets", "/v1/live", "/v1/status", "/v1/trades", "/v1/candles?interval=1h", "/v1/book", "/openapi.json", "/llms.txt",
+    public = ("/v1/markets", "/v1/live", "/v1/status", "/v1/ticker", "/v1/trades", "/v1/candles?interval=1h", "/v1/book", "/openapi.json", "/llms.txt",
               "/docs", "/docs/", "/docs/quickstart/", "/docs/docs.css")
 
     def ask(method, path, requested_method=None):

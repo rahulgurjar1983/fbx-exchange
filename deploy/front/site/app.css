@@ -1874,131 +1874,13 @@ p.line {
 .lb-group button { min-height: 44px; min-width: 44px; }
 .lb-group button[aria-pressed="true"] { font-weight: 700; text-decoration: underline; }
 .lb-wrap { overflow-x: auto; max-width: 100%; }
-.lb table { border-collapse: collapse; width: 100%; }
-.lb th, .lb td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
+.lb table,
+.mk table { border-collapse: collapse; width: 100%; }
+.lb th, .lb td,
+.mk th, .mk td { text-align: left; padding: 0.5rem 0.75rem; white-space: nowrap; }
 .lb-own { font-weight: 700; background: var(--color-surface-2); color: var(--color-text); }
 .lb input[type="text"] { min-height: 44px; max-width: 100%; }
 .lb form button { min-height: 44px; min-width: 44px; }
-
-.mk-grid {
-  display: grid;
-  gap: var(--space-4);
-  align-items: start;
-  margin-top: var(--space-4);
-}
-
-@media (min-width: 64rem) {
-  .mk-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1.8fr);
-  }
-}
-
-.mk .card h2 {
-  margin: 0 0 var(--space-3);
-  font-size: var(--text-lg);
-}
-
-.mk table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-
-.mk th,
-.mk td {
-  padding: var(--space-2) var(--space-1);
-  border-bottom: var(--border-width) solid var(--color-border);
-  text-align: right;
-  vertical-align: top;
-  overflow-wrap: anywhere;
-}
-
-#mk-trades th:first-child,
-#mk-trades td:first-child,
-#mk-candles th:first-child,
-#mk-candles td[colspan] {
-  text-align: left;
-}
-
-.mk-book {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-
-.mk-book table {
-  table-layout: fixed;
-}
-
-#mk-bids-title {
-  color: var(--color-buy);
-}
-
-#mk-asks-title {
-  color: var(--color-sell);
-}
-
-.mk-size {
-  display: grid;
-  gap: var(--space-1);
-}
-
-.mk-size progress {
-  width: 100%;
-  height: 0.375rem;
-}
-
-#mk-bids progress {
-  accent-color: var(--color-buy);
-}
-
-#mk-asks progress {
-  accent-color: var(--color-sell);
-}
-
-#mk-chart svg {
-  display: block;
-  width: 100%;
-}
-
-.mk-axis {
-  color: var(--color-text-muted);
-  font-size: var(--text-xs);
-}
-
-.mk-gridline {
-  color: var(--color-border);
-}
-
-.mk-up {
-  color: var(--color-buy);
-}
-
-.mk-down {
-  color: var(--color-sell);
-}
-
-.mk-flat {
-  color: var(--color-text-muted);
-}
-
-.mk-table-wrap {
-  max-height: 18rem;
-  margin-top: var(--space-3);
-  overflow: auto;
-}
-
-#mk-candles th,
-#mk-candles td {
-  white-space: nowrap;
-}
-
-#mk-candles thead {
-  position: sticky;
-  top: 0;
-  color: var(--color-text);
-  background: var(--color-surface);
-}
 
 body > header.header-late {
   position: fixed;

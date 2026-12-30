@@ -850,6 +850,47 @@ Sign-up opens to everyone, so the page says what a new person needs, where they 
   footer with the docs, the API description, the agents' summary and the terms. The links name
   files (`/docs/index.html`), the only form the image build fingerprints.
 
+## 20. Standalone Market page (plan, 2026-12-30)
+
+### Comparison
+
+1. [Yahoo Finance quote](https://finance.yahoo.com/quote/AAPL/) leads with the last price, absolute and percent change, and the session timestamp.
+2. Its quote summary gives the day's range and volume, and the [chart](https://finance.yahoo.com/quote/AAPL/chart/) offers 1D through All.
+3. The [Yahoo Finance phone app](https://mobile.yahoo.com/finance.html) puts the quote and chart on a single-column quote screen.
+4. [TradingView's symbol overview](https://www.tradingview.com/symbols/NASDAQ-AAPL/) leads with the quote and an interactive chart with range shortcuts.
+5. TradingView's chart toolbar separates candle interval from visible range, with [interval controls on mobile](https://www.tradingview.com/support/solutions/43000747934-time-intervals-how-much-market-activity-each-candle-shows/).
+6. [Coinbase Advanced](https://help.coinbase.com/en/coinbase/trading-and-funding/advanced-trade/dashboard-overview) places chart, book ladder and live trades together, with range and chart type controls.
+7. The [Coinbase app](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/faq) carries the Advanced chart, book and trade history into the mobile trading view.
+8. [Kraken Pro](https://support.kraken.com/articles/kraken-pro-trading-interface-guide) puts the spot quote and 24-hour numbers by the market selector above the chart and market widgets.
+9. [Kraken's desktop layout](https://support.kraken.com/articles/setting-up-a-versatile-layout-on-kraken-pro) places the book and trades beside the chart, with cumulative depth available as a widget.
+10. [Kraken Pro on a phone](https://support.kraken.com/articles/360056804571-how-to-place-orders-with-the-kraken-pro-app) places the price chart above the order book and trade controls.
+
+Use the site tokens and header, a chart and its data table on the left, and depth and recent
+trades on the right. On phones the chart comes first, followed by keyboard-operated Depth and
+Trades tabs. Use public clears, actual resting levels and observed outside quotes. Candle
+buckets without a clear carry no fabricated prices. The outside line starts with samples taken
+while the page is open. Keep price direction distinct from order side.
+
+**Tool.** [Lightweight Charts](https://www.npmjs.com/package/lightweight-charts/v/5.4.0) provides
+candles, volume, markers, crosshair, numeric depth, mouse pan and touch zoom. Vendor its
+standalone production build under Apache 2.0 and credit TradingView on the page. The npm
+tarball's standalone production file gives SHA-256
+`c46c8cf0ece6dbb2c827220ac3c4f530b839766b3f87ec604c6e4a4587f48cbd`
+(`sha256sum deploy/front/site/vendor/lightweight-charts-5.4.0.js`). A Node import of the
+standalone ESM reported version 5.4.0 and exported the constructors and markers used here.
+
+**Reads.** `GET /v1/ticker` shares the trades route's indexed clear seeks and public watermark.
+It stops once it has the price at or before the start of the rolling day, or reaches its read cap.
+Volume uses clearing price × cleared lots once per batch. Missing baseline means no change
+figure, and reaching the cap without covering the window means no partial statistics. Book time
+comes from the public snapshot. The next batch clock uses the scheduler and the API's clock.
+`/v1/live` is health, so refresh public reads with polling and pause in hidden tabs.
+
+**Checks.** `python3 -I check/page_e2e.py layout-check` covers the chart, ladder and desktop
+and phone layouts. `python3 -I check/read_journal_routes.py` registers the ticker case.
+`cargo +1.96.0 test -p fbx-api --locked --test http` exercises the rolling totals, public
+publication gate and the large-journal fixture.
+
 ## Verify
 
 | What | Command | Expected |
