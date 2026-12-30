@@ -15,7 +15,7 @@ def main():
     problems = []
     css = (SITE / "app.css").read_text()
     texts = {n: (SITE / n).read_text() for n in lg.VERSIONS if (SITE / n).is_file()}
-    index = (SITE / "index.html").read_text()
+    index = lg.index_markup()
     result = lg.check(texts, css, index)
     for key in ("L1", "L2", "L6"):
         if result[key]:
@@ -56,7 +56,7 @@ def main():
         "a header part classed as another colour": ("L2", index.replace('class="logo-sell"', 'class="logo-buy"', 1)),
         "an upper-case second SVG (review 2-1)": ("L1", index.replace("</header>", '<SVG><image href="https://example.test/y.png"/></SVG></header>', 1)),
         "an upper-case IMG (review 2-1)": ("L1", index.replace("</header>", '<IMG src="/x.png"></header>', 1)),
-        "the wordmark moved out of the brand heading (review 2-3)": ("L1", index.replace('<h1 class="brand">', '<h1 class="brand"></h1><div>', 1).replace("</svg></h1>", "</svg></div>", 1)),
+        "the wordmark moved out of the brand link (review 2-3)": ("L1", index.replace('<a class="brand" href="/">', '<a class="brand" href="/"></a><div>', 1).replace("</svg></a>", "</svg></div>", 1)),
         "the wordmark without its class (review 2-4)": ("L1", index.replace('class="wordmark" ', "", 1)),
     }
     for name, (key, mutated) in inline.items():

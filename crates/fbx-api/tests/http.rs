@@ -23682,6 +23682,25 @@ async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed)
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
     until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
+    s.app.beat_at_for_test(clock.monotonic()).await;
+}
+
+#[tokio::test]
+async fn aligning_the_clock_returns_only_after_the_loop_has_beaten_past_the_jump() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    s.parts.cut.hold(true);
+    let mut aligning = Box::pin(align_to_a_seal(&s, &clock, &feed));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut aligning).await;
+    assert!(
+        early.is_err(),
+        "it returned while the loop was still in the turn that took the jump"
+    );
+    s.parts.cut.hold(false);
+    aligning.await;
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
 }
 
 #[tokio::test]
@@ -24566,6 +24585,7 @@ async fn an_api_without_the_faucet_has_no_leaderboard_route() {
     for (method, target) in [
         ("GET", "/v1/leaderboard"),
         ("GET", "/v1/leaderboard?period=day"),
+        ("GET", "/v1/leaderboard?period=week"),
         ("GET", "/v1/leaderboard/me"),
         ("POST", "/v1/leaderboard/me"),
     ] {
@@ -24668,6 +24688,104 @@ async fn the_leaderboard_route_leaks_no_account_key_or_address() {
 async fn set_name(s: &Server, key: &Key, name: &str) -> (u16, Value) {
     s.call(key, "POST", "/v1/leaderboard/me", json!({"name": name}))
         .await
+}
+
+#[tokio::test]
+async fn the_weekly_leaderboard_serves_public_challenge_scores_and_keeps_the_bot_apart() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "INSERT INTO leaderboard_profile (account, name, operator) VALUES ($1, 'house-bot', true)",
+            &[&B.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("mark the bot");
+    archived_to_the_head(&s, &clock).await;
+    let head = journal_head(&s).await.seq();
+    clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+    until_market_read(&clock, "the leaderboard has the marked bot", || async {
+        let (status, board) = s.call_unsigned("GET", "/v1/leaderboard").await;
+        assert_eq!(status, 200, "{board}");
+        (board["warming"] == json!(false) && board["watermark"]["seq"].as_u64() >= Some(head))
+            .then_some(board)
+    })
+    .await;
+
+    let target = "/v1/leaderboard?period=week&limit=1&sort=risk";
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", target, &[], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(cache_control(&headers), vec!["no-store".to_owned()]);
+    let body: Value = serde_json::from_slice(&body).expect("JSON");
+    let challenge = &body["challenge"];
+    assert_eq!(
+        challenge["bot_all_time"]["name"],
+        json!("house-bot"),
+        "{body}"
+    );
+    assert_eq!(challenge["this_week"]["bot"]["rank"], Value::Null, "{body}");
+    assert!(challenge["this_week"]["bot"]["pnl"].is_string(), "{body}");
+    assert!(
+        challenge["this_week"]["bot"]["return_percent"].is_string(),
+        "{body}"
+    );
+    assert_eq!(challenge["this_week"]["top"], json!([]), "{body}");
+    assert_eq!(challenge["this_week"]["ahead"], json!(0), "{body}");
+    assert_eq!(challenge["this_week"]["behind"], json!(0), "{body}");
+    assert_eq!(challenge["last_week"]["top"], json!([]), "{body}");
+    for account in [A, B] {
+        assert!(
+            !challenge
+                .to_string()
+                .contains(&format!("{:032x}", account.get()))
+        );
+    }
+    let (status, own) = s
+        .call(
+            &keys[0],
+            "GET",
+            "/v1/leaderboard/me?period=week",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["week_starts_at"], challenge["this_week"]["starts_at"]);
+}
+
+#[tokio::test]
+async fn the_weekly_board_keeps_its_scores_when_a_later_refresh_fails() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    leaderboard_at_the_head(&s, &clock).await;
+    let week = "/v1/leaderboard?period=week&limit=5";
+    let (status, ready) = s.call_unsigned("GET", week).await;
+    assert_eq!(status, 200, "{ready}");
+    assert_eq!(ready["warming"], json!(false), "{ready}");
+    let admin = connect(&s.parts.identity_admin).await;
+    admin
+        .batch_execute("ALTER TABLE competition_mail RENAME TO competition_mail_unavailable")
+        .await
+        .expect("disable competition reads");
+    for _ in 0..40 {
+        clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "lets the leaderboard worker take its refresh and fail it"
+        )]
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (status, board) = s.call_unsigned("GET", week).await;
+        assert_eq!(status, 200, "{board}");
+        assert_eq!(
+            board["warming"],
+            json!(false),
+            "a failed refresh must not unpublish the weekly scores: {board}"
+        );
+    }
 }
 
 #[tokio::test]

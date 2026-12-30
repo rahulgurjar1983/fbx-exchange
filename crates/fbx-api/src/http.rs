@@ -9086,6 +9086,8 @@ struct LeaderboardSettings {
 #[derive(Default)]
 struct LeaderboardView {
     rows: [Vec<Row>; 3],
+    last_week: Vec<Row>,
+    week_start: Option<i64>,
     profiles: HashMap<String, Profile>,
     salt: Vec<u8>,
     reference: Option<u64>,
@@ -9114,6 +9116,13 @@ impl LeaderboardView {
 
     fn warming(&self) -> bool {
         self.watermark.is_none() || self.rebuilding
+    }
+
+    fn period_rows(&self, period: Period, now: i64) -> (&[Row], bool) {
+        if period == Period::Week && self.week_start != Some(crate::leaderboard::week_start(now)) {
+            return (&[], true);
+        }
+        (self.rows(period), self.warming())
     }
 }
 
@@ -9266,12 +9275,14 @@ impl LeaderboardFold {
             .ok()
             .flatten()
             .or(self.board.reference());
-        let (now, _) = (st.band.wall)();
-        let now = i64::try_from(now.get()).unwrap_or(i64::MAX);
+        let now = leaderboard_now(st);
         let rows = [Period::All, Period::Day, Period::Week]
             .map(|period| self.board.linked_rows(reference, period, now, &profiles));
+        let last_week = self.board.previous_week_rows(now, &profiles);
         *st.leaderboard.view_mut() = LeaderboardView {
             rows,
+            last_week,
+            week_start: Some(crate::leaderboard::week_start(now)),
             salt: self.salt.clone(),
             profiles,
             reference,
@@ -9328,12 +9339,16 @@ async fn leaderboard_worker(st: Arc<AppState>) {
             Err(why) => Err(why),
         };
         if let Err(why) = result {
-            st.leaderboard.view_mut().rebuilding = true;
             eprintln!("fbx-exchange: leaderboard refresh failed: {why}");
             retry_at = (st.mono)().saturating_add(fbx_budget::LEADERBOARD_REFRESH);
         }
         tick.reset();
     }
+}
+
+fn leaderboard_now(st: &AppState) -> i64 {
+    let (now, _) = (st.band.wall)();
+    i64::try_from(now.get()).unwrap_or(i64::MAX)
 }
 
 fn leaderboard_gone() -> ApiError {
@@ -9393,15 +9408,29 @@ fn leaderboard_answer(
             .clamp(1, crate::leaderboard::MAX_LIMIT)
     });
     let view = st.leaderboard.view();
-    let mut board = crate::leaderboard::render(
-        view.rows(period),
-        &view.profiles,
-        &view.salt,
-        period,
-        sort,
-        limit,
-    );
+    let now = leaderboard_now(st);
+    let (rows, warming) = view.period_rows(period, now);
+    let mut board =
+        crate::leaderboard::render(rows, &view.profiles, &view.salt, period, sort, limit);
     if let Value::Object(map) = &mut board {
+        if period == Period::Week {
+            let last = if warming {
+                &[]
+            } else {
+                view.last_week.as_slice()
+            };
+            map.insert(
+                "challenge".to_owned(),
+                crate::leaderboard::challenge(
+                    view.rows(Period::All),
+                    rows,
+                    last,
+                    &view.profiles,
+                    &view.salt,
+                    now,
+                ),
+            );
+        }
         map.extend([
             (
                 "reference".to_owned(),
@@ -9412,7 +9441,7 @@ fn leaderboard_answer(
                 "watermark".to_owned(),
                 position_json(view.watermark, &st.generation),
             ),
-            ("warming".to_owned(), json!(view.warming())),
+            ("warming".to_owned(), json!(warming)),
             ("generation".to_owned(), json!(st.generation)),
         ]);
     }
@@ -9457,18 +9486,21 @@ async fn leaderboard_me_answer(
         .bounded(STORE, st.keys.leaderboard_changeable_at(account.get()))
         .await?;
     let view = st.leaderboard.view();
+    let now = leaderboard_now(st);
+    let (rows, warming) = view.period_rows(period, now);
     let id = format!("{:032x}", account.get());
-    let mut me = crate::leaderboard::standing(
-        view.rows(period),
-        &view.profiles,
-        &view.salt,
-        period,
-        sort,
-        &id,
-    );
+    let mut me = crate::leaderboard::standing(rows, &view.profiles, &view.salt, period, sort, &id);
     if let Value::Object(map) = &mut me {
         if view.salt.is_empty() && view.profiles.get(&id).is_none_or(|p| p.name.is_none()) {
             map.insert("name".to_owned(), Value::Null);
+        }
+        if period == Period::Week {
+            map.insert(
+                "week_starts_at".to_owned(),
+                json!(crate::leaderboard::week_text(
+                    crate::leaderboard::week_start(now)
+                )),
+            );
         }
         map.extend([
             ("name_changeable_at".to_owned(), json!(changeable)),
@@ -9476,7 +9508,7 @@ async fn leaderboard_me_answer(
                 "watermark".to_owned(),
                 position_json(view.watermark, &st.generation),
             ),
-            ("warming".to_owned(), json!(view.warming())),
+            ("warming".to_owned(), json!(warming)),
             ("generation".to_owned(), json!(st.generation)),
         ]);
     }

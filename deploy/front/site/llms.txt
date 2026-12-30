@@ -42,6 +42,7 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 - Public reads (no key): `GET /v1/markets`, `GET /v1/trades?limit=&before=`, `GET /v1/candles?interval=1m|5m|1h|1d&limit=&before=` and `GET /v1/book?depth=1|2|3`. They show only public outcomes and the resting book after the last public batch, with its `as_of` time.
 - Leaderboard (test money, no prizes; only where the faucet exists): `GET /v1/leaderboard?period=all|day|week&limit=&sort=return|risk` ranks accounts by profit and loss in USDT, after deducting faucet claims and deposits. Linked accounts share one score and only one ranked row. Concentrated execution profits from two-party batches can be excluded. `GET /v1/leaderboard/me` shows your rank, and `POST /v1/leaderboard/me` with `{"name": ..., "hidden": ...}` picks a public name or hides you.
 - `GET /v1/ticker` gives the latest public clear and its time, and the rolling day through `as_of`: high, low, lots, micro-USDT, traded batches and the price at or before the window. The next scheduled seal and the exchange time are `next_batch_at` and `server_time` in `GET /v1/markets`.
+- Beat the bot (test money, no prizes): `GET /v1/leaderboard?period=week&limit=5` includes `challenge` with this week’s bot score, ahead, behind and tied counts, the top five, the bot’s all-time score and last week’s top five with their results against the bot. Weeks start Monday at 00:00 UTC. Use `get_challenge` in MCP.
 - Signed-in reads: `GET /v1/fills` and `GET /v1/orders/history` show your own fills (with fee and `arriving` or `resting` liquidity) and order events, newest first and paged by sequence.
 
 ### Limits
@@ -75,12 +76,13 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## MCP server
 
-Run `uvx fbatchex-mcp`. Tools: get_market, get_ticker, get_live, get_leaderboard, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
+Run `uvx fbatchex-mcp`. Tools: get_market, get_ticker, get_live, get_leaderboard, get_challenge, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
 
 ## API
 
 - [API index](/api-index.json): every route group with its paths, and the links below, as JSON
 - [Market page](/market/): recent trades, the top of the book and candles
+- [Beat the bot](/challenge/): this week’s scores and the curl and MCP start
 - [Leaderboard](/leaderboard/): profit and loss on test money, no prizes
 - [OpenAPI 3.1 description](/openapi.json): every public route with its fields, signing, scope and refusal codes
 - [Documentation](/docs/): the same facts for people, with one worked example
