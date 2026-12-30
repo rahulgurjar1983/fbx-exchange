@@ -193,8 +193,8 @@ fn mean(
 ) -> Result<(u128, u32), OptionFixingFailure> {
     let mut sum = 0_u128;
     let mut valid = 0_u32;
-    let mut gap = 0;
-    let mut longest = 0;
+    let mut gap = 0_usize;
+    let mut longest = 0_usize;
     for (i, slot) in window.iter().enumerate() {
         if let Some(cents) = price(slot) {
             sum = sum.saturating_add(cents);
@@ -203,7 +203,7 @@ fn mean(
                 .unwrap_or(0);
             gap = 0;
         } else {
-            gap = gap.saturating_add(1_usize);
+            gap = gap.saturating_add(1);
             longest = longest.max(gap);
         }
     }

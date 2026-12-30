@@ -1184,10 +1184,6 @@ impl Series {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the record names the fill and its originating order"
-    )]
     fn positions<'a>(
         &mut self,
         mut rows: &'a [Record],
