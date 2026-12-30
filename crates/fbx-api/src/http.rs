@@ -1,6 +1,7 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
 mod guest;
+mod leaderboard_checkpoint;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -9330,7 +9331,9 @@ struct LeaderboardFold {
     board: Board,
     rules: Rules,
     kinds: Vec<String>,
+    started: bool,
     cursor: i64,
+    saved: i64,
     target: Option<Position>,
     refresh_at: Duration,
     salt: Vec<u8>,
@@ -9343,22 +9346,42 @@ impl LeaderboardFold {
         journal: &Client,
         identity: &tokio::sync::Mutex<Client>,
     ) -> Result<(), &'static str> {
-        if self.target.is_none() {
-            let Some(ack) = st.acknowledged() else {
-                return Ok(());
-            };
-            let cap = st.public_cap_seq().min(ack.seq());
+        let Some(ack) = st.acknowledged() else {
+            return Ok(());
+        };
+        let cap = st.public_cap_seq().min(ack.seq());
+        let generation = st.startup_head.generation();
+        if self
+            .target
+            .is_none_or(|target| target.generation() != ack.generation() || target.seq() > cap)
+        {
             let links = leaderboard_db(async {
                 let client = identity.lock().await;
                 Keys::competition_links_on(&client).await
             })
             .await?;
-            if self.board.links() != &links {
+            let upper = i64::try_from(cap).unwrap_or(i64::MAX);
+            if !self.started {
+                match leaderboard_checkpoint::load(journal, identity, generation, upper).await {
+                    Ok(Some((cursor, board)))
+                        if board.rules() == self.rules && board.links() == &links =>
+                    {
+                        self.board = board;
+                        self.cursor = cursor;
+                        self.saved = cursor;
+                    }
+                    Ok(_) => self.board.set_links(links),
+                    Err(why) => {
+                        eprintln!("fbx-exchange: leaderboard checkpoint ignored: {why}");
+                        self.board.set_links(links);
+                    }
+                }
+            } else if self.cursor > upper || self.board.links() != &links {
                 st.leaderboard.view_mut().rebuilding = true;
-                self.board = Board::with_rules(self.rules);
+                self.reset();
                 self.board.set_links(links);
-                self.cursor = 0;
             }
+            self.started = true;
             self.target = Some(Position::new(ack.generation(), cap));
             self.refresh_at = (st.mono)().saturating_add(fbx_budget::LEADERBOARD_REFRESH);
         }
@@ -9368,8 +9391,11 @@ impl LeaderboardFold {
             self.page(journal, upper).await?;
         }
         if self.cursor >= upper && target.seq() <= st.public_cap_seq() {
-            self.publish(st, identity, target).await?;
-            self.target = None;
+            self.save(journal, identity, generation).await?;
+            if target.seq() <= st.public_cap_seq() {
+                self.publish(st, identity, target).await?;
+                self.target = None;
+            }
         }
         Ok(())
     }
@@ -9389,13 +9415,53 @@ impl LeaderboardFold {
         })
         .await;
         let Ok(Some(board)) = folded else {
-            self.board = Board::with_rules(self.rules);
-            self.target = None;
-            self.cursor = 0;
+            self.reset();
             return Err("journal record could not be folded");
         };
         self.board = board;
         self.cursor = self.cursor.saturating_add(PAGE).min(upper);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.board = Board::with_rules(self.rules);
+        self.started = false;
+        self.cursor = 0;
+        self.saved = 0;
+        self.target = None;
+    }
+
+    async fn save(
+        &mut self,
+        journal: &Client,
+        identity: &tokio::sync::Mutex<Client>,
+        generation: Generation,
+    ) -> Result<(), &'static str> {
+        if self.saved == self.cursor {
+            return Ok(());
+        }
+        let board = std::mem::take(&mut self.board);
+        let encoded = tokio::task::spawn_blocking(move || {
+            let state = serde_json::to_vec(&board);
+            (board, state)
+        })
+        .await;
+        let Ok((board, state)) = encoded else {
+            self.reset();
+            return Err("checkpoint encoding task stopped");
+        };
+        self.board = board;
+        let result = match state {
+            Ok(state) => {
+                leaderboard_checkpoint::save(journal, identity, generation, self.cursor, &state)
+                    .await
+            }
+            Err(_) => Err("checkpoint could not be encoded"),
+        };
+        match result {
+            Ok(()) => self.saved = self.cursor,
+            Err(why) => eprintln!("fbx-exchange: leaderboard checkpoint was not saved: {why}"),
+        }
         Ok(())
     }
 
@@ -9450,7 +9516,9 @@ fn leaderboard_fold_start(st: &AppState) -> LeaderboardFold {
         board: Board::with_rules(rules),
         rules,
         kinds: KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
+        started: false,
         cursor: 0,
+        saved: 0,
         target: None,
         refresh_at: Duration::ZERO,
         salt: Vec::new(),

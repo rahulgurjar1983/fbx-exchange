@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Execution {
     orders: HashMap<u64, Order>,
     seal: Option<(u64, u64)>,
@@ -13,13 +14,13 @@ pub(super) struct Execution {
     groups: HashMap<String, Profit>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Order {
     buy: bool,
     lots: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Batch {
     reference: i128,
     hour: i64,
@@ -27,19 +28,19 @@ struct Batch {
     filled: HashMap<String, Filled>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Filled {
     sides: u8,
     gain: i128,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Profit {
     all: Gains,
     hours: BTreeMap<i64, Gains>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Gains {
     total: i128,
     partners: HashMap<String, i128>,

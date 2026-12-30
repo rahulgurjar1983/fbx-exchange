@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
 
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
@@ -43,7 +44,7 @@ pub const KINDS: &[&str] = &[
 ];
 
 /// The ranking settings used by every period of a board.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
     /// The minimum number of UTC trading days.
     pub min_days: u64,
@@ -173,14 +174,14 @@ pub struct Profile {
     pub operator: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Hour {
     pnl: Option<i128>,
     fills: u64,
     volume: u128,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Entry {
     held: [i128; 2],
     claimed: i128,
@@ -304,9 +305,9 @@ impl Entry {
 }
 
 /// One account's standing, before names and ranks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Row {
-    /// The account, as 32 hex digits. It never leaves [`render`].
+    /// The account, as 32 hex digits. [`render`] omits it from the response.
     pub account: String,
     /// The profit and loss in the period, micro-USDT.
     pub pnl: i128,
@@ -372,7 +373,7 @@ impl Row {
 }
 
 /// The journal's records folded into each account's standing.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Board {
     reference: Option<u64>,
     moved: bool,
@@ -382,26 +383,50 @@ pub struct Board {
     rules: Rules,
     groups: BTreeMap<String, Entry>,
     links: HashMap<String, String>,
+    #[serde(skip)]
     guests: std::collections::HashSet<String>,
     opening_order: u64,
     first_reference: Option<u64>,
-    deposits: HashMap<(String, u64), Deposit>,
+    #[serde(with = "deposit_entries")]
+    deposits: Deposits,
     execution: Execution,
     closed_week: Option<(i64, Scores)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Scores {
     accounts: Vec<Row>,
     groups: HashMap<String, Row>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Deposit {
     slot: usize,
     principal: i128,
     reference: Option<u64>,
     user: bool,
+}
+
+type Deposits = HashMap<(String, u64), Deposit>;
+
+mod deposit_entries {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::{Deposit, Deposits};
+
+    pub(super) fn serialize<S: Serializer>(
+        deposits: &Deposits,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(deposits)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Deposits, D::Error> {
+        let entries = Vec::<((String, u64), Deposit)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
 }
 
 /// The time of a journal record, in microseconds since 1970.
@@ -452,6 +477,10 @@ impl Board {
 
     pub(crate) fn links(&self) -> &HashMap<String, String> {
         &self.links
+    }
+
+    pub(crate) const fn rules(&self) -> Rules {
+        self.rules
     }
 
     /// Takes in one journal record: its line as JSON, with `kind`, `time`, `account` and `body`.
