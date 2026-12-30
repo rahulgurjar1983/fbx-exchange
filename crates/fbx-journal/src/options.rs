@@ -128,6 +128,10 @@ impl<'de> Deserialize<'de> for SeriesId {
 mod utc {
     use super::{Deserialize, Deserializer, Serializer, UtcMicros, de, format_time};
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde's field serializer takes the field by reference"
+    )]
     pub(super) fn serialize<S: Serializer>(
         value: &UtcMicros,
         serializer: S,
