@@ -231,6 +231,7 @@
   const barEnd = document.getElementById("bar-end");
   let trading = null;
   let shownView = "";
+  let signupStep = "";
 
   let s = fresh();
 
@@ -270,6 +271,8 @@
       entries: new Map(),
       revision: 0,
       historyWhole: false,
+      firstOrderCandidate: null,
+      firstOrderChecked: false,
       csvUrl: null,
       known: new Set(),
       byClient: new Map(),
@@ -933,7 +936,20 @@
 
   const signUpWords = () => (s.market && Object.hasOwn(SIGN_UP, s.market.sign_up) ? SIGN_UP[s.market.sign_up] : null);
 
+  function visitorEvent(event, view) {
+    window.fbxPageErrors?.reportEvent(event, view);
+  }
+
+  function abandonSignup() {
+    if (!signupStep) return;
+    visitorEvent("sign_up_left", `signup-${signupStep}`);
+    signupStep = "";
+  }
+
   function showSignUp() {
+    abandonSignup();
+    signupStep = "email";
+    visitorEvent("sign_up_opened", "sign-up");
     forgetView();
     const words = signUpWords();
     screen("Sign up",
@@ -969,6 +985,7 @@
       if (r.status === 403 && r.data && r.data.code === "invite") return showAlert([INVITATION]);
       if (r.status === 429) return showAlert([refusedWords(r)]);
       if (r.status !== 200) return unreachable();
+      signupStep = "code";
       s.email = email;
       const next = ((r.data && r.data.continue_with) || []).find((c) => c.action === "show_verification_ui");
       if (next && next.flow && uuid(next.flow.id)) {
@@ -1000,6 +1017,7 @@
   }
 
   function showVerify() {
+    signupStep = "code";
     forgetView();
     screen("Verify your email",
       form(verify, field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
@@ -1018,7 +1036,8 @@
       const r = await kratos("POST", `/self-service/verification?flow=${s.verification}`,
         { method: "code", code, csrf_token: csrfOf(flow.data) });
       if (r.status === 200 && r.data && r.data.state === "passed_challenge") {
-        showSignIn();
+        signupStep = "authenticator";
+        showSignIn(true);
         say("your email is verified; sign in");
         return;
       }
@@ -1099,7 +1118,8 @@
     setTimeout(read, mine.marketGood && recent(mine.marketAt) ? FRONT_POLL_MS : 0);
   }
 
-  function showSignIn() {
+  function showSignIn(continueSignup = false) {
+    if (!continueSignup) abandonSignup();
     stop();
     forgetView();
     screen("Sign in",
@@ -1266,6 +1286,7 @@
     const node = flow.data.ui.nodes.find((n) => n.attributes && n.attributes.id === "totp_secret_key");
     const secret = node && node.attributes.text && node.attributes.text.text;
     if (typeof secret !== "string") return enterTrading();
+    signupStep = "authenticator";
     const id = flow.data.id;
     const traits = (flow.data.identity && flow.data.identity.traits) || {};
     const account = typeof traits.email === "string" ? traits.email : "";
@@ -1354,6 +1375,7 @@
   }
 
   async function enterTrading() {
+    signupStep = "";
     stop();
     try {
       if (!(await readSession())) return;
@@ -1639,6 +1661,7 @@
 
   function errorView() {
     if (trading) return viewName();
+    if (app.firstElementChild?.classList.contains("front")) return "sign-in";
     const h = app.querySelector("h2");
     const slug = String((h && h.textContent) || "page").toLowerCase().replace(/[^a-z]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
     return slug || "page";
@@ -3511,11 +3534,22 @@
     for (const [id, p] of s.pending) {
       const e = s.byClient.get(id);
       if (!e) continue;
+      if (e.kind === "order_accepted") noteFirstOrder(id);
       if (p.timer) clearTimeout(p.timer);
       s.pending.delete(id);
       if (p.unknown || p.auto) orderSay(`order found: ${outcomeOf(e)}`);
     }
+    if (s.historyWhole && s.firstOrderCandidate !== null && s.byClient.has(s.firstOrderCandidate)) {
+      s.firstOrderChecked = true;
+      const first = Array.from(s.entries.values()).find((entry) => entry.kind === "order_accepted");
+      if (first && first.body.client_id === s.firstOrderCandidate) visitorEvent("first_order_placed", viewName());
+      s.firstOrderCandidate = null;
+    }
     renderPending();
+  }
+
+  function noteFirstOrder(clientId) {
+    if (!s.firstOrderChecked && s.firstOrderCandidate === null) s.firstOrderCandidate = clientId;
   }
 
   function renderPending() {
@@ -3637,8 +3671,10 @@
     if (r !== null && r.status < 500) {
       mine.pending.delete(id);
       renderPending();
-      if (r.status === 200 && r.data.reply === "accepted") orderSay(`accepted as order ${r.data.order}`);
-      else if (r.status === 409) orderSay(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
+      if (r.status === 200 && r.data.reply === "accepted") {
+        noteFirstOrder(id);
+        orderSay(`accepted as order ${r.data.order}`);
+      } else if (r.status === 409) orderSay(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
       else return afterWriteError(r);
       await readSoon(mine);
       return;
@@ -3890,6 +3926,7 @@
     say(done);
   }
 
+  window.addEventListener("pagehide", abandonSignup);
   window.addEventListener("pageshow", (e) => {
     if (!e.persisted) return;
     stop();

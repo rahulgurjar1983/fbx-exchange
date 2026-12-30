@@ -2,6 +2,11 @@
 	admin off
 	http_port 8000
 	https_port 8443
+	log default {
+		format filter {
+			request delete
+		}
+	}
 }
 
 http://{{ pilot_domain }} {
@@ -9,6 +14,47 @@ http://{{ pilot_domain }} {
 }
 
 https://{{ pilot_domain }} {
+	log {
+		output file /config/front-access.log {
+			mode 0600
+			roll_disabled
+		}
+		format filter {
+			request delete
+			resp_headers delete
+			user_id delete
+			bytes_read delete
+			duration delete
+			size delete
+		}
+	}
+	map {path} {access_route} {
+		/ /
+		/index.html /
+		/docs/ /docs/
+		/docs/index.html /docs/
+		/docs/quickstart/ /docs/quickstart/
+		/docs/quickstart/index.html /docs/quickstart/
+		/leaderboard/ /leaderboard/
+		/leaderboard/index.html /leaderboard/
+		/market/ /market/
+		/market/index.html /market/
+		/terms/ /terms/
+		/terms/index.html /terms/
+		default other
+	}
+	log_append route {access_route}
+	@view {
+		method GET
+		expression {access_route} != "other"
+	}
+	@visitor_event {
+		method POST
+		path /v1/page-error
+		header X-Fbx-Page-Event 1
+	}
+	request_header @visitor_event -Cookie
+	request_header @visitor_event -Authorization
 	header Strict-Transport-Security "max-age=31536000"
 	@admin path /admin /admin/* /auth/admin /auth/admin/*
 	handle @admin {
@@ -29,6 +75,18 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle_errors {
+		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*')
+		handle @counter_down {
+			log_append counter_unavailable true
+			request_header -If-Match
+			request_header -If-None-Match
+			request_header -If-Modified-Since
+			request_header -If-Unmodified-Since
+			request_header -Range
+			file_server {
+				status 200
+			}
+		}
 		@lost path /v1/* /auth /auth/*
 		handle @lost {
 			header Content-Type application/json
@@ -46,6 +104,22 @@ https://{{ pilot_domain }} {
 			Cache-Control no-cache
 		}
 		root * /srv/site
-		file_server
+		route {
+			reverse_proxy @view unix//config/visitors.sock {
+				method GET
+				header_up -*
+				header_up X-Fbx-Address {http.request.remote.host}
+				header_up X-Fbx-Agent {header.User-Agent}
+				header_up X-Fbx-Referrer {header.Referer}
+				transport http {
+					dial_timeout 250ms
+					response_header_timeout 250ms
+				}
+				handle_response {
+					file_server
+				}
+			}
+			file_server
+		}
 	}
 }

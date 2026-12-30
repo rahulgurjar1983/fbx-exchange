@@ -1,0 +1,355 @@
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socketserver
+import sqlite3
+import sys
+import time
+from collections import Counter, defaultdict
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+HOUR = 3600
+DAY = 24 * HOUR
+RETENTION = 30 * DAY
+MAX_VISITORS = 100_000
+MAX_LABELS = 128
+PAGES = {
+    "/": "/", "/index.html": "/",
+    **{path: base for base in ("/docs/", "/docs/quickstart/", "/leaderboard/", "/market/", "/terms/")
+       for path in (base, base + "index.html")},
+}
+BOT = re.compile(r"bot\b|crawl|spider|slurp|facebookexternalhit|headlesschrome|uptimerobot", re.I)
+WORD = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}")
+VIEWS = {"page", "sign-in", "sign-up", "verify-your-email", "second-factor", "authenticator-code",
+         "trade", "orders", "history", "funds", "account", "send-feedback", "change-password",
+         "docs", "quickstart", "leaderboard", "market", "terms"}
+EVENT_VIEWS = {
+    "sign_up_opened": {"sign-up"},
+    "sign_up_left": {"signup-email", "signup-code", "signup-authenticator"},
+    "first_order_placed": VIEWS,
+}
+STAGES = ("sign-up accepted", "email code verified", "authenticator enrolled", "account opened",
+          "test money claimed", "first order", "first fill")
+JOURNAL_STAGES = dict(zip(("account_opened", "faucet_credit", "order_accepted", "fill"), STAGES[3:]))
+DIMENSIONS = ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "funnel", "stops", "coverage")
+ACCESS = Path("/opt/fbx/caddy/config/front-access.log")
+DATABASE = ACCESS.with_name("visitors.sqlite")
+
+
+def utc_day(epoch):
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).date().isoformat()
+
+
+def referrer_host(referrer):
+    if not referrer:
+        return "(none)"
+    try:
+        parsed = urlsplit(referrer)
+        host = (parsed.hostname or "").rstrip(".")
+    except ValueError:
+        return "(other)"
+    if parsed.scheme not in {"http", "https"} or parsed.username is not None:
+        return "(other)"
+    return host if len(host) <= 253 and HOST.fullmatch(host) else "(other)"
+
+
+def campaign(query):
+    try:
+        args = parse_qs(query, keep_blank_values=True, max_num_fields=64)
+    except ValueError:
+        return
+    for key in ("utm_source", "ref"):
+        if key in args:
+            word = args[key][0].lower()
+            yield key, word if len(args[key]) == 1 and WORD.fullmatch(word) else "(other)"
+
+
+class Counts:
+    def __init__(self, path, now):
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA secure_delete=ON")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS counts (
+            hour INTEGER NOT NULL, dimension TEXT NOT NULL, label TEXT NOT NULL, n INTEGER NOT NULL,
+            PRIMARY KEY (hour, dimension, label)
+        ) WITHOUT ROWID""")
+        self.day = None
+        self.hour = None
+        self.tick(now)
+
+    def add(self, hour, dimension, label, n=1):
+        self.db.execute("""INSERT INTO counts VALUES (?, ?, ?, ?)
+            ON CONFLICT (hour, dimension, label) DO UPDATE SET n = n + excluded.n""",
+                        (hour, dimension, label, n))
+
+    def tick(self, now):
+        day = now // DAY * DAY
+        hour = now // HOUR * HOUR
+        if hour == self.hour:
+            return
+        restart = False
+        if day != self.day:
+            self.salt = secrets.token_bytes(32)
+            self.last = {}
+            self.labels = defaultdict(set)
+            restart = self.db.execute("""SELECT 1 FROM counts
+                WHERE hour >= ? AND hour < ? AND dimension = 'coverage' LIMIT 1""", (day, day + DAY)).fetchone() is not None
+            for dimension, label in self.db.execute("""SELECT DISTINCT dimension, label FROM counts
+                    WHERE hour >= ? AND hour < ? AND dimension IN ('referrer', 'utm_source', 'ref')
+                    AND label NOT IN ('(none)', '(other)')""", (day, day + DAY)):
+                self.labels[dimension].add(label)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO counts VALUES (?, 'coverage', 'counter-hours', 1)", (hour,))
+            if restart:
+                self.add(hour, "coverage", "counter-restarts")
+        self.prune(now)
+        if day != self.day:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.day, self.hour = day, hour
+
+    def prune(self, now):
+        with self.db:
+            self.db.execute("DELETE FROM counts WHERE hour < ?", (now // HOUR * HOUR - RETENTION + HOUR,))
+
+    def observe(self, now, target, address, agent, referrer):
+        try:
+            url = urlsplit(target)
+            address = ipaddress.ip_address(address)
+        except ValueError:
+            return
+        page = PAGES.get(url.path)
+        if page is None:
+            return
+        self.tick(now)
+        client = "known-bot" if BOT.search(agent) else "browser"
+        token = hashlib.blake2b(bytes([address.version]) + address.packed + agent.encode(),
+                                key=self.salt, digest_size=16).digest()
+        hour = self.hour
+        previous = self.last.get(token)
+        remember = previous is not None or len(self.last) < MAX_VISITORS
+        seen, front = previous or (None, None)
+        with self.db:
+            self.add(hour, "page", page)
+            self.add(hour, "client", client)
+            for dimension, label in (("referrer", referrer_host(referrer)), *campaign(url.query)):
+                labels = self.labels[dimension]
+                if label not in {"(none)", "(other)"}:
+                    if label in labels or len(labels) < MAX_LABELS:
+                        labels.add(label)
+                    else:
+                        label = "(other)"
+                self.add(hour, dimension, label)
+            if remember:
+                self.move(hour, seen, "distinct", client)
+                if page == "/" and client == "browser":
+                    self.move(hour, front, "funnel", "front page seen")
+                    front = hour
+            else:
+                self.add(hour, "coverage", "uncounted-visitor-views")
+        if remember:
+            self.last[token] = (hour, front)
+
+    def move(self, hour, previous, dimension, label):
+        if previous != hour:
+            if previous is not None:
+                self.add(previous, dimension, label, -1)
+                self.db.execute("DELETE FROM counts WHERE hour = ? AND dimension = ? AND label = ? AND n = 0",
+                                (previous, dimension, label))
+            self.add(hour, dimension, label)
+
+
+class VisitorRequest(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.server.counts.observe(int(time.time()), self.path, self.headers.get("X-Fbx-Address", ""),
+                                   self.headers.get("X-Fbx-Agent", ""), self.headers.get("X-Fbx-Referrer", ""))
+        self.send_response(204)
+        self.end_headers()
+
+
+class VisitorServer(socketserver.UnixStreamServer):
+    request_queue_size = 64
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(1)
+        return conn, addr
+
+    def handle_error(self, _request, _address):
+        print("visitor counter: the local request failed", file=sys.stderr)
+
+    def service_actions(self):
+        self.counts.tick(int(time.time()))
+
+
+def serve(sock, db):
+    sock.unlink(missing_ok=True)
+    with VisitorServer(str(sock), VisitorRequest) as server:
+        server.counts = Counts(db, int(time.time()))
+        server.serve_forever()
+
+
+def access_rows(path, start, end):
+    for file in (path, *path.parent.glob(path.name + ".[0-9]*")):
+        try:
+            stream = file.open()
+        except FileNotFoundError:
+            continue
+        with stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)) and start <= row["ts"] < end:
+                    yield row
+
+
+def front_fives(path, start, end):
+    return sum(isinstance(row.get("status"), int) and 500 <= row["status"] <= 599
+               for row in access_rows(path, start, end))
+
+
+def rows(work, name):
+    return (line.split("|") for line in (work / name).read_text().splitlines() if line)
+
+
+def cohort(days, work):
+    started = {identity: when[:10] for identity, when in rows(work, "started")}
+    stages = {identity: {STAGES[0]} for identity in started}
+    for source, stage in (("verified", STAGES[1]), ("totp", STAGES[2])):
+        for identity, _ in rows(work, source):
+            if identity in stages:
+                stages[identity].add(stage)
+    accounts = dict(rows(work, "accounts"))
+    for kind, account, _ in rows(work, "journal"):
+        identity = accounts.get(account)
+        if identity in stages and kind in JOURNAL_STAGES:
+            stages[identity].add(JOURNAL_STAGES[kind])
+    for identity, reached in stages.items():
+        day = days.get(started[identity])
+        if day is not None:
+            day["funnel"].update(reached)
+            last = max(i for i, stage in enumerate(STAGES) if stage in reached)
+            if last < len(STAGES) - 1:
+                day["stops"][STAGES[last]] += 1
+
+
+def report(database, access, work, start, end):
+    days = {utc_day(hour): {dimension: Counter() for dimension in DIMENSIONS}
+            for hour in range(start, end, HOUR)}
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        for hour, dimension, label, n in db.execute(
+                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0",
+                (start, end)):
+            days[utc_day(hour)][dimension][label] += n
+    finally:
+        db.close()
+    for row in access_rows(access, start, end):
+        day = days[utc_day(row["ts"])]
+        if row.get("counter_unavailable"):
+            day["coverage"]["counter-unavailable-views"] += 1
+    for day, event, view, n in rows(work, "visitor-events"):
+        if day in days and view in EVENT_VIEWS.get(event, ()):
+            days[day]["events"][f"{event}/{view}"] += int(n)
+            if event == "sign_up_opened":
+                days[day]["funnel"]["Create an account opened"] += int(n)
+            if event == "sign_up_left":
+                days[day]["stops"][view.removeprefix("signup-")] += int(n)
+    cohort(days, work)
+    total = {dimension: Counter() for dimension in DIMENSIONS}
+    for day in days.values():
+        for dimension in DIMENSIONS:
+            total[dimension].update(day[dimension])
+    return {"days": days, "total": total}
+
+
+def show(data):
+    days = {**data["days"], "total": data["total"]}
+    for dimension in ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "coverage"):
+        print(f"\n{dimension} (UTC):")
+        for date, counts in days.items():
+            values = ", ".join(f"{label} {n}" for label, n in sorted(counts[dimension].items()))
+            print(f"  {date}  {values or 'none'}")
+    labels = ("front page seen", "Create an account opened", *STAGES)
+    print("\nFunnel by UTC day (visitors and actions above sign-up accepted, identity cohorts thereafter)")
+    print(f"{'stage':<27}  {'measure':<12} " + " ".join(f"{day:>10}" for day in days))
+    for i, label in enumerate(labels):
+        print(f"{label:<27}  {'reached':<12} " + " ".join(f"{day['funnel'][label]:>10}" for day in days.values()))
+        if i < 2:
+            following = labels[i + 1]
+            print(f"{'':27}  {'gap to next':<12} " + " ".join(
+                f"{day['funnel'][label] - day['funnel'][following]:>10}" for day in days.values()))
+        elif label in STAGES[:-1]:
+            print(f"{'':27}  {'stopped':<12} " + " ".join(f"{day['stops'][label]:>10}" for day in days.values()))
+    for step in ("email", "code", "authenticator"):
+        print(f"{step:<27}  {'left form':<12} " + " ".join(f"{day['stops'][step]:>10}" for day in days.values()))
+    print("Distinct totals sum UTC days. A counter restart within a day can count returning visitors again.")
+
+
+def keep_day(path, day, line):
+    payload = json.loads(line)
+    if payload.get("day") != day or any(not isinstance(payload.get(key), dict) for key in DIMENSIONS):
+        raise ValueError("the host did not give the requested daily report")
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+") as record:
+        fcntl.flock(record, fcntl.LOCK_EX)
+        record.seek(0)
+        if not any(json.loads(saved).get("day") == day for saved in record):
+            record.write(line.rstrip("\n") + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    server = commands.add_parser("serve")
+    server.add_argument("--socket", type=Path, default=ACCESS.with_name("visitors.sock"))
+    server.add_argument("--database", type=Path, default=DATABASE)
+    run = commands.add_parser("report")
+    run.add_argument("start", type=int)
+    run.add_argument("end", type=int)
+    run.add_argument("work", type=Path)
+    run.add_argument("--day")
+    run.add_argument("--database", type=Path, default=DATABASE)
+    run.add_argument("--access", type=Path, default=ACCESS)
+    fives = commands.add_parser("front-fives")
+    fives.add_argument("hours", type=int)
+    fives.add_argument("--access", type=Path, default=ACCESS)
+    keep = commands.add_parser("keep-day")
+    keep.add_argument("record", type=Path)
+    keep.add_argument("day")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command == "serve":
+            serve(args.socket, args.database)
+        elif args.command == "front-fives":
+            now = int(time.time())
+            print(front_fives(args.access, now - args.hours * HOUR, now + 1))
+        elif args.command == "keep-day":
+            keep_day(args.record, args.day, sys.stdin.readline())
+        else:
+            data = report(args.database, args.access, args.work, args.start, args.end)
+            if args.day:
+                print(json.dumps({"day": args.day, **data["days"][args.day]}, sort_keys=True))
+            else:
+                show(data)
+    except (OSError, ValueError, sqlite3.Error, KeyError):
+        sys.exit("visitor counter: the requested data or local service is unavailable")
+
+
+if __name__ == "__main__":
+    main()

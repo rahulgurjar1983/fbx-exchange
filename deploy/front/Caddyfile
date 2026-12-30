@@ -19,6 +19,18 @@
 		}
 	}
 	handle_errors {
+		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*')
+		handle @counter_down {
+			log_append counter_unavailable true
+			request_header -If-Match
+			request_header -If-None-Match
+			request_header -If-Modified-Since
+			request_header -If-Unmodified-Since
+			request_header -Range
+			file_server {
+				status 200
+			}
+		}
 		@lost path /v1/* /auth /auth/*
 		handle @lost {
 			header Content-Type application/json

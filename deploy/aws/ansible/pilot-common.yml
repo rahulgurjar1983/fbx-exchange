@@ -6,7 +6,7 @@
 
 - name: Packages
   ansible.builtin.apt:
-    name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3, iproute2]
+    name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3, iproute2, logrotate]
     state: present
 
 - name: Services present
