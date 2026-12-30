@@ -64,7 +64,8 @@ rule 31. No option token or per-book faucet is needed.
 ## 2. Product and listing
 
 1. **Contract.** European BTC call or put, cash-settled in USDT. The call is plain: no cap, no
-   maximum payout. One contract is 0.001 BTC (100,000 satoshis). Quote premium in USDT per
+   maximum payout. Format 3 carries uncapped amounts as decimal strings, so the wire adds no
+   payout cap or fixing limit. One contract is 0.001 BTC (100,000 satoshis). Quote premium in USDT per
    contract, one contract per lot and 0.01 USDT per premium tick (10,000 micro-USDT). Strikes and
    the index are in USDT per BTC. Use checked integers for amounts. With `S` and `K` in cents per
    BTC, one contract pays `10 × max(0, S − K)` micro-USDT for a call and `10 × max(0, K − S)` for a
@@ -204,10 +205,21 @@ rule 31. No option token or per-book faucet is needed.
 13. **Covered by BTC.** The short locks `100,000` satoshis per contract from its BTC balance. At
     expiry the exchange converts the part owed at the fixing, with a settlement house that holds
     test USDT. For each short call lot with payout `x` micro-USDT and fixing `S` cents per BTC:
-    `sats = ceil(x × 10,000 / S)`. The short gives up `sats` satoshis to the house and the house
-    pays the long exactly `x` micro-USDT, in the same settlement transaction. Rounding up favours
-    the long and costs the short less than one satoshi per lot. The BTC left over, `100,000 − sats`,
-    is released. The cover never falls short: `x = 10 × (S−K) < 10 × S`, so `sats < 100,000`.
+    1. Round up the total BTC owed once per lot in the holder's favour, `total_sats =
+       ceil(x × 10,000 / S)`. The cover suffices because the unrounded result is at most
+       `100,000` and the cover is a whole number of satoshis. Release `100,000 − total_sats`.
+    2. Take the cash leg first in whole micro-USDT, up to `x` and the available house float. For
+       a full cash payment the house takes `total_sats`. For a partial cash payment, round that
+       payment's BTC equivalent down to whole satoshis for the house. The long receives the
+       remaining satoshis, `total_sats − house_sats`, in kind. The two BTC transfers spend exactly
+       `total_sats` and commit with the cash payment.
+    3. Golden vector for a split. Strike 100,000 and fixing 20,000,000,000 USDT/BTC owe
+       19,999,900 USDT or 99,999.5 satoshis. With 9,850 USDT float, the cash and unpaid amounts
+       have exact equivalents of 49.25 and 99,950.25 satoshis. Rounding both up would spend
+       100,001 satoshis. The settlement pays 9,850 USDT and 99,951 satoshis to the long, gives
+       49 satoshis to the house, and releases zero. Reproduce the split with
+       `python3 -I -c 's=2_000_000_000_000;x=10*(s-10_000_000);f=9_850_000_000;t=-(-x*10_000//s);h=f*10_000//s;print(x,f,t,h,t-h,100_000-t,-(-f*10_000//s)-(-(x-f)*10_000//s))'`.
+
     Worked example. Strike 100,000, fixing 140,000, so `K = 10,000,000` and `S = 14,000,000`
     cents. `x = 10 × 4,000,000 = 40,000,000` micro-USDT (40 USDT). `sats = ceil(40,000,000 ×
     10,000 / 14,000,000) = ceil(28,571.43) = 28,572`; the house takes 28,572 satoshis, worth
@@ -215,10 +227,9 @@ rule 31. No option token or per-book faucet is needed.
     Float rule. The house is funded with test USDT by the operator. Admission of a covered
     short is refused with `house_float` unless the house float is at least the total covered
     contracts of the series (with this order) times `0.001 × 3 × index`. A fixing above three
-    times the listing index in one day is not expected. If the float still runs short, the long
-    receives the USDT the float holds, and the remainder as satoshis from the short's cover at the
-    same fixing: `ceil(remaining × 10,000 / S)`. Every long is paid in full in value and nothing
-    waits. The house keeps no risk beyond test money; the real-money gate (rule 35) forbids it.
+    times the listing index in one day is not expected. If the float still runs short, apply the
+    cash and in-kind split above. Every long is paid in full in value and nothing waits. The
+    house keeps no risk beyond test money. The real-money gate (rule 35) forbids it.
 14. **Legging.** A short call or put is accepted when the account holds, unpledged, at least `n`
     long lots of another series of the same expiry and right, named as the cover. The order
     pledges those lots. A pledged long cannot be sold, closed or transferred apart from its short;
@@ -607,18 +618,23 @@ extraction with `check/outcome_commit.sh 190` as the spot baseline for the write
 Format 3 keeps the format-2 spot and custody shapes. Its `format_upgrade` names a format-2
 parent and starts a new generation with inherited terms. The format-3 kinds use typed series
 IDs and the record envelope versions their shapes. Shared observations and fixing use a UTC
-instant instead of a series ID. Series terms, schedule, covers, lots, fixing and settlement use
-named integer units. Pin the wire shapes and the option book's seal preimage in golden vectors.
+instant instead of a series ID. Option prices, balances, premiums, fees, covers, quantities
+and settlement amounts use canonical decimal strings in named units, with the same unsigned
+wide integer representation used for custody amounts. Exact bid and ask observations keep
+their decimal fractions. Record references, versions, phases, masks and ladder steps keep
+their integer representation. Decimal strings carry the full amount without the JSON
+safe-integer ceiling. The call payout has no cap of any kind. Pin the wire shapes and the
+option book's seal preimage in golden vectors.
 Use the same sorted JSON record envelope and the existing fixed-width book field in seal
 commitments. The format-3 snapshot record names encoding 6. The writer's encoding-6 state
 and replay of option economics arrive with S1, when there is option state to restore.
 
 The existing exchange starts from its latest usable snapshot and replays the tail. The
-additive migration prepares a separate format-3 append function. It leaves the existing
-function and its grants in place. The exchange keeps its format-2 journal and the snapshot
-encoding selected by its existing settings, so the previous release can resume on the
-migrated schema. S1 must raise the schema floor beyond this release and authorize the new
-append function before a faucet-only opt-in can write the format-3 generation record.
+additive migration prepares a private format-3 append function that checks decimal amounts.
+The exchange keeps its format-2 journal and the snapshot encoding selected by its existing
+settings, so the previous release can resume on the migrated schema. S1 must raise the schema
+floor beyond this release and authorize the new append function before a faucet-only opt-in
+can write the format-3 generation record.
 
 The format and compatibility fixtures run with
 `cargo +1.96.0 test --locked -p fbx-journal -p fbx-io -p fbx-server -p fbx-verifier`
@@ -629,9 +645,10 @@ two signed test faucet seeds so the same order and account checks run in both di
 It checks for format drift and measures availability against the existing start bound.
 The large-journal check is
 `cargo +1.96.0 test --locked -p fbx-api --test http read_journal::`.
-The format review consulted the [Serde enum representations](https://serde.rs/enum-representations.html)
-and [PostgreSQL 17 function permissions](https://www.postgresql.org/docs/17/sql-createfunction.html)
-for the tagged bodies and additive append entry point. The fixture uses
+The format review consulted [RFC 8259 section 6](https://www.rfc-editor.org/rfc/rfc8259#section-6),
+[Serde field attributes](https://serde.rs/field-attrs.html) and
+[PostgreSQL 17 function permissions](https://www.postgresql.org/docs/17/sql-createfunction.html)
+for the decimal strings, tagged bodies and additive append entry point. The fixture uses
 [OpenSSL pkeyutl](https://docs.openssl.org/3.0/man1/openssl-pkeyutl/) for standard Ed25519 signing.
 
 ## 9. Before real money and later margin
