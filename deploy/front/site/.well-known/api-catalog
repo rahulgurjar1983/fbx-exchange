@@ -1,0 +1,27 @@
+{
+  "linkset": [
+    {
+      "anchor": "https://pilot.fbatchex.com/v1/",
+      "service-desc": [
+        {
+          "href": "https://pilot.fbatchex.com/openapi.json",
+          "type": "application/openapi+json"
+        }
+      ],
+      "service-doc": [
+        {
+          "href": "https://pilot.fbatchex.com/docs/",
+          "type": "text/html"
+        },
+        {
+          "href": "https://pilot.fbatchex.com/agents/",
+          "type": "text/html"
+        },
+        {
+          "href": "https://pilot.fbatchex.com/llms-full.txt",
+          "type": "text/plain"
+        }
+      ]
+    }
+  ]
+}

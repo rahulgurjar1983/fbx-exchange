@@ -2,6 +2,8 @@
 
 > FbatchEx is a pilot exchange for BTC/USDT that uses test money only. It collects orders and clears them together in batches, half a second apart, and everyone who trades in a batch trades at one price. This is not real money, and there are no prizes and no returns.
 
+Agent page: `/agents/`. Full guide, zero-human path first: `/llms-full.txt`. API catalog: `/.well-known/api-catalog`.
+
 Base URL: `https://pilot.fbatchex.com`. The API is JSON over HTTPS under `/v1`. The OpenAPI file below is the source of truth for routes, fields and refusal codes, and a check compares it with the exchange's code on every change.
 
 The FbatchEx source code is licensed under the Apache License 2.0 (`Apache-2.0`).

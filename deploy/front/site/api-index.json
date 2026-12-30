@@ -10,7 +10,10 @@
     "market": "/market/",
     "leaderboard": "/leaderboard/",
     "challenge": "/challenge/",
-    "mcp": "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"
+    "mcp": "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp",
+    "agents": "/agents/",
+    "llms_full": "/llms-full.txt",
+    "api_catalog": "/.well-known/api-catalog"
   },
   "mcp_start": "uvx fbatchex-mcp",
   "groups": [
@@ -83,5 +86,6 @@
         "/v1/withdrawals/{id}"
       ]
     }
-  ]
+  ],
+  "guest_start": "POST /v1/guest (no body) returns a funded trade key id and secret"
 }
