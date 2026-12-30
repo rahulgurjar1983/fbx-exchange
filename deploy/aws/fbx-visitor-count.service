@@ -3,8 +3,8 @@ Description=FBX pilot visitor counter
 Before=fbx-pilot.service
 
 [Service]
-User=65532
-Group=65532
+User=fbx-front
+Group=fbx-front
 UMask=0077
 ExecStart=/usr/bin/python3 -I /opt/fbx/deploy/pilot-visitors.py serve
 Restart=on-failure
