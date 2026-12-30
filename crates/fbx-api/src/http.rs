@@ -4975,21 +4975,11 @@ impl Command {
                 drop(reply);
                 return;
             }
-            Self::PendingDepositAnswers { reply } => {
-                drop(reply);
-                return;
-            }
-            Self::AddressRequests { reply, .. } => {
-                drop(reply);
-                return;
-            }
-            Self::JournalHead { reply } => {
-                drop(reply);
-                return;
-            }
+            Self::PendingDepositAnswers { reply } => return drop(reply),
+            Self::AddressRequests { reply, .. } => return drop(reply),
+            Self::JournalHead { reply } => return drop(reply),
             Self::ConfigurePrimary { reply } | Self::ConfigureBackup { reply, .. } => {
-                drop(reply);
-                return;
+                return drop(reply);
             }
             Self::VerifiedRun { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
@@ -6761,8 +6751,9 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
         Request::Place(place) => place.account,
         Request::Cancel { account, .. }
         | Request::Modify { account, .. }
-        | Request::CancelAll(account) => account,
-        Request::OpenAccount(account) | Request::Faucet(account, _) => account,
+        | Request::CancelAll(account)
+        | Request::OpenAccount(account)
+        | Request::Faucet(account, _) => account,
     };
     let guest = match st.guest_trade(account).await {
         Ok(guest) => guest,

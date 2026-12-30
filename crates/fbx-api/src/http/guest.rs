@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -680,7 +679,7 @@ async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<R
         .bounded(
             STORE,
             st.keys
-                .create_guest(ip, hashed.as_ref().map(|value| value.as_slice())),
+                .create_guest(ip, hashed.as_ref().map(<[u8; 32]>::as_slice)),
         )
         .await?
         .ok_or_else(|| {
