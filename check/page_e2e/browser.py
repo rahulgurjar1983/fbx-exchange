@@ -860,10 +860,11 @@ def challenge_warming_journey(run, name):
         page.route("**/v1/leaderboard?period=week*", warming)
         page.goto(path)
         scope = page.locator("#front-challenge" if path == "/" else "#challenge-page")
-        expect(scope).to_contain_text("Scores are still catching up after a restart")
+        status = scope if path == "/" else page.locator("#challenge-status")
+        expect(status).to_contain_text("Scores are still catching up after a restart")
         expect(scope).to_contain_text("house-bot")
         expect(scope).to_contain_text(name)
-        expect(scope).not_to_contain_text("Scores are loading")
+        expect(status).not_to_contain_text("Scores are loading")
         run.close(ctx)
     passed("the challenge shows the scores it holds, with a catching-up line, while the board is warming")
 
