@@ -25130,7 +25130,10 @@ async fn guest_refused_by_the_network_faucet_quota_offers_sign_up() {
         .await
         .expect("the network has reached its daily faucet limit");
     let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
-    assert_eq!((status, answer["code"].as_str()), (429, Some("faucet_rate")));
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (429, Some("faucet_rate"))
+    );
     assert_eq!(answer["signup"].as_str(), Some("/#signup"), "{answer}");
 }
 
