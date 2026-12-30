@@ -25117,6 +25117,24 @@ async fn guest_creation_counts_browser_and_machine_requests_against_one_network(
 }
 
 #[tokio::test]
+async fn guest_refused_by_the_network_faucet_quota_offers_sign_up() {
+    let s = server().await;
+    let admin = connect(&s.parts.identity_admin).await;
+    let limit = i32::try_from(fbx_budget::FAUCET_PER_UNIT).expect("faucet limit fits the database");
+    admin
+        .execute(
+            "INSERT INTO competition_faucet (day, kind, subject, n) \
+             VALUES ((now() AT TIME ZONE 'UTC')::date, 'network', '127.0.0.1', $1)",
+            &[&limit],
+        )
+        .await
+        .expect("the network has reached its daily faucet limit");
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("faucet_rate")));
+    assert_eq!(answer["signup"].as_str(), Some("/#signup"), "{answer}");
+}
+
+#[tokio::test]
 async fn guest_order_capacity_is_lower_and_close_cancels_its_resting_orders() {
     let s = server().await;
     let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
