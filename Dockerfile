@@ -5,6 +5,7 @@ RUN apt-snapshot cmake clang
 WORKDIR /src
 COPY --chmod=u=rwX,go=rX Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY --chmod=u=rwX,go=rX crates crates
+COPY deploy/front/site/openapi.json deploy/front/site/openapi.json
 COPY --chmod=755 check/production_binary.sh /usr/local/bin/production-binary
 RUN cargo build --release --locked -p fbx-api --bin fbx-exchange && production-binary target/release/fbx-exchange
 

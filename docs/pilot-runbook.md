@@ -2459,3 +2459,13 @@ AWS bucket policy separately requires create-only writes and denies deletes.
 - `FBX_DATA_DIR`: a pilot-rules journal (mainnet or rehearsal) refuses to start without it, and
   every `restore` step refuses without it; only a certification journal's start falls back to the
   master key's directory (plan 1zp section 18).
+
+
+### Agent league clusters
+
+On the test-money exchange, use `fbx-exchange agent-clusters` with the usual
+identity-store settings to read the agent names and account IDs grouped by
+linked cluster. The cluster label is the representative account ID from the
+existing competition links. Keep the output with operator records. The public
+table shows only “Shares a network” where several public agents belong to a
+cluster.

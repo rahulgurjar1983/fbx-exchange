@@ -82,26 +82,48 @@ impl Keys {
         .await?;
         let unit = address_unit(client).to_string();
         let wide = wide_unit(client).map(|ip| ip.to_string());
-        let mut limits = vec![
-            ("day", "", "day", fbx_budget::GUESTS_PER_DAY),
-            (
-                "unit_hour",
-                unit.as_str(),
-                "hour",
-                fbx_budget::GUESTS_PER_UNIT_HOUR,
-            ),
-            (
-                "unit_day",
-                unit.as_str(),
-                "day",
-                fbx_budget::GUESTS_PER_UNIT_DAY,
-            ),
-        ];
+        let api = cookie.is_none();
+        let mut limits = if api {
+            vec![
+                ("api_day", "", "day", fbx_budget::API_GUESTS_PER_DAY),
+                (
+                    "api_unit_day",
+                    unit.as_str(),
+                    "day",
+                    fbx_budget::API_GUESTS_PER_UNIT_DAY,
+                ),
+            ]
+        } else {
+            vec![
+                ("day", "", "day", fbx_budget::GUESTS_PER_DAY),
+                (
+                    "unit_hour",
+                    unit.as_str(),
+                    "hour",
+                    fbx_budget::GUESTS_PER_UNIT_HOUR,
+                ),
+                (
+                    "unit_day",
+                    unit.as_str(),
+                    "day",
+                    fbx_budget::GUESTS_PER_UNIT_DAY,
+                ),
+            ]
+        };
         if let Some(wide) = wide.as_deref() {
-            limits.extend([
-                ("wide_hour", wide, "hour", fbx_budget::GUESTS_PER_WIDE_HOUR),
-                ("wide_day", wide, "day", fbx_budget::GUESTS_PER_WIDE_DAY),
-            ]);
+            if api {
+                limits.push((
+                    "api_wide_day",
+                    wide,
+                    "day",
+                    fbx_budget::API_GUESTS_PER_WIDE_DAY,
+                ));
+            } else {
+                limits.extend([
+                    ("wide_hour", wide, "hour", fbx_budget::GUESTS_PER_WIDE_HOUR),
+                    ("wide_day", wide, "day", fbx_budget::GUESTS_PER_WIDE_DAY),
+                ]);
+            }
         }
         for (kind, subject, window, ceiling) in limits {
             let taken = tx
@@ -139,6 +161,13 @@ impl Keys {
             &[&account.as_slice(), &cookie],
         )
         .await?;
+        if api {
+            tx.execute(
+                "INSERT INTO api_guest (account) VALUES ($1)",
+                &[&account.as_slice()],
+            )
+            .await?;
+        }
         tx.execute(
             "INSERT INTO competition_network (identity, network) VALUES ($1, $2::text::inet)",
             &[&identity, &unit],
@@ -698,11 +727,26 @@ async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<R
         )
         .await?
         .ok_or_else(|| {
-            ApiError::new(
+            let error = ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "guest_rate",
-                "too many new guests from this network or exchange; try again later",
-            )
+                if token.is_none() {
+                    "too many API guests today; retry at midnight UTC or use the sign-up route"
+                } else {
+                    "too many new guests from this network or exchange; try again later"
+                },
+            );
+            if token.is_none() {
+                let tomorrow = time::OffsetDateTime::now_utc().date().next_day();
+                error
+                    .with(
+                        "retry_at",
+                        json!(tomorrow.map(|day| format!("{day}T00:00:00Z"))),
+                    )
+                    .with("signup", json!("/#signup"))
+            } else {
+                error
+            }
         })?;
     let opening = std::sync::atomic::AtomicBool::new(false);
     let wait = st
@@ -711,13 +755,15 @@ async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<R
         .as_ref()
         .map_or(ANSWER_WAIT, |sessions| sessions.open_wait);
     let account = st.account_of(&identity, &opening, wait).await?;
-    let paid = claim_faucet(st, account, ip).await.map_err(|error| {
-        if error.code == "faucet_rate" {
-            error.with("signup", json!("/#signup"))
-        } else {
-            error
-        }
-    })?;
+    let paid = claim_faucet(st, account, ip, token.is_none())
+        .await
+        .map_err(|error| {
+            if error.code == "faucet_rate" {
+                error.with("signup", json!("/#signup"))
+            } else {
+                error
+            }
+        })?;
     if !paid.status().is_success() {
         return Ok(paid);
     }
