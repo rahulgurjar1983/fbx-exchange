@@ -23,9 +23,11 @@ position. The format-1 and format-2 append function takes its kind list from `re
 
 Format 3 adds the option kinds of plan 1zzk. An option book name such as
 `btc-20270108-0800-100000-c` names its expiry, whole-USDT strike and right. A format-3
-`format_upgrade` names its format-2 parent and inherits the parent's terms. Format-3
-`snapshot` records name encoding 6. `tests/record_lines_format3.json` pins the record lines,
-hashes and an option book's seal preimage.
+`format_upgrade` names its format-2 parent and inherits the parent's terms. Option amounts,
+prices in named units and contract quantities use canonical unsigned decimal strings, like
+custody amounts. Exact source quotes keep their decimal fractions. Format-3 `snapshot`
+records name encoding 6. `tests/record_lines_format3.json` pins the record lines, hashes
+and an option book's seal preimage.
 
 A segment is consecutive records of one generation, one line each, then a trailer line
 `{"segment":{"end_hash":…,"first":…,"gen":…,"last":…}}`, each ending in a line break. Its key
