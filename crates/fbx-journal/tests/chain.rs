@@ -121,7 +121,7 @@ fn the_writer_builds_the_published_lines() {
 }
 
 #[test]
-fn the_record_format_is_read_first_and_must_be_1_or_2() {
+fn the_record_format_is_read_first_and_must_be_1_2_or_3() {
     let l = &lines()[2].line;
     assert!(
         l.contains(",\"fmt\":1,"),
@@ -136,7 +136,7 @@ fn the_record_format_is_read_first_and_must_be_1_or_2() {
         (l.replacen("\"fmt\":1", "\"fmt\":\"1\"", 1), "\"1\""),
         (l.replacen("\"fmt\":1", "\"fmt\":true", 1), "true"),
         (l.replacen("\"fmt\":1", "\"fmt\":null", 1), "null"),
-        (l.replacen("\"fmt\":1", "\"fmt\":3", 1), "3"),
+        (l.replacen("\"fmt\":1", "\"fmt\":4", 1), "4"),
         (l.replacen("\"fmt\":1", "\"fmt\":2.0", 1), "2.0"),
     ];
     for (line, value) in cases {
@@ -146,18 +146,22 @@ fn the_record_format_is_read_first_and_must_be_1_or_2() {
             "{value}: {err}"
         );
     }
-    let later = l.replacen("\"fmt\":1", "\"fmt\":3", 1).replacen(
+    let later = l.replacen("\"fmt\":1", "\"fmt\":4", 1).replacen(
         "\"kind\":\"clock_sample\"",
         "\"kind\":\"planned_upgrade\"",
         1,
     );
     let err = Record::parse_line(&later)
-        .expect_err("a format-3 kind")
+        .expect_err("a format-4 kind")
         .to_string();
     assert!(
-        err.starts_with("record format") && err.contains('3'),
+        err.starts_with("record format") && err.contains('4'),
         "{err}"
     );
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("record_lines_format3.json")).expect("format-3 fixture");
+    Record::parse_line(fixture["lines"][2]["line"].as_str().expect("upgrade"))
+        .expect("format 3 is recognized");
 }
 
 #[test]

@@ -1076,3 +1076,42 @@ async fn the_verifier_walks_a_journal_holding_the_switch() {
         "the checkpoint carries the encoding the chain held"
     );
 }
+
+#[tokio::test]
+async fn the_verifier_walks_from_format_2_into_format_3_and_resumes() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format3.json"
+    ))
+    .expect("format-3 fixture");
+    let lines: Vec<_> = fixture["lines"]
+        .as_array()
+        .expect("fixture lines")
+        .iter()
+        .map(|row| row["line"].as_str().expect("line").to_owned())
+        .collect();
+    let records: Vec<_> = lines
+        .iter()
+        .map(|line| Record::parse_line(line).expect("a readable journal line"))
+        .collect();
+    let mut w = world().await;
+    w.append_and_define(&records[..2], &[(1, 2)]).await;
+    w.upload(&records, 1, 2).await;
+    w.append_format_3_fixture(&lines[2..]).await;
+    let last = head(&records);
+    w.define(3, 8).await;
+    w.define(9, last.position.seq()).await;
+    w.upload(&records, 3, 8).await;
+    w.upload(&records, 9, last.position.seq()).await;
+    let dir = tempfile::tempdir().expect("checkpoint directory");
+    let verifier = w.storage.verifier(config());
+    let source = Source::new(&w.db);
+    let at = records.last().expect("last record").time;
+    for advanced in [true, false] {
+        let pass = verifier
+            .pass(&source, &path(&dir), Some(at))
+            .await
+            .expect("verify");
+        assert_eq!(pass.verdict, Verdict::Complete { advanced });
+        assert_eq!(pass.run.expect("verified head").hash, last.hash);
+    }
+}

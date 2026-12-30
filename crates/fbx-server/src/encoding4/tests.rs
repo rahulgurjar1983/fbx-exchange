@@ -2916,3 +2916,37 @@ fn checking_a_long_retry_history_reads_each_entry_a_bounded_number_of_times() {
         "the checks read {visits} entries for {entries} attempts, broadcasts, resolutions and proof entries"
     );
 }
+
+#[tokio::test]
+async fn format_2_replay_keeps_the_published_hash_and_writer_refuses_format_3() {
+    let records = mainnet_records();
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("format 2 replays");
+    let bytes = snapshot(
+        &state(chain.head(), &book).expect("state at the cut"),
+        FORMAT,
+    )
+    .expect("encode state");
+    assert_eq!(
+        hex(&crate::snapshot::digest(&bytes)),
+        "7a0eb50deecc42bae19130068c20e3c135483af6d1bedd34a2c9859aaa9e8d2c",
+    );
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_format3.json"
+    ))
+    .expect("format-3 fixture");
+    let records: Vec<_> = fixture["lines"]
+        .as_array()
+        .expect("fixture lines")
+        .iter()
+        .take(3)
+        .map(|row| Record::parse_line(row["line"].as_str().expect("line")).expect("readable"))
+        .collect();
+    let refused = replay(&records, &mut Free)
+        .await
+        .err()
+        .expect("writer refuses");
+    assert!(refused.to_string().contains("record format 3"), "{refused}");
+}

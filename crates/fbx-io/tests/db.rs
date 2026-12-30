@@ -4796,3 +4796,112 @@ async fn a_definition_whose_deadline_passes_while_its_rows_are_fetched_starts_no
         trace.rebuild_steps()
     );
 }
+
+mod prior_journal_migrations {
+    refinery::embed_migrations!("migrations");
+}
+
+fn format_3_lines() -> Vec<String> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format3.json"
+    ))
+    .expect("format-3 fixture");
+    fixture["lines"]
+        .as_array()
+        .expect("fixture lines")
+        .iter()
+        .map(|row| row["line"].as_str().expect("line").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn format_3_migration_allows_rollback_while_format_2_is_active() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let runner = prior_journal_migrations::migrations::runner();
+    let known = runner.get_migrations();
+    let previous = &known[..known.partition_point(|migration| migration.version() <= 24)];
+    let schema = fbx_io::schema_against(&admin, previous)
+        .await
+        .expect("the previous release can use the upgraded schema");
+    assert_eq!(schema.database, Some(25));
+    assert_eq!(schema.release, 24);
+    let mut writer = writer(&db, "a", MAX_LEASE).await;
+    let records: Vec<_> = format_3_lines()[..2]
+        .iter()
+        .map(|line| Record::parse_line(line).expect("format-2 fixture"))
+        .collect();
+    writer
+        .append(&records)
+        .await
+        .expect("format 2 still appends");
+    assert_eq!(journal_lines(&admin).await, format_3_lines()[..2]);
+    assert!(
+        !admin
+            .query_one(
+                "SELECT has_function_privilege($1, 'public.fbx_append_format_3(bigint,text[])', 'EXECUTE')",
+                &[&db.role],
+            )
+            .await
+            .expect("append privilege")
+            .get::<_, bool>(0)
+    );
+    admin
+        .batch_execute(
+            "CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
+             INSERT INTO public.schema_floor (release) VALUES (26)",
+        )
+        .await
+        .expect("a fixture crossing the future reader floor");
+    let refused = fbx_io::schema_against(&admin, previous)
+        .await
+        .expect_err("the previous release must stop at the floor");
+    assert!(refused.contains("schema floor is V26"), "{refused}");
+}
+
+#[tokio::test]
+async fn format_3_append_checks_the_floor_scope_and_tail() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let mut writer = writer(&db, "a", MAX_LEASE).await;
+    let lines = format_3_lines();
+    let records: Vec<_> = lines[..2]
+        .iter()
+        .map(|line| Record::parse_line(line).expect("format-2 fixture"))
+        .collect();
+    writer.append(&records).await.expect("format-2 launch");
+    let append = "SELECT public.fbx_append_format_3($1, $2)";
+    let epoch = writer.epoch();
+    let refused = admin
+        .execute(append, &[&epoch, &&lines[2..3]])
+        .await
+        .expect_err("format 3 needs the reader floor");
+    assert_eq!(append_error(&refused).0, "FB003");
+    admin
+        .batch_execute(
+            "CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
+             INSERT INTO public.schema_floor (release) VALUES (26)",
+        )
+        .await
+        .expect("the future reader floor");
+    for bad in [
+        lines[3].replace("btc-20270108-0800-100000-c", "BTC-USDT"),
+        lines[3].replace("2027-01-08T08:00:00.000000Z", "2027-01-08T08:00Z"),
+        lines[3].replace("\"fmt\":3", "\"fmt\":2"),
+    ] {
+        let broken = [lines[2].clone(), bad];
+        let refused = admin
+            .execute(append, &[&epoch, &&broken[..]])
+            .await
+            .expect_err("bad record");
+        assert_eq!(append_error(&refused).0, "FB003");
+        assert_eq!(journal_lines(&admin).await, lines[..2]);
+    }
+    admin
+        .execute(append, &[&epoch, &&lines[2..]])
+        .await
+        .expect("append every format-3 fixture");
+    let read = writer.records_page(0, lines.len()).await.expect("read");
+    assert_eq!(read.len(), lines.len());
+    assert_eq!(journal_lines(&admin).await, lines);
+}

@@ -136,11 +136,11 @@ fn the_writer_builds_the_upgrade_and_the_format_2_launch_as_published() {
 }
 
 #[test]
-fn a_record_format_other_than_1_or_2_is_refused_by_name_before_its_body() {
+fn a_record_format_other_than_1_2_or_3_is_refused_by_name_before_its_body() {
     let j = journals();
     let upgrade = &j[0][2].line;
     for (from, to) in [
-        (r#""fmt":2"#, r#""fmt":3"#),
+        (r#""fmt":2"#, r#""fmt":4"#),
         (r#""fmt":2"#, r#""fmt":"2""#),
         (r#""fmt":2"#, r#""fmt":2.0"#),
     ] {
@@ -151,9 +151,13 @@ fn a_record_format_other_than_1_or_2_is_refused_by_name_before_its_body() {
     let unknown_body = j[0][2]
         .line
         .replacen(r#""kind":"format_upgrade""#, r#""kind":"halt""#, 1);
-    let err = Record::parse_line(&unknown_body.replacen(r#""fmt":2"#, r#""fmt":3"#, 1))
+    let err = Record::parse_line(&unknown_body.replacen(r#""fmt":2"#, r#""fmt":4"#, 1))
         .expect_err("refused");
     assert!(err.to_string().contains("record format"), "{err}");
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("record_lines_format3.json")).expect("format-3 fixture");
+    Record::parse_line(fixture["lines"][2]["line"].as_str().expect("upgrade"))
+        .expect("format 3 is recognized");
 }
 
 fn planted(line: &str, change: impl FnOnce(&mut Value)) -> String {
