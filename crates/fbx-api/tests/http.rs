@@ -1055,6 +1055,7 @@ async fn markets_say_whether_sign_up_is_open_or_by_invitation() {
     for body in [&mut invited, &mut open] {
         let fields = body.as_object_mut().expect("an object");
         fields.remove("sign_up");
+        fields.remove("server_time").expect("a server time");
         fields.remove("watermark").expect("a watermark");
     }
     assert_eq!(invited, open, "the setting changes nothing else");
@@ -1893,7 +1894,13 @@ async fn assert_market_read_blocks(
 async fn the_trades_read_skips_empty_batches_between_clears() {
     let (_db, client) = sparse_trade_journal().await;
     let query = market_read_sql("TRADES_SQL");
-    assert_market_read_blocks(&client, "two trades", &query, &[&40_006_i64, &2_i64]).await;
+    assert_market_read_blocks(
+        &client,
+        "two trades",
+        &query,
+        &[&40_006_i64, &2_i64, &None::<&str>],
+    )
+    .await;
     for (upper, fetch, expected) in [
         (40_008_i64, 1_i64, vec![40_006_i64]),
         (40_006, 2, vec![40_006, 2]),
@@ -1901,7 +1908,7 @@ async fn the_trades_read_skips_empty_batches_between_clears() {
         (1, 2, vec![]),
     ] {
         let outcomes: Vec<i64> = client
-            .query(&query, &[&upper, &fetch])
+            .query(&query, &[&upper, &fetch, &None::<&str>])
             .await
             .expect("read the trade page")
             .iter()
@@ -23665,11 +23672,50 @@ async fn aligned_band_traders(
     format: RecordFormat,
 ) -> Vec<Key> {
     let keys = band_traders(s, clock, format).await;
+    align_to_a_seal(s, clock, feed).await;
+    keys
+}
+
+async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed) {
+    archived_to_the_head(s, clock).await;
     let admin = connect(&s.parts.journal_admin).await;
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
     until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
-    keys
+}
+
+#[tokio::test]
+async fn aligning_the_clock_to_a_seal_leaves_no_record_unacknowledged_across_the_jump() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let every = micros_of(MINUTE_SEALS);
+    let now = clock.now_utc().get();
+    clock.advance(Duration::from_micros(every + 1_000_000 - now % every));
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    let arrived = s.parts.cut.arrived();
+    s.parts.cut.hold(true);
+    clock.advance(fbx_budget::SAMPLE_EVERY);
+    until("a clock sample waits for the archive", || async {
+        let head = journal_head(&s).await.seq();
+        (public_watermark(&s).await < Some(head)).then_some((200, Value::Null))
+    })
+    .await;
+    let before_jump = clock.now_utc().get();
+    let released = async {
+        until("the sample's upload waits at the cut", || async {
+            (s.parts.cut.arrived() > arrived).then_some((200, Value::Null))
+        })
+        .await;
+        let moved = clock.now_utc().get() - before_jump;
+        assert!(
+            moved < micros_of(MINUTE_SEALS) / 2,
+            "the clock jumped {moved} us while the archive lacked a record"
+        );
+        s.parts.cut.hold(false);
+    };
+    tokio::join!(align_to_a_seal(&s, &clock, &feed), released);
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
 }
 
 struct MarketClock {
@@ -23769,6 +23815,17 @@ async fn public_trades_are_clears_newest_first_paged_by_sequence() {
     assert_eq!(v["trades"][1]["price"], json!(10_100_000), "{v}");
     assert!(v["next"].is_null() || v["next"].is_number(), "{v}");
 
+    let (status, ticker) = s.call_unsigned("GET", "/v1/ticker").await;
+    assert_eq!(status, 200, "{ticker}");
+    assert_eq!(ticker["last"]["price"], v["trades"][0]["price"], "{ticker}");
+    assert_eq!(ticker["last"]["time"], v["trades"][0]["time"], "{ticker}");
+    assert_eq!(
+        ticker["day"],
+        json!({"high": 10_200_000, "low": 10_100_000, "volume_lots": "3",
+               "volume_microusdt": "30500000", "batches": 2, "previous_price": null}),
+        "{ticker}"
+    );
+
     let (status, page1) = s.call_unsigned("GET", "/v1/trades?limit=1").await;
     assert_eq!(status, 200, "{page1}");
     assert_eq!(page1["trades"].as_array().map(Vec::len), Some(1), "{page1}");
@@ -23825,6 +23882,10 @@ async fn trades_and_candles_wait_for_public(format: RecordFormat) {
         Some(0),
         "not public yet: {candles}"
     );
+    let (status, ticker) = s.call_unsigned("GET", "/v1/ticker").await;
+    assert_eq!(status, 200, "{ticker}");
+    assert_eq!(ticker["last"], Value::Null, "{ticker}");
+    assert_eq!(ticker["day"]["batches"], json!(0), "{ticker}");
     let (status, book) = s.call_unsigned("GET", "/v1/book?depth=1").await;
     assert_eq!(status, 200, "{book}");
     assert_eq!(book["bids"], json!([]), "not public yet: {book}");
@@ -24455,7 +24516,12 @@ async fn market_reads_share_the_network_limit() {
 #[tokio::test]
 async fn public_market_reads_answer_no_store_without_credentials() {
     let MarketClock { s, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    for target in ["/v1/trades", "/v1/candles?interval=1m", "/v1/book?depth=1"] {
+    for target in [
+        "/v1/trades",
+        "/v1/candles?interval=1m",
+        "/v1/book?depth=1",
+        "/v1/ticker",
+    ] {
         let (status, headers, body) = s
             .http
             .send_with_headers(s.addr, "GET", target, &[], Vec::new())
@@ -24805,4 +24871,339 @@ async fn normalised_mail_and_used_key_ranges_link_accounts_transitively() {
         .call(&first, "GET", "/v1/leaderboard/me", Value::Null)
         .await;
     assert_eq!((status, &own["reason"]), (200, &json!("no_claim")), "{own}");
+}
+
+#[tokio::test]
+async fn a_guest_key_is_funded_once_and_cannot_use_custody() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["usdt_available"], json!("10000.000000"));
+    let (status, claim) = s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!((status, claim["code"].as_str()), (409, Some("faucet_used")));
+    let (status, _) = s.call(&key, "GET", "/v1/deposits", Value::Null).await;
+    assert_eq!(status, 403);
+    let (status, _) = s.call(&key, "DELETE", "/v1/guest", Value::Null).await;
+    assert_eq!(status, 200);
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn guest_browser_creation_and_writes_require_the_visitors_origin_and_csrf() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, _) = s.call_unsigned("POST", "/v1/guest/browser").await;
+    assert_eq!(status, 403);
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            std::slice::from_ref(&origin),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let cookie = headers["set-cookie"].to_str().expect("guest cookie");
+    assert!(cookie.contains("; HttpOnly"));
+    assert!(cookie.contains("; SameSite=Lax"));
+    let (cookie, _) = cookie.split_once(';').expect("cookie attributes");
+    let (status, session, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["guest"], json!(true));
+    let (status, _, _) = s
+        .with_cookie(cookie, "DELETE", "/v1/guest", &[origin], &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+    let csrf = [
+        ("origin", ORIGIN.to_owned()),
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    let (status, issued, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/keys",
+            &csrf,
+            &json!({"scope": "trade", "ranges": []}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, _, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/keys",
+            &csrf,
+            &json!({"scope": "trade", "ranges": []}),
+        )
+        .await;
+    assert_eq!(status, 409);
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, &balance["usdt_available"]),
+        (200, &json!("10000.000000"))
+    );
+    let (status, _, _) = s
+        .with_cookie(cookie, "GET", "/v1/deposits", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn guest_creation_counts_browser_and_machine_requests_against_one_network() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, _) = s
+        .http
+        .send(s.addr, "POST", "/v1/guest/browser", &[origin], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    for _ in 0..2 {
+        let (status, _) = s.call_unsigned("POST", "/v1/guest").await;
+        assert_eq!(status, 200);
+    }
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+}
+
+#[tokio::test]
+async fn guest_order_capacity_is_lower_and_close_cancels_its_resting_orders() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    for client_id in 1..=5 {
+        let (status, placed) = s.call(&key, "POST", "/v1/orders",
+            json!({"client_id": client_id, "side": "buy", "price": 9_500_000, "lots": 1, "tif": "gtc"})).await;
+        if client_id < 5 {
+            assert_eq!((status, placed["reply"].as_str()), (200, Some("accepted")));
+        } else {
+            assert_eq!(
+                (status, placed["code"].as_str()),
+                (409, Some("too_many_open"))
+            );
+        }
+    }
+    let (status, closed) = s.call(&key, "DELETE", "/v1/guest", Value::Null).await;
+    assert_eq!(status, 200);
+    let count = |name: &str| {
+        closed[name]
+            .as_array()
+            .expect("cancelled or queued orders")
+            .len()
+    };
+    assert_eq!(count("cancelled") + count("queued"), 4);
+}
+
+#[tokio::test]
+async fn guest_session_cannot_cancel_another_accounts_order() {
+    let Page {
+        s,
+        cookie: owner,
+        write,
+        ..
+    } = page_server(true).await;
+    let (status, _, _) = s
+        .with_cookie(&owner, "POST", "/v1/faucet", &write, &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    let (status, order, _) = s
+        .with_cookie(
+            &owner,
+            "POST",
+            "/v1/orders",
+            &write,
+            &json!({"client_id": 1, "side": "buy", "price": 9_500_000, "lots": 1, "tif": "gtc"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{order}");
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, headers, _) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            std::slice::from_ref(&origin),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let cookie = headers["set-cookie"]
+        .to_str()
+        .expect("guest cookie")
+        .split(';')
+        .next()
+        .expect("cookie");
+    let (status, session, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    let auth = [
+        origin,
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    let (status, _, _) = s
+        .with_cookie(
+            &format!("{owner}; {cookie}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        status, 409,
+        "an existing account cannot be replaced by a guest"
+    );
+    let target = format!("/v1/orders/{}", order["order"]);
+    let (status, _, _) = s
+        .with_cookie(cookie, "DELETE", &target, &auth, &Value::Null)
+        .await;
+    assert_eq!(status, 409);
+    let (status, orders, _) = s
+        .with_cookie(&owner, "GET", "/v1/orders/open", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(orders["orders"][0]["id"], order["order"]);
+}
+
+#[tokio::test]
+async fn guest_expiry_and_production_refuse_guest_credentials() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    connect(&s.parts.identity_admin)
+        .await
+        .execute("UPDATE guest_account SET activity_at = '-infinity'", &[])
+        .await
+        .expect("make the guest inactive");
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+
+    let production = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            faucet: false,
+            ..config()
+        },
+    )
+    .await;
+    let (status, _) = production.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
+    let s = server().await;
+    let identity = connect(&s.parts.identity_admin).await;
+    identity.execute(
+        "INSERT INTO guest_quota (kind, subject, window_start, n) VALUES +         ('unit_day', '127.0.0.1', date_trunc('day', now() AT TIME ZONE 'UTC'), $1)",
+        &[&fbx_budget::GUESTS_PER_UNIT_DAY],
+    ).await.expect("a network used its daily places");
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    identity.execute(
+        "INSERT INTO guest_quota (kind, subject, window_start, n) VALUES +         ('day', '', date_trunc('day', now() AT TIME ZONE 'UTC'), $1)",
+        &[&fbx_budget::GUESTS_PER_DAY],
+    ).await.expect("the exchange used its daily places");
+    let (status, _) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/guest",
+            &[("x-forwarded-for", "198.51.100.1".to_owned())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 429);
+}
+
+#[tokio::test]
+async fn guest_board_lists_the_guest_and_groups_trades_with_a_linked_tester() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let tester = band_traders(&s, &clock, RecordFormat::One)
+        .await
+        .into_iter()
+        .next()
+        .expect("tester key");
+    let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
+    assert_eq!(status, 200);
+    let guest = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let identity = connect(&s.parts.identity_admin).await;
+    identity.execute(
+        "INSERT INTO competition_key_range (account, network) VALUES ($1, '127.0.0.1') ON CONFLICT DO NOTHING",
+        &[&A.get().to_be_bytes().as_slice()],
+    ).await.expect("record a tester using the guest's network");
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let keys = [tester, guest];
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the cross clears", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let board = leaderboard_at_the_head(&s, &clock).await;
+    assert!(
+        board["ranked"].as_array().is_some_and(Vec::is_empty),
+        "{board}"
+    );
+    assert!(
+        board["unranked"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .any(|row| row["name"] == "guest" && row["reason"] == "guest"),
+        "{board}"
+    );
+    let (status, row) = s
+        .call(&keys[0], "GET", "/v1/leaderboard/me", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(row["fills"], 2, "{row}");
 }

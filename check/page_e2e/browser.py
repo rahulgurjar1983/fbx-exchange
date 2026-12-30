@@ -2740,6 +2740,28 @@ def receipt_of_a_filled_order_by_keyboard(page, opened):
            f"order {order}, {len(lines)} rows, {len(fills)} fill(s), {size(lots)} BTC, {usdt(value)} USDT, fee {usdt(fee)} USDT")
 
 
+def market_my_fills(page):
+    tab = page.context.new_page()
+    try:
+        tab.goto("/market/")
+        fills = tab.request.get("/v1/fills?limit=1000").json()["fills"]
+        if not fills:
+            fail("Market needs the signed-in account's fill from the Trade journey")
+        expect(tab.locator("#mk-status")).to_contain_text("Updated")
+        tab.get_by_text("Candle data", exact=True).click()
+        table = tab.get_by_role("table", name="Candle data")
+        expect(table.get_by_role("cell", name=re.compile(r"\d+ \(\d+\.\d{4} BTC\)")).first).to_be_visible()
+        chart = tab.get_by_role("region", name="Interactive price chart")
+        chart.press("Shift+ArrowLeft")
+        expect(tab.locator("#mk-crosshair")).to_contain_text("Close")
+        chart.press("Equal")
+        chart.press("ArrowRight")
+        expect(chart.locator("canvas").first).to_be_visible()
+    finally:
+        tab.close()
+    passed("Market renders the signed-in account's real fills in candle data and reads price and volume by keyboard")
+
+
 def receipt_of_an_order_with_no_fills(page, opened):
     entries = history(page, opened)
     filled = {e["body"]["order"] for e in entries if e["kind"] == "fill"}
@@ -3934,6 +3956,63 @@ def refusal_words(page):
            f"{len(codes['order'])} order and {len(codes['funds'])} funds codes, and an unknown code shows a sentence, not the code")
 
 
+def guest_journey(run):
+    ctx, page = run.context()
+    page.goto("/")
+    page.get_by_role("button", name="Try it now").click()
+    heading(page, "Trading")
+    original = session(page)
+    if not original["guest"]:
+        fail("Try it now did not create a guest session")
+    expect(page.get_by_text("For your first order", exact=False)).to_be_visible()
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    status, seller_order = signed(run.seller, "POST", "/v1/orders",
+                                  {"client_id": 2, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or seller_order.get("reply") != "accepted":
+        fail(f"the guest's counterparty could not place an order ({status})")
+    place(page, "buy", "100000.00", "0.0001")
+    prompt = page.get_by_role("link", name="Keep this account and join the leaderboard")
+    expect(prompt).to_be_visible()
+    status, balance = page_read(page, "/v1/balance")
+    if status != 200:
+        fail(f"the guest balance answered {status}")
+    funds = balance["usdt_available"]
+    prompt.click()
+    page.get_by_role("button", name="Add email").click()
+    email = f"guest-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Add email").click()
+    heading(page, "Verify your email")
+    verify(page, mail_codes(email, 1)[-1])
+    sign_in(page, email, password)
+    heading(page, "Second factor")
+    page.get_by_role("button", name="Set up later").click()
+    heading(page, "Trading")
+    attached = session(page)
+    if not attached["guest_email_attached"] or attached["account"] != original["account"]:
+        fail("verified email did not attach to the existing guest")
+    page.reload()
+    heading(page, "Trading")
+    show(page, "Account")
+    page.get_by_role("button", name="Add authenticator").click()
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Enrol").click()
+    second_factor(page, secret, step)
+    upgraded = session(page)
+    if upgraded["guest"] or upgraded["account"] != original["account"]:
+        fail("upgrading the guest changed or failed to upgrade its account")
+    status, balance = page_read(page, "/v1/balance")
+    if status != 200 or balance["usdt_available"] != funds:
+        fail("upgrading the guest changed its balance")
+    expect(history_items(page, "Fill of order")).to_have_count(1)
+    ctx.close()
+    passed("guest trades with one click, attaches email, and keeps its balance and fill after upgrading")
+
+
 def main():
     with open("/run/page/seller.json", encoding="utf-8") as f:
         seller = json.load(f)
@@ -3958,6 +4037,7 @@ def main():
             origins(run)
             no_csp_violation(run)
             ctx.close()
+            guest_journey(run)
             browser.close()
             return
         if os.environ.get("FBX_PAGE_ONLY") == "keys":
@@ -3993,6 +4073,7 @@ def main():
             return
         history_download(run, page, opened)
         receipt_of_a_filled_order_by_keyboard(page, opened)
+        market_my_fills(page)
         receipt_of_an_order_with_no_fills(page, opened)
         receipt_of_a_partly_filled_then_cancelled_order(run, page, opened)
         receipt_at_phone_width(page, opened)

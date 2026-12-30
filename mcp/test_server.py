@@ -19,7 +19,8 @@ GENERATION = "a" * 32
 ORDER = {"client_id": 7, "side": "buy", "price": 10_500_000, "lots": 10, "tif": "gtc"}
 TOOLS = {
     "get_market", "get_live", "place_order", "cancel_order", "cancel_all",
-    "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard",
+    "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard", "create_guest",
+    "get_ticker",
 }
 BOARD = {"period": "week", "sort": "return", "ranked": [{"rank": 1, "name": "alpha", "pnl": "1.000000"}], "unranked": []}
 
@@ -79,12 +80,16 @@ class ExchangeHandler(BaseHTTPRequestHandler):
         match self.command, self.path:
             case "GET", "/v1/markets" if not signed:
                 return self.reply(200, server.market)
+            case "GET", "/v1/ticker" if not signed:
+                return self.reply(200, {"last": None, "day": {"batches": 0}})
             case "GET", "/v1/live" if not signed:
                 return self.reply(200, {"state": server.live_state})
             case "GET", "/v1/leaderboard?period=week&limit=5&sort=risk" if not signed:
                 return self.reply(200, BOARD)
             case "GET", "/v1/leaderboard?period=all&limit=50&sort=return" if not signed:
                 return self.reply(200, {**BOARD, "period": "all"})
+            case "POST", "/v1/guest" if not signed and not body:
+                return self.reply(200, {"id": KEY, "secret": SECRET})
         if not self.authorized(body):
             return self.reply(401, {"code": "signature"})
         if server.refusal is not None:
@@ -164,9 +169,20 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("test money only", tool.description.lower())
             self.assertEqual(await self.call(client, "get_market"), self.exchange.market)
             self.assertEqual(await self.call(client, "get_live"), {"state": "serving"})
+            self.assertEqual(await self.call(client, "get_ticker"), {"last": None, "day": {"batches": 0}})
             missing = await self.call(client, "get_balances", error=True)
             self.assertEqual(missing["code"], "key_required")
-        self.assertEqual(self.exchange.requests, [("GET", "/v1/markets", False), ("GET", "/v1/live", False)])
+        self.assertEqual(self.exchange.requests, [
+            ("GET", "/v1/markets", False), ("GET", "/v1/live", False), ("GET", "/v1/ticker", False),
+        ])
+
+    async def test_guest_uses_one_unsigned_post_and_returns_the_credential(self):
+        async with self.connect() as client:
+            self.assertEqual(await self.call(client, "create_guest"), {"id": KEY, "secret": SECRET})
+            self.assertEqual(self.exchange.requests, [("POST", "/v1/guest", False)])
+            balance = await self.call(client, "get_balances")
+            self.assertEqual(balance["usdt_available"], "10000000000")
+        self.assertEqual(self.exchange.requests[1:], [("GET", "/v1/markets", False), ("GET", "/v1/balance", True)])
 
     async def test_leaderboard_is_a_public_read_of_the_route_with_its_period_limit_and_sort(self):
         async with self.connect() as client:
