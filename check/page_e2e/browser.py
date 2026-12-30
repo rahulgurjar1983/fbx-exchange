@@ -782,7 +782,7 @@ def leaderboard_journey(run, page):
     expect(page.locator("#lb-me-line")).to_contain_text("not ranked")
     ctx, visitor = run.context()
     visitor.goto("/leaderboard/")
-    expect(visitor.locator("#lb-operator-body tr").first).to_be_visible()
+    expect(visitor.locator("#lb-ranked-body tr").first).to_be_visible()
     expect(visitor.locator("#lb-ranked-body").get_by_text(name, exact=True)).to_have_count(0)
     expect(visitor.locator("#lb-me")).to_be_hidden()
     ctx.close()
@@ -4055,6 +4055,10 @@ def main():
     status, v = signed(seller, "POST", "/v1/faucet")
     if status != 200:
         fail(f"the second account's faucet claim answered {status}: {v}")
+    if "operator" in seller:
+        status, v = signed(seller["operator"], "POST", "/v1/faucet")
+        if status != 200:
+            fail(f"the operator bot's faucet claim answered {status}: {v}")
     with sync_playwright() as p:
         browser = p.chromium.launch(ignore_default_args=["--disable-back-forward-cache"])
         run = Run(browser, seller)
