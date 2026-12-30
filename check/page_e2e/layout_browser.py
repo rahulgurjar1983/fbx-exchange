@@ -1627,7 +1627,8 @@ def market_depth_stays_near_the_middle(run):
     for size in (DESKTOP, PHONE):
         ctx, page = run.context(viewport=size)
         page.route("**/v1/book*", lambda route: route.fulfill(
-            status=200, content_type="application/json", body=json.dumps(FAR_BOOK)))
+            status=200, content_type="application/json", headers={"Cache-Control": "no-store"},
+            body=json.dumps(FAR_BOOK)))
         page.goto("/market/")
         expect(page.locator("#mk-status")).to_contain_text("Updated")
         if size["width"] < 1024:
