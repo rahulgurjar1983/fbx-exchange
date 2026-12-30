@@ -9339,7 +9339,6 @@ async fn leaderboard_worker(st: Arc<AppState>) {
             Err(why) => Err(why),
         };
         if let Err(why) = result {
-            st.leaderboard.view_mut().rebuilding = true;
             eprintln!("fbx-exchange: leaderboard refresh failed: {why}");
             retry_at = (st.mono)().saturating_add(fbx_budget::LEADERBOARD_REFRESH);
         }
