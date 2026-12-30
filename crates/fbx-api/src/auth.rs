@@ -1170,7 +1170,7 @@ impl Inner {
         form: Option<&[u8]>,
         headers: &HeaderMap,
         peer: Option<SocketAddr>,
-    ) -> Result<(Option<Held>, Option<CompetitionSubmission>), Halt> {
+    ) -> Result<(Option<Held>, Option<CompetitionSubmission>, Option<String>), Halt> {
         let parsed = read_form(form);
         let method = settings_method(&parsed)?;
         let session = self.session(cookie).await?;
@@ -1187,10 +1187,14 @@ impl Inner {
             return Err(refused);
         }
         let Some(email) = email.and_then(Value::as_str) else {
-            return Ok((None, None));
+            let enrolling = match session {
+                Session::Aal1(identity) if method == "totp" => Some(identity),
+                _ => None,
+            };
+            return Ok((None, None, enrolling));
         };
         if self.open.is_none() && self.holdings.competition_keys().is_none() {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         let client = self.client(headers, peer)?;
         let held = if let Some(open) = &self.open {
@@ -1210,7 +1214,7 @@ impl Inner {
             }),
             Session::Aal1(_) => None,
         };
-        Ok((held, entry))
+        Ok((held, entry, None))
     }
 
     async fn serve(
@@ -1248,6 +1252,7 @@ impl Inner {
         };
         let mut held: Option<Held> = None;
         let mut competition = None;
+        let mut enrolling = None;
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
@@ -1292,7 +1297,7 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                (held, competition) = self
+                (held, competition, enrolling) = self
                     .guard_settings(cookie, form.as_deref(), headers, peer)
                     .await?;
             }
@@ -1313,6 +1318,12 @@ impl Inner {
             return Ok(into_response(answer));
         }
         let answer = self.public(method, &target, cookie, form).await;
+        if let (Some(identity), Ok(reply)) = (enrolling, &answer)
+            && reply.status.is_success()
+            && let Some(new) = new_session_cookie(&reply.headers)
+        {
+            self.tables.remember(&new, &identity);
+        }
         if let Some(held) = held {
             self.settle(held, &answer);
         }
