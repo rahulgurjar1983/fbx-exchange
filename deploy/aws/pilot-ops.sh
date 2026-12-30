@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | funnel [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -10,10 +10,13 @@ book_open_max=10000
 paused_count=1000000000
 paused_days=3650
 today="(now() AT TIME ZONE 'UTC')::date"
+backup_dir="${FBX_BACKUP_DIR:-/var/backups}"
+host_env="${FBX_HOST_ENV:-/opt/fbx/host.env}"
+archive_prefix=host-backups
 
 known_command() {
   case "$#:${1-}" in
-    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:funnel | 1:errors | 1:visitors) ;;
+    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:backup-list | 1:funnel | 1:errors | 1:visitors) ;;
     2:stop | 2:start | 2:operator | 2:clear-link | 2:restore-link) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
     2:funnel | 2:errors | 2:visitors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
     2:visitor-day) [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$2" +%s >/dev/null 2>&1 ;;
@@ -458,6 +461,35 @@ print(f"front 5xx: {front}")
 ' "$work" "$hours" "$retained"
 }
 
+local_backups() {
+  local d newest
+  for d in "$backup_dir"/fbx-*; do
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
+    newest="$(find "$d" -type f -printf '%T@\n' | sort -n | tail -n 1)"
+    newest="${newest%.*}"
+    [ -n "$newest" ] || newest="$(stat -c %Y "$d")"
+    printf '%s %s %s\n' "${d##*/}" "$(du -sk "$d" | cut -f1)" "$(date -u -d "@$newest" +%F)"
+  done
+}
+
+backups_line() {
+  local rows
+  rows="$(local_backups)"
+  if [ -z "$rows" ]; then echo "backups        none under $backup_dir"; return; fi
+  awk '{kb += $2; n += 1; if (min == "" || $3 < min) min = $3; if ($3 > max) max = $3} END {printf "backups        %.1f GB in %d, oldest %s, newest %s\n", kb / 1048576, n, min, max}' <<<"$rows"
+}
+
+backup_list() {
+  local bucket region
+  local_backups | awk '{printf "local          %s  %s KB  %s\n", $1, $2, $3}'
+  bucket="$(sed -nE 's/^FBX_DATABASE_BACKUP_BUCKET=(.+)$/\1/p' "$host_env" 2>/dev/null | head -n 1)"
+  region="$(sed -nE 's/^FBX_DATABASE_BACKUP_REGION=(.+)$/\1/p' "$host_env" 2>/dev/null | head -n 1)"
+  if [ -z "$bucket" ] || [ -z "$region" ]; then echo "archived       the host names no backup bucket"; return; fi
+  if ! command -v aws >/dev/null 2>&1; then echo "archived       the aws CLI is not on the host, so the archive cannot be listed"; return; fi
+  aws s3 ls "s3://$bucket/$archive_prefix/" --region "$region" | awk '$4 ~ /\.tar\.zst$/ {name = $4; sub(/\.tar\.zst$/, "", name); printf "archived       %s  %s bytes  %s\n", name, $3, $1}' \
+    || echo "archived       the archive could not be listed"
+}
+
 health() {
   local kratos retained
   kratos="$(container kratos)"
@@ -498,6 +530,7 @@ print(f"5xx last hour  front {front}, Kratos {kratos}, exchange {exchange}")
 ' "$work" "$retained"
   docker inspect -f 'exchange       up since {{.State.StartedAt}}, {{.RestartCount}} restarts' "$exchange"
   df -Ph / | awk 'NR == 2 {print "disk           " $5 " used, " $4 " free of " $2}'
+  backups_line
   awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2} /^SwapTotal:/ {s = $2} /^SwapFree:/ {f = $2} END {printf "memory         %d MB free of %d MB, swap %d MB used\n", a / 1024, t / 1024, (s - f) / 1024}' /proc/meminfo
   echo "load           $(cut -d ' ' -f 1-3 /proc/loadavg) on $(nproc) CPUs"
 }
@@ -529,6 +562,7 @@ here_on_host() {
     pause-sign-up) pause_sign_up ;;
     resume-sign-up) resume_sign_up ;;
     health) health ;;
+    backup-list) backup_list ;;
     funnel) funnel "${2:-24}" ;;
     visitors) visitors "${2:-24}" ;;
     visitor-day) visitors 24 "$2" ;;

@@ -381,6 +381,9 @@ pub const AUDIT_EVERY: Duration = ms(3_600_000);
 /// A primary object older than this missing from or differing in backup is a finding
 /// (spec 1n section 2).
 pub const BACKUP_STALE_AFTER: Duration = ms(900_000);
+/// The longest the last rollout step spends packing, uploading and checking old host backups; the
+/// step stops there and leaves what it did not finish on the host.
+pub const HOST_BACKUP_ARCHIVE_BOUND: Duration = ms(1_200_000);
 /// The pilot's default retention after a segment's last record, seven years of 365 days
 /// (spec 1n section 1).
 pub const RECORD_RETENTION: Duration = ms(220_752_000_000);
