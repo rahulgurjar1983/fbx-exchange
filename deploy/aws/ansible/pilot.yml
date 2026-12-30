@@ -167,6 +167,33 @@
         dest: /opt/fbx/deploy/restart-unless-started.sh
         mode: "0755"
 
+    - name: The visitor counter script
+      ansible.builtin.copy:
+        src: "{{ aws }}/pilot-visitors.py"
+        dest: /opt/fbx/deploy/pilot-visitors.py
+        mode: "0644"
+      register: visitor_script
+
+    - name: The visitor counter unit
+      ansible.builtin.copy:
+        src: "{{ aws }}/fbx-visitor-count.service"
+        dest: /etc/systemd/system/fbx-visitor-count.service
+        mode: "0644"
+      register: visitor_unit
+
+    - name: The front access log rotation
+      ansible.builtin.copy:
+        src: "{{ aws }}/front-access.logrotate"
+        dest: /etc/logrotate.d/fbx-front-access
+        mode: "0644"
+
+    - name: The visitor counter runs with the stack
+      ansible.builtin.systemd_service:
+        name: fbx-visitor-count
+        enabled: "{{ running }}"
+        state: "{{ (visitor_script.changed or visitor_unit.changed) | ternary('restarted', 'started') if running else 'stopped' }}"
+        daemon_reload: true
+
     - name: The pilot's site file
       ansible.builtin.template:
         src: "{{ aws }}/Caddyfile.pilot.j2"

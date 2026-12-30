@@ -75,6 +75,23 @@ try {
   sandbox.window.fbxPageErrors.reportPageError("the same error", 0, null);
   sandbox.window.fbxPageErrors.reportPageError("the same error", 0, null);
   check(calls.length === before + 1, "a duplicate report in the window is dropped");
+  for (const [event, view] of [
+    ["sign_up_opened", "sign-up"], ["sign_up_left", "signup-email"],
+    ["sign_up_left", "signup-code"], ["sign_up_left", "signup-authenticator"],
+    ["first_order_placed", "trade"],
+  ]) {
+    sandbox.window.fbxPageErrors.reportEvent(event, view);
+    const sent = last();
+    check(sent.url === "/v1/page-error" && sent.init.credentials === "omit" &&
+      sent.init.keepalive && sent.init.referrerPolicy === "no-referrer", "visitor events use anonymous keepalive");
+    check(JSON.stringify(sent.body) === JSON.stringify({ message: event, view, status: null, code: "visitor_event" }),
+      "visitor event carries only the fixed event and view in the page-error envelope");
+  }
+  const afterEvents = calls.length;
+  sandbox.window.fbxPageErrors.reportEvent("free text", "trade");
+  sandbox.window.fbxPageErrors.reportEvent("first_order_placed", "private-view");
+  check(calls.length === afterEvents, "visitor events reject unknown names and views");
+  console.log("PASS: visitor events use the anonymous page-error path with fixed data and keepalive");
   sandbox.fetch = async () => { throw new Error("offline"); };
   var threw = false;
   try {
@@ -121,7 +138,7 @@ def main():
                            env={**os.environ, "PATH": "/usr/bin:/usr/local/bin:/home/oem/.local/bin:/bin:/usr/sbin:/sbin"})
     if r.returncode != 0 or "PASS: report.js" not in r.stdout:
         fail(f"report.js selftest failed ({r.returncode}): {(r.stdout + r.stderr)[-800:]}")
-    print(r.stdout.strip().splitlines()[-1])
+    print(r.stdout.strip())
     print("PASS: the page loads report.js first and app.js calls it")
 
 

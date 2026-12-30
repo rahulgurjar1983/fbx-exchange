@@ -1,0 +1,21 @@
+[Unit]
+Description=FBX pilot visitor counter
+Before=fbx-pilot.service
+
+[Service]
+User=65532
+Group=65532
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/fbx/deploy/pilot-visitors.py serve
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/fbx/caddy/config
+LimitCORE=0
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

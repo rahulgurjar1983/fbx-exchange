@@ -6,6 +6,10 @@
   const DEDUPE_MS = 60000;
   const DEDUPE_MAX = 32;
   const seen = new Map();
+  const EVENT_VIEWS = new Set(["page", "sign-in", "sign-up", "verify-your-email", "second-factor",
+    "authenticator-code", "trade", "orders", "history", "funds", "account", "send-feedback",
+    "change-password", "docs", "quickstart", "leaderboard", "market", "terms"]);
+  const SIGN_UP_STEPS = new Set(["signup-email", "signup-code", "signup-authenticator"]);
 
   function cleanView(raw) {
     const lowered = String(raw == null ? "" : raw).toLowerCase().replace(/[^a-z-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20);
@@ -58,17 +62,17 @@
     return p;
   }
 
-  function send(message, status, code) {
-    const view = currentView();
-    const text = cleanMessage(message);
-    const body = JSON.stringify({ message: text, view, status: cleanStatus(status), code: cleanCode(code) });
+  function send(payload, event = false) {
+    const headers = { "Content-Type": "application/json", Accept: "application/json" };
+    if (event) headers["X-Fbx-Page-Event"] = "1";
     try {
       const asked = fetch(ENDPOINT, {
         method: "POST",
         credentials: "omit",
         cache: "no-store",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body,
+        headers,
+        body: JSON.stringify(payload),
+        ...(event ? { keepalive: true, referrerPolicy: "no-referrer" } : {}),
       });
       if (asked && typeof asked.catch === "function") asked.catch(() => {});
     } catch (e) {
@@ -84,7 +88,14 @@
     if (last !== undefined && now - last < DEDUPE_MS) return;
     if (seen.size >= DEDUPE_MAX) seen.delete(seen.keys().next().value);
     seen.set(key, now);
-    send(text, status, code);
+    send({ message: text, view: currentView(), status: cleanStatus(status), code: cleanCode(code) });
+  }
+
+  function reportEvent(event, view) {
+    const allowed = event === "sign_up_opened" ? view === "sign-up"
+      : event === "sign_up_left" ? SIGN_UP_STEPS.has(view)
+      : event === "first_order_placed" && EVENT_VIEWS.has(view);
+    if (allowed) send({ message: event, view, status: null, code: "visitor_event" }, true);
   }
 
   function requestFailed(method, path, status, code, name) {
@@ -115,5 +126,5 @@
     reportPageError(describe(reason, reason == null ? "unhandled rejection" : String(reason)), null, null);
   });
 
-  window.fbxPageErrors = { reportPageError, requestFailed };
+  window.fbxPageErrors = { reportPageError, requestFailed, reportEvent };
 })();

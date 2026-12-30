@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -89,6 +90,32 @@ def unread_watch():
                 fail(f"{what}: a second run should mail only what the first could not: {again!r}")
 
 
+def visitor_watch():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        deploy = tmp / "deploy"
+        deploy.mkdir()
+        dimensions = ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "funnel", "stops", "coverage")
+        line = json.dumps({**{key: {} for key in dimensions}, "page": {"/": 42}})
+        prefix = shlex.quote(line[:-1] + ', "day": "')
+        suffix = shlex.quote('"}')
+        (deploy / "pilot-ops.sh").write_text(
+            '[ "$1" = visitor-day ] || exit 9\n'
+            f'printf "%s%s%s\\n" {prefix} "$2" {suffix}\n'
+        )
+        source = WATCH.with_name("pilot-visitors.py")
+        if source.exists():
+            (deploy / source.name).write_text(source.read_text())
+        for _ in range(2):
+            rc, said, sent, _ = watch(tmp, "echo UNREAD 0")
+            if rc != 0 or sent or "42" in said:
+                fail("the daily visitor watch exposed a count or changed the feedback result")
+        private = tmp / "logs" / "visitors-daily.jsonl"
+        if not private.exists() or [json.loads(row)["page"] for row in private.read_text().splitlines()] != [{"/": 42}]:
+            fail("the deploy runner did not retain one private daily visitor count")
+    print("PASS: the scheduled feedback watch records yesterday's visitor count privately and once")
+
+
 def main():
     row = {"id": 7, "received_at": "2026-12-07T01:02:03Z", "identity": IDENTITY, "account": "0" * 32, "view": "account",
            "agent": "Browser/1.0", "may_reply": True, "message": "first\nsecond"}
@@ -114,6 +141,7 @@ def main():
     print("PASS: pilot-feedback.sh prints no control character a Kratos email carries, prints the message and the reply address, refuses extra arguments and says when nothing is new, and says of a signed-out row that an answer needs an address in its message")
     unread_watch()
     print("PASS: pilot-feedback-watch.sh keeps the count of unread feedback in the private record on every run, says when it has none, and mails the private topic at most once a day, only for what has waited over a day")
+    visitor_watch()
 
 
 main()
