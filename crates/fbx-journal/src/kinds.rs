@@ -77,8 +77,8 @@ pub const SNAPSHOT_FORMAT_2: u32 = 4;
 /// S2).
 pub const SNAPSHOT_FORMAT_5: u32 = 5;
 
-/// The snapshot encoding number carried by format-3 snapshot records.
-pub const SNAPSHOT_FORMAT_6: u32 = 6;
+/// The snapshot encoding number accepted by the format-3 record reader.
+const SNAPSHOT_FORMAT_6: u32 = 6;
 
 /// Marks a release whose every reader takes a journal holding the switch (spec 001zz S2b).
 ///

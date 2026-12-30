@@ -2,7 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 use crate::custody_kinds::ledger_of;
 use crate::error::JournalError;
@@ -387,7 +387,7 @@ pub enum OptionEvent {
         #[serde(with = "utc")]
         slot: UtcMicros,
         /// Source observations in fixed order.
-        sources: [OptionSource; 4],
+        sources: Box<[OptionSource; 4]>,
     },
     /// The rounded model mark and band used to admit or seal orders.
     #[serde(rename = "option_mark")]
@@ -728,7 +728,11 @@ impl OptionEvent {
 
 impl OptionEvent {
     pub(crate) fn from_body(kind: &str, body: Value) -> Result<Self, JournalError> {
-        serde_json::from_value(json!({ "kind": kind, "body": body }))
+        let value = Value::Object(Map::from_iter([
+            ("kind".to_owned(), Value::String(kind.to_owned())),
+            ("body".to_owned(), body),
+        ]));
+        serde_json::from_value(value)
             .map_err(|error| JournalError::new("option record body", error))
     }
 
@@ -925,16 +929,18 @@ impl OptionEvent {
                         } => *lots > 0 && *limit_ticks > 0 && *mark_seq > 0,
                     }
             }
-            Self::Reserve { order, .. } => *order > 0,
-            Self::Archived { settlement, .. } => *settlement > 0,
-            Self::Settlement { fixing, .. } => *fixing > 0,
+            Self::Reserve { order: seq, .. }
+            | Self::Archived {
+                settlement: seq, ..
+            }
+            | Self::Settlement { fixing: seq, .. }
+            | Self::Conversion { lot: seq, .. } => *seq > 0,
             Self::Rotation {
                 batch, rotation, ..
             } => *batch > 0 && *rotation > 0,
             Self::Position { lot, contracts, .. } | Self::Exercise { lot, contracts, .. } => {
                 *lot > 0 && *contracts > 0
             }
-            Self::Conversion { lot, .. } => *lot > 0,
             Self::Balance { .. } => true,
         };
         if !valid {
