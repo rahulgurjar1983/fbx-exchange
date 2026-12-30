@@ -8365,9 +8365,10 @@ async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
     let setup = verifier_setup(dir.path());
     let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
     let keys = connect(&url).await;
-    keys.batch_execute(
-        "DROP TABLE feedback, daily_count, page_error; DELETE FROM refinery_schema_history WHERE version >= 10",
-    )
+    keys.batch_execute(&format!(
+        "DROP TABLE {}; DELETE FROM refinery_schema_history WHERE version >= 10",
+        tables_made_since(10).join(", ")
+    ))
     .await
     .expect("restore the key schema from before feedback retention");
     fbx_api::recovery::mark(dir.path()).expect("mark recovery");
@@ -8392,6 +8393,35 @@ async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
         "the key store upgrade stopped before migration {newest}: {}",
         x.died().await.unwrap_or_default()
     );
+}
+
+fn tables_made_since(version: u32) -> Vec<String> {
+    let mut tables = Vec::new();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .expect("the migrations directory")
+    {
+        let path = entry.expect("an entry").path();
+        let named = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let Some(number) = named
+            .strip_prefix('V')
+            .and_then(|rest| rest.split("__").next())
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if number < version {
+            continue;
+        }
+        let sql = std::fs::read_to_string(&path).expect("a migration");
+        tables.extend(sql.lines().filter_map(|line| {
+            let rest = line.strip_prefix("CREATE TABLE public.")?;
+            Some(rest.split([' ', '(']).next()?.to_owned())
+        }));
+    }
+    tables
 }
 
 fn newest_migration() -> u32 {
