@@ -1,6 +1,6 @@
 # Plan 1zzk: BTC options on the batch auction
 
-Status: plan, revised 2026-12-30 by the owner's answers. Class A. Add BTC options to the
+Status: plan, revised 2026-12-31 for S1 replay. Class A trading, Class B format pass. Add BTC options to the
 faucet-funded pilot to give traders a reason to return for an expiry. The calls are plain European
 calls with no cap. A seller's worst loss is always known and always covered, in one of three ways
 (rule 12). Every expiry settles, through a fallback ladder for the settlement price (rule 18). The
@@ -28,11 +28,9 @@ New questions raised by these changes, each with a recommendation:
    series first. Should the first release list two call strikes so legging works on day one?
    Recommend no. Keep one series in S1, where sellers hold BTC (rule 13). Legging ships in S3,
    right after the capacity rung of two series passes (rule 33).
-2. A BTC-covered call pays its long in USDT, so a settlement house must hold USDT to buy the
-   covered BTC at the fixing (rule 13). Should the operator fund that house with 10,000 test USDT
-   for the pilot? Recommend yes, with the stress check and the in-kind remainder of rule 13.
-3. How long may a delayed expiry wait for a good fixing (rule 18, step 6)? Recommend 6 hours,
-   then the last good outside value.
+2. The settlement house gets its first 10,000 test USDT through the recorded faucet path
+   (rule 38).
+3. The delayed fixing limit is six hours (rule 42).
 
 ## 1. Build or buy (searched 2026-12-30)
 
@@ -64,9 +62,8 @@ rule 31. No option token or per-book faucet is needed.
 ## 2. Product and listing
 
 1. **Contract.** European BTC call or put, cash-settled in USDT. The call is plain: no cap, no
-   maximum payout. Format 3 carries uncapped amounts as decimal strings, so the wire adds no
-   payout cap or fixing limit. One contract is 0.001 BTC (100,000 satoshis). Quote premium in USDT per
-   contract, one contract per lot and 0.01 USDT per premium tick (10,000 micro-USDT). Strikes and
+   maximum payout within rule 37's price domain. Format 3 carries amounts as decimal strings.
+   One contract is 0.001 BTC (100,000 satoshis). Quote premium in USDT per contract, one contract per lot and 0.01 USDT per premium tick (10,000 micro-USDT). Strikes and
    the index are in USDT per BTC. Use checked integers for amounts. With `S` and `K` in cents per
    BTC, one contract pays `10 × max(0, S − K)` micro-USDT for a call and `10 × max(0, K − S)` for a
    put. The premium ceiling `P` is the most a limit may name: for a put the strike value
@@ -83,7 +80,7 @@ rule 31. No option token or per-book faucet is needed.
    and next Friday weekly expiry, deduplicated when they are the same UTC instant. At a new
    expiry's listing take the same grid centre and list centre and its adjacent grid points for
    calls and puts, omitting nonpositive strikes. For example an index of 100,400 gives 99,000,
-   100,000 and 101,000. Each expiry's grid stays fixed and the centre rolls with the next listing.
+   100,000 and 101,000. S1 listing evidence follows rule 39. Each expiry's grid stays fixed and the centre rolls with the next listing.
    Refresh the calendar after the 08:00 expiry, once it is committed and fresh input is available.
    A missing listing reference defers that listing; only expiries at least one hour away can open.
    Prefer the nearer expiry if there is room for only one complete ladder. Keep an existing weekly
@@ -94,12 +91,12 @@ rule 31. No option token or per-book faucet is needed.
    eligible sealed batch is resolved, then expire all remaining orders and release their holds. A
    seal must both be scheduled and be taken strictly before the cutoff using the healthy writer
    clock. A seal taken in time completes on its frozen inputs even after cutoff or restart. Cancel
-   queues drain in writer order; a queued replacement applies the cutoff check when processed.
+   queues drain in writer order. Rule 43 specifies the S1 cutoff transaction.
    Freeze the position set after the last outcome. Settlement is due at 08:00 UTC and cannot
    precede that freeze. Archive after settlement and publication, keeping read-only history.
    A series with orders, holds, unsettled positions or a pending public close still occupies a
    slot. Cap at one until the capacity gate, then at most 12. Never remove a liability to free
-   a slot. Disabling admission stops new opening orders and listings, expires unsealed opening
+   a slot. From S4, disabling admission stops new opening orders and listings, expires unsealed opening
    orders and drains sealed ones before expiring their remnants. Closing and settlement stay
    available until the last liability is gone. A reader must keep supporting the format as
    long as the journal contains it.
@@ -107,14 +104,15 @@ rule 31. No option token or per-book faucet is needed.
 ## 3. Trading and funds
 
 5. **Auction.** A separate book per series. Use spec 1 rules 2, 4–5 and 8–11 for limit
-   GTC/IOC, acceptance order and idempotence, queued changes, one price per batch, maximum
+   GTC/IOC, acceptance order and idempotence, queued cancels, one price per batch, maximum
    volume, resting-price improvement and reference tie-breaks. Allocate by price then oldest
    batch; pro-rate by account with largest remainders and per-series rotation. An account
    cannot cross itself in a series, including orders with different position effects. Keep
    rotation sparse. Before a tied win in that series, use the initial rotation from account
    opening as in spec 1. Client order IDs are per account and book, with the first answer
    retained through archival under the existing retention contract. Cancel-all still applies
-   across that account's orders, including spot, in writer order.
+   across that account's orders, including spot, in writer order. S1 imports the order-change parts of spec 1 rules 4–5
+   for cancel only. Change price or size by cancelling and placing again. S4 adds reduce and replace.
 6. **Clock.** Share the spot 500 ms UTC grid. Give each seal group a persistent distinct phase on
    that grid in a 10-second cycle. A seal group is the set of series of one expiry and right (one
    series at first); each book in it seals on that phase, in one writer transaction, so spread
@@ -131,7 +129,7 @@ rule 31. No option token or per-book faucet is needed.
    and clamped to [1, `P`] for the auction reference. Let `W = max(5, ceil(R/4))` cents,
    `L = max(1,R−W)`, `U = min(P,R+W)`. At admission reject buys above `U` and sells below `L`.
    For a sealed batch apply spec 1 price selection with frozen `R`, then hold if the result lies
-   outside [L,U]; do not clip the clearing price. An absent mark refuses new or replaced orders
+   outside [L,U]; do not clip the clearing price. An absent mark refuses new orders
    and holds an occupied batch with the existing no-reference semantics. Cancels remain available.
    Journal the model version, observations, rounded mark and band used for admission and for each
    seal, with references to shared inputs where available. With `R=2.00` USDT, the band is 1.50 to
@@ -168,11 +166,9 @@ rule 31. No option token or per-book faucet is needed.
     their cover into their owner's available balance and end any pledge. The buy-to-close premium
     was funded on acceptance. Filled lots use the same units whether a trade creates, transfers or
     extinguishes open interest. A partial fill leaves the corresponding limit cash, cover and
-    close-lot lock for the unfilled part. Cancel, size reduction or IOC expiry frees what was
+    close-lot lock for the unfilled part. Cancel or IOC expiry frees what was
     reserved for the removed lots; only the order-level cash, BTC, pledge or position-lot lock is
-    freed. Replacement is atomic against the released old reserve; position effect and cover
-    changes require a new order. Spec 1 keeps the whole arriving buy fee reserve on a size
-    reduction until its batch outcome or full cancel. A queued cancel keeps its reserves through
+    freed. Position effect and cover changes require a new order. A queued cancel keeps its reserves through
     the sealed outcome. The expiry cutoff cancels order holds first; position cover remains locked
     until the settlement commits.
 11. **Fees.** Apply spec 1 rule 7 with an initial fixed arriving fee of 4,000 micro-USDT
@@ -226,7 +222,7 @@ rule 31. No option token or per-book faucet is needed.
     40.0008 USDT at the fixing, and pays 40.000 USDT; the short is returned 71,428 satoshis.
     Float rule. The house is funded with test USDT by the operator. Admission of a covered
     short is refused with `house_float` unless the house float is at least the total covered
-    contracts of the series (with this order) times `0.001 × 3 × index`. A fixing above three
+    contracts of the series (with this order) times `0.001 × 3 × index` (rule 38). A fixing above three
     times the listing index in one day is not expected. If the float still runs short, apply the
     cash and in-kind split above. Every long is paid in full in value and nothing waits. The
     house keeps no risk beyond test money. The real-money gate (rule 35) forbids it.
@@ -323,7 +319,7 @@ rule 31. No option token or per-book faucet is needed.
     is strictly between its no-arbitrage bounds and the solution is in (0,500%] annualised.
     Do not infer IV from bid and ask, label IV as historical if from an older public clear, and
     omit it in fixing or on terminal series.
-18. **Settlement price: a ladder that always ends in a price.** For expiry `E` the fixing uses 30
+18. **Settlement price: a ladder that always ends in a price.** Rule 42 pins S1's subset. For expiry `E` the fixing uses 30
     once-per-minute slots at the midpoint of each UTC minute in `[E−30 min, E)`, shared by all
     expiring series and the daily contest. At the slot use rule 16 with observations received by
     that instant; the writer may commit later. Record one sample or a typed gap per slot, for each
@@ -342,7 +338,7 @@ rule 31. No option token or per-book faucet is needed.
     | 6. Delayed expiry | The series stays closed to new orders. Each minute after `E` the newest 30 slots are tested as step 1. The first pass is the fix. | Up to `E` plus 6 hours | As step 1 |
     | 7. Last good value | `A` whatever its age. At worst it is the listing's own journaled index, which always exists. | After `E` plus 6 hours, or when `A` is older than 24 hours and step 6 has not passed | Outside data only |
 
-    Every expiry therefore settles, and no payout is zero by rule. Step 5 is the only place the
+    Every expiry therefore settles, including zero payouts when the call expires at or out of the money. Step 5 is the only place the
     exchange's own prices enter, and only with its limits. The fixing record holds the step used,
     the reason each earlier step failed, the slot evidence and the value; the page and
     `/v1/options/settlements` show the step (rule 29). When the daily contest is enabled, publish
@@ -356,12 +352,12 @@ rule 31. No option token or per-book faucet is needed.
     cash per contract with rule 1. Automatically exercise all positive-payout long lots and assign
     all corresponding short lots. Pay from each short's locked cover, pooled only in the atomic
     settlement calculation: pledged pairs net per rule 14, BTC cover converts per rule 13. Credit
-    each long exactly `lots × payout`. Release the unused cover and zero the positions, pledges
-    and locks in the same transaction. Zero payout closes at or out of the money without exercise.
+    each long the cash and BTC legs of rule 44 in S1. Release unused cover and zero the
+    positions, pledges and locks in the same transaction. Zero payout closes at or out of the money without exercise.
     No discretionary exercise. Report fully paid after the archive-confirmed public cut, with the
     step of rule 18. Distinguish expired worthless from paid.
-20. **Records and proof.** Listing, cutoff and terms; versioned index samples and gap ranges for
-    all four sources; book-keyed orders, holds, seals, skips, outcomes, fills, position changes,
+20. **Records and proof.** S1 uses the record inventory in section 11. The full release adds
+    versioned index samples and gaps for all four sources; book-keyed orders, holds, seals, skips, outcomes, fills, position changes,
     pledges and balances; fixing with step, slot evidence, validity mask and reasons; and one
     settlement transaction per series with a summary, each account's exercise, assignment, BTC
     conversion and expiry and the resulting balances. Settlement keys are the immutable series IDs;
@@ -381,7 +377,7 @@ rule 31. No option token or per-book faucet is needed.
     debited, and neither changes total USDT or BTC. The verifier checks ordering, evidence and
     completeness, independent of the live writer's stored balances. Raw quote evidence explains the
     venue's decision; it cannot prove an outside publication was authentic or complete. Include
-    one vector per ladder step 1 to 7, with the failure reason for each earlier step, plus a
+    one vector per active ladder step, with the failure reason for each earlier step, plus from S2 a
     walked-price vector for step 5, changed price or amount, wrong series, duplicate and restart
     across snapshot and generation cases. A correction triggers the existing integrity incident
     process; emitted exercise records are never overwritten.
@@ -491,7 +487,8 @@ rule 31. No option token or per-book faucet is needed.
     | `GET /v1/options/settlements` | anyone | Paged fixing and settlement summaries with ladder step, coverage, payout per contract and evidence reference |
     | `GET /v1/options/orders/open` | read | Own order effects, covers, remaining contracts, batch state and holds |
     | `POST /v1/options/orders` | trade | Series, client ID, effect, cover, limit, contracts and TIF |
-    | `POST /v1/options/orders/{id}/modify` and `POST /v1/options/orders/{id}/cancel` | trade | Match existing order changes and queued answers, with journal-unique order IDs |
+    | `POST /v1/options/orders/{id}/cancel` | trade | Cancel or queue a cancel by journal-unique order ID |
+    | `POST /v1/options/orders/{id}/modify` | trade | S4: reduce and replace with expected remaining size |
     | `POST /v1/options/spreads` | trade | R3 only: two legs, net limit, contracts and TIF; the same modify and cancel routes apply |
 
 30. **Surfaces.** Keep OpenAPI, public CORS, reference docs and `llms.txt` in sync with enabled
@@ -578,7 +575,7 @@ rehearsal for the money and journal paths. Names below are acceptance cases for 
 | S1, one tradable plain call | R1: one daily call on the test pilot plus minimal order, book, position and settlement API/docs. Sellers hold BTC (rule 13), including the settlement house. Ladder steps 1, 2, 4, 6 and 7. Implement only the common ledger path, one book, the dual-source index, cutoff and atomic settlement. | `test_pilot_one_call_trades_and_settles_once`: two faucet accounts, one holding BTC; the BTC holder sells a call with 100,000 satoshis locked, the other buys at 3; spot cannot spend the cover; restart after fixing; settle at 140,000 with 28,572 satoshis to the house and 40 USDT to the long exactly as rules 13 and 22; verify independently and read the public trade. Repeat with OKX gone for the whole window (step 4 or 7) and with the switch off on non-test terms. |
 | S2, complete ladder | Steps 3 and 5 of rule 18: Kraken and Bitstamp samples, and the exchange-clears step with its distinct-account and clamp rules. | `ladder_steps_one_to_seven_each_settle_once`: one vector per step; a walked price from two accounts stays within 3% of the anchor; every vector settles and the page shows its step. |
 | S3, puts, second strike, legging, daily and weekly chain | R2: puts, the rolling capacity-gated grid with archived series and per-series cursors, and rule 14 pledges. | `legged_call_pair_is_solvent_at_every_fixing`: sell a call at 100,000 pledging a long at 110,000, reserve 10 USDT, refuse selling the pledged long, settle at 95,000, 105,000 and 140,000, and pay exactly as the pair rule. One Friday ladder serves both schedules. Run rule 33 at rung 2 before enabling. |
-| S4, trader surfaces | Complete rule 29 routes, chain on Market, OpenAPI, docs, `llms.txt`, CORS and MCP. | `option_chain_shows_only_public_outcomes_and_my_exercise`: signed out, an order in the open batch never appears; signed in, place, see, cancel, exercise, and reconcile on a phone and through the MCP read tools. |
+| S4, trader surfaces and order changes | Complete rule 29, with option reduce and replace, expected remaining size in the queue and explicit refusals citing target order and queued record. Live admission control, Market, OpenAPI, docs, `llms.txt`, CORS and MCP. | `option_chain_shows_only_public_outcomes_and_my_exercise`: signed out, an order in the open batch never appears; signed in, place, see, cancel, exercise, and reconcile on a phone and through the MCP read tools. |
 | S5, operator quotes | Add the model bot with cover, age and crowding limits. | `bot_expires_quotes_on_stale_input_and_respects_cover_risk`: a valid wide one-lot covered quote fills; a stale or killed bot leaves no long-lived quotes and never exceeds its cover limits. |
 | S6, options P&L | Add journal-cut mark valuation to the existing board. | `options_mark_to_fix_does_not_double_count_cover`: rule 24 matches before the fix and rule 22 afterwards without double-counting premium, payout or cover. An invalid mark with exposure withholds a rank sample. |
 | S7, weekly league and call the close | Add UTC weeks, rule 27 ranking controls, and the daily forecast without prizes. | `weekly_option_league_scores_linked_traders_once` and `daily_forecast_closes_before_fixing_and_ties`: linked wash fills cannot create two ranks; a retry repeats the first guess; a post-cutoff guess is refused; a fallback day is scored and labelled. |
@@ -616,25 +613,25 @@ extraction with `check/outcome_commit.sh 190` as the spot baseline for the write
 ### Format slice plan
 
 Format 3 keeps the format-2 spot and custody shapes. Its `format_upgrade` names a format-2
-parent and starts a new generation with inherited terms. The format-3 kinds use typed series
+parent and settlement house, and starts a generation with inherited terms. The format-3 kinds use typed series
 IDs and the record envelope versions their shapes. Shared observations and fixing use a UTC
 instant instead of a series ID. Option prices, balances, premiums, fees, covers, quantities
 and settlement amounts use canonical decimal strings in named units, with the same unsigned
 wide integer representation used for custody amounts. Exact bid and ask observations keep
 their decimal fractions. Record references, versions, phases, masks and ladder steps keep
 their integer representation. Decimal strings carry the full amount without the JSON
-safe-integer ceiling. The call payout has no cap of any kind. Pin the wire shapes and the
+safe-integer ceiling. Rule 37 bounds prices for arithmetic. Pin the wire shapes and the
 option book's seal preimage in golden vectors.
 Use the same sorted JSON record envelope and the existing fixed-width book field in seal
 commitments. The format-3 snapshot record names encoding 6. The writer's encoding-6 state
 and replay of option economics arrive with S1, when there is option state to restore.
 
 The existing exchange starts from its latest usable snapshot and replays the tail. The
-additive migration prepares a private format-3 append function that checks decimal amounts.
-The exchange keeps its format-2 journal and the snapshot encoding selected by its existing
-settings, so the previous release can resume on the migrated schema. S1 must raise the schema
-floor beyond this release and authorize the new append function before a faucet-only opt-in
-can write the format-3 generation record.
+additive V27 migration installs private `public.fbx_append_format_3_s1(bigint, text[])`.
+Applied V25 and V26 checksums continue to match. S1 uses V27 for every format-3 append, including
+the leased deadline path. Before activation, (c) grants only the V27 entry point and raises
+the floor above 27 with a release that knows that floor. The previous release can resume
+on the migrated schema while format 2 is active.
 
 The format and compatibility fixtures run with
 `cargo +1.96.0 test --locked -p fbx-journal -p fbx-io -p fbx-server -p fbx-verifier`
@@ -677,3 +674,275 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
     launch. Acceptance in a separate test-only slice: portfolios with an offset require less margin
     only where all stress scenarios pass; a price gap with no bidders takes the funded fallback
     without duplicate debits on restart. No margin or liquidation code is required for S1 to S8.
+
+## 10. Decisions that change what a seller can lose or a holder can receive
+
+- Price domain (37): a fixing of 100000000000000 cents is valid and 100000000000001 is a gap.
+- Funding and admission (38): fund 10,000 USDT through the faucet. Two shorts at index 120,000 require 720 USDT available even if listed at 100,000.
+- Locks and fills (40): closing one contract from opening lots 11 and 18 retires 11 first. Surviving ordinals keep their settlement priority.
+- Quote selection (41): the 07:29:30 mark lasts to 07:30:30 exclusive. A sealed [15,27] collar holds a clearing candidate of 28 ticks.
+- Fixing (42): equidistant 99,700 and 100,300 mids take the Coinbase mid. A passing 14:00 window wins over the fallback.
+- Cutoff (43): a 07:29:50 seal taken before 07:30 still fills. A residual IOC expires before its queued cancel, and the filled contract keeps cover.
+- Settlement (44): 10,000 USDT for two 10,000 USDT claims goes to the earlier long, and the later long gets 99,010 sats.
+
+## 11. S1 replay plan
+
+37. **Arithmetic domain.** Prices above one trillion US dollars per bitcoin are not accepted as
+    inputs. Payouts within the accepted prices are never capped. The inclusive maxima are
+    `100000000000000` cents per BTC, `1000000000000` whole USDT per BTC (strike or exact
+    quote), and `100000000000` premium ticks per contract. Use checked `u128` for amounts.
+    Compare before subtracting when payout can be zero, and round up using quotient and
+    remainder. Underlying integer prices and strikes must be positive. Only marks and refused
+    limits can be zero. An out-of-domain input is a typed quote gap or a durable
+    `price_domain` refusal with null `limit_ticks`, so the line never carries that price.
+    An out-of-domain calculation fails its ladder step. Positive sub-cent raw quotes can
+    be recorded. A computed zero-cent price is invalid. Keep rule 3's minimum strike grid
+    step even when the listing index is below it.
+
+    Vector. At the maximum fixing and minimum strike of 100,000 cents, a call owes
+    999999999000000 micro-USDT. Refuse both the previous counterexample of 10^38 cents and
+    the adjacent 100000000000001. At 8 contracts per account, 32 participants and 32 covered
+    shorts, even the conservative 256 paying lots bound gives less than 256 × 10^15 micro-USDT
+    payout and 256 × 10^19 for its conversion numerator. Each fee is at most 4,000.
+    Adding even this whole hypothetical credit to the format-2 BTC and USDT supply ceilings
+    (2,100,000,000,000,000 sats and 1,000,000,000,000,000,000 micro-USDT) fits with room.
+    Outside the series, conservation bounds the sum over all exchange accounts by total supply.
+    Check the bounds with `cargo +1.96.0 test --locked -p fbx-journal --test format3`.
+    [Supply ceilings](001c-record-format-2.md)
+
+38. **Upgrade, funding and admission.** Pin an already opened account outside the reserved
+    `ff` range as `settlement_house` in the upgrade. Before listing, fund it by a standard
+    `faucet_credit` after upgrade with its ordinary user and custody-house balance rows.
+    Inherit the faucet's day checks and enabled assets, including any BTC credit. Require USDT
+    among the enabled assets. A failed or ineligible claim leaves listing pending. The faucet's USDT ledger house pays the opening 10,000 USDT.
+    The pinned house can trade with its own funds and cover. Use its shared available USDT at
+    the event position for all float checks, including after a generation recovery.
+
+    For each new open short count existing covered contracts plus remaining accepted
+    opening shorts (including sealed), once each, plus the request. Required available
+    float is `30 × current admission index_cents × contracts` micro-USDT. The test reserves
+    zero float. Count only opening orders toward gross exposure in addition to positions,
+    and count accounts with live orders or positions toward participation. Apply guards
+    in order: remembered client answer, price domain, cutoff, valid nonzero lots and
+    premium, reference, collar/ceiling, self-trade, BTC cover kind, closing locks, caps,
+    available order funds, house float. Use `invalid_order` for zero lots/premium and
+    `stale_position` for unavailable close lots. Both sides obey the current premium ceiling.
+
+    Vectors. With A funded and B empty, a 40 USDT claim has cash only if A is pinned.
+    One prior short plus a new one with 700 USDT available passes at index 100,000
+    (600 required) and fails at 120,000 (720 required). Repeating the refused client ID
+    returns that answer after the balance rises.
+
+39. **Listing, cohort and cancel.** S1 uses phase 0 and the nearest eligible daily 08:00 UTC
+    expiry at least one hour away. List at the first usable dual sample after funding and
+    the prior series' archive. Cite that sample in the listing and use rule 3's grid.
+    The initial order cohort is the listing position. Each seal opens the next cohort
+    identified by that seal position. New orders can enter it while the sealed outcome is
+    pending. Skips leave the cohort and fee state alone. Journal known occupied skips in
+    slot order before the next seal or cutoff. Coalesce adjacent skips of the same reason
+    within the existing append bound. Treat recorded clock/availability causes and outside
+    observations as inputs. Apply spec 1's allocator and rotation (including opening-account
+    fallback), commitment encoding and priority, with the option book, rule version 1 and
+    the positions of the cohorts. The seal's envelope time is its healthy taken time. It
+    must be at or after schedule and strictly before the next slot and cutoff. Freeze the
+    mark current at that time, or encode null mark and reference. A missing mark holds
+    even an uncrossed batch. Otherwise calculate volume before applying the collar.
+
+    Cancel uses the owned order's sequence and cancels its entire remainder. A sealed
+    order records `queued:true`, `change:cancel` and null `queued_at`. Drain by queued
+    sequence after the complete outcome including IOC expiry. The final record names that
+    sequence and the target, with `cancel`, `already_filled`, `already_expired`, or
+    `already_cancelled`. A direct cancel on a known owned terminal order uses the same
+    terminal answer. Unknown or foreign targets never emit an option change. Cross-book
+    cancel-all keeps the inherited spot record and spot arrays, and adds the option changes
+    in accepted order sequence in the same transaction. Each initial option change cites
+    the initiating spot `cancel_all` sequence in `cancel_all`. A queued completion cites
+    the option queue record alone. This distinguishes a cross-book response from separate
+    direct cancels at the same writer time.
+
+    Vectors. Orders 7 and 8 with a skipped slot between admissions still tie at equal
+    price in the same cohort. Order 9 placed after seal 10 enters the next cohort and pays
+    nothing in seal 10's outcome. A queued two-lot IOC cancel after one lot fills returns
+    `already_expired`. After two fill it returns `already_filled`. A partly filled GTC
+    cancel removes one lot. A second queued cancel on that remainder returns `already_cancelled`.
+    A cancel-all at 12 followed by a queue at 13 on order 7 gives `cancel_all:12`.
+    The completion at 16 uses `queued_at:13` and a null `cancel_all`.
+
+40. **Reservations and position identity.** Open positions in ascending filled order
+    sequence across both sides. One opening position per filled opening order, identified
+    by its own position record sequence and zero-based contract ordinal. Close admission
+    locks the earliest unlocked (opening record sequence, ordinal) for the owner's side.
+    Fill takes the earliest of that order's own locks and releases short cover per closed
+    lot. Cancel or expiry unlocks remaining order-level funds or lots. Ordinals are never
+    reused or renumbered. Each position change cites its accepted order. Fill is one
+    record per filled order. Follow rules 10–11 for premium, fee, remainder and refunds.
+    The first outcome, including hold, uses or releases the arriving fee and makes a GTC
+    residual passive. The inherited USDT fee ledger receives fees once.
+
+    Vectors. A two-contract seller with a one-contract fill then cancel releases 100,000 sats
+    and leaves 100,000 as position cover. A two-lot buy at two ticks reserves 44,000 micros.
+    Its one-lot clear at one tick costs 14,000, releases 10,000 and leaves 20,000 reserved.
+    If opening lot 11 has ordinals 0 and 1 and lot 18 has ordinal 0, a two-lot close locks
+    11/0 and 11/1. Fill one then cancel: 11/1 precedes 18/0 among the survivors.
+
+41. **Observations and mark.** The two sources appear in Coinbase, OKX order. From the
+    first midpoint at or after upgrade, append one sample per UTC minute midpoint in slot
+    order. Choose the newest observation received by the slot, by provider time then capture
+    order. Apply rule 16 to that observation, including market status and time validity.
+    Keep both accepted quotes if their mids diverge. Otherwise use
+    `missing`, `invalid`, `out_of_domain` or `stale` for unusable inputs. An unhealthy clock
+    has two missing gaps and `clock_healthy:false`. Recover uncommitted lost slots as gaps.
+    Quotes use canonical positive exact decimals with at most 12 fractional digits and no
+    trailing zeroes. Excess precision is invalid. Use 12-place scaled integers and checked
+    operations for midpoint and distance comparisons. Apply age at capture, 10 seconds
+    inclusive. A valid sample supplies the mark from commit until the next scheduled
+    midpoint, exclusive. An invalid or missing minute makes the current mark unavailable.
+    Record the version 1 mark for each valid sample on an open series (including listing).
+
+    Use the sample slot as valuation time. Compute the adjacent minute log returns of
+    rule 17, in increasing slot order, over the preceding 24 hours including this sample.
+    Use `sqrt((sum_squared/count) × (365 × 24 × 60))`, clamp per rule 17 and round to
+    nearest ppm (ties down), or use the 700,000 ppm default. With that ppm converted to
+    volatility `v` and ACT/365 time `t`, compute `a=v×sqrt(t)`, `d=ln(S/K)/a`,
+    `d1=d+a/2`, `d2=d−a/2`, `N(z)=erfc(−z/sqrt(2))/2`, and
+    `(S×N(d1)−K×N(d2))/1000` in ticks from cent prices. Use 128-bit significands,
+    nearest-even rounding on each primitive and no fused operations. Use rule 7 for final
+    tick and band. The correctly rounded MPFR primitives specify the reference arithmetic.
+    S4 adds public greeks and IV. [MPFR reference](https://mpfr.org/mpfr-current/mpfr.html)
+
+    Vectors. 100,000 vs 100,600 diverges and preserves both prices. Receipt at
+    07:29:30.000001 misses the 07:29:30 slot. A newer non-trading observation gives an
+    invalid gap even when its immediate predecessor was tradable. With 719 returns use
+    700,000 ppm.
+    At `S=K=10000000` cents, 1,830 seconds remaining and 700,000 ppm, the mark
+    is 21 ticks and band [15,27]. Quantizing 21.5 gives 21, while 21.5001 gives 22.
+    A buy limit or a clearing candidate of 28 fails that band.
+
+42. **Fixing.** Evaluate at E, then each whole minute through E+6h inclusive.
+    Use due immutable midpoints or explicit gaps, even after recovery. Step 1 takes the
+    floor of the mean of valid dual indices. Step 2 keeps a valid dual value regardless of
+    anchor age. For other slots take the usable primary or the divergent mid nearer the
+    latest valid dual anchor at or before the slot. Exact distance ties go to Coinbase.
+    Use inclusive 2% and one-hour guards on the exact mid, round accepted mids down to cents,
+    discard zeroes, and floor the mean of the surviving slot cents. Both window steps check
+    count before longest gap. Skip steps 3 and 5. Step 4 uses the latest dual anchor at E
+    if up to two hours old. The listing sample supplies the terminal anchor if there is
+    no later dual index. If at E the anchor is strictly older than 24 hours, step 7
+    can resolve at E after steps 1, 2 and 4 fail. At later minutes, test step 6 first
+    on the 30 preceding midpoints, as step 1. If it fails, take step 7 when that evaluation's
+    latest dual anchor is over 24 hours old or at the deadline. Use the latest anchor
+    at that evaluation. No later window is eligible.
+
+    Store the decisive minute as `evaluated_at`. Evidence is the sorted sequence list of
+    the listing, the latest existing pre-window dual sample, and all midpoint records
+    from the first window through the decisive minute, exclusive of the minute itself.
+    Bit 0 of `valid_slots` denotes the oldest slot of the winning window, and anchor
+    steps set the mask to zero. Give one earlier failure per smaller step number,
+    using `coverage` before `gap`, `anchor` for step 4, `disabled` for 3 and 5,
+    and `deadline` when step 6 did not pass before step 7 resolved.
+
+    Vectors. Thirty slots at 140,000 give step 1 and mask 1073741823. 27 dual slots
+    with three consecutive gaps fail step 1 with `gap`. Three usable single-source
+    replacements give step 2. At anchor 100,000, 99,700 and 100,300 choose the Coinbase
+    mid. An out-of-domain source and a missing other source yield one slot gap. An
+    all-gap window with 79,900 from 40 minutes ago gives step 4. A passing deadline
+    window at 140,000 gives step 6. On a failed deadline window with anchor 100,000,
+    step 7 pays at 100,000. At E with the anchor 24 hours and one minute old and no
+    usable window, step 7 resolves immediately.
+
+43. **Cutoff and atomic groups.** Admission stops at cutoff by writer time. Finish a
+    timely seal and drain its cancels before the cutoff sweep. The cutoff transaction
+    expires every remaining order in accepted order sequence, releases its holds and
+    freezes positions. Settlement requires that completed freeze and committed fixing.
+    Set `last_seq` on cutoff, outcome and settlement to the inclusive final record of
+    that atomic group, even when it equals the header's sequence. Finish older durable
+    work and due spot work under rule 6, then settle before taking a later request. The
+    whole group has one generation, series and writer time. Append requires the endpoint in the same
+    call. Replay computes its members and end independently. Keep order and original
+    reserve in the same transaction, and persist releases with their causes.
+
+    Write an outcome's fills with their position changes in order sequence, rotations
+    in account order, IOC expiries in order sequence, then changed reserves in order
+    sequence and balances in account and BTC/USDT order. The cutoff uses the same
+    expiry and release order. The settlement writes exercises/assignments in opening
+    record order, conversions in pair order and changed balances. A balance row records
+    shared available and this series' order and position reserve subtotals once per
+    changed account and asset, including the fee ledger as applicable. The independent
+    replay treats these as derived checks.
+
+    Vectors. A timely 07:29:50 seal for two lots fills one after cutoff, releases only the
+    unfilled order part and retains filled cover. Header 20 with `last_seq:24` is incomplete
+    at 23 in both append and archive confirmation. If `S=K=10000000`, a lot closes, releases
+    100,000 sats and pays zero in both assets.
+
+44. **Scarce cash.** Sort surviving individual contracts separately on each side by
+    opening record sequence and ordinal, then pair equal ranks. Start with the pinned
+    house's available USDT and decrement it in that order. Apply rule 13 once per pair,
+    even when the house is also a trader. Net transfers to a shared account for ledger
+    posting only. A cash credit to the house as a holder does not replenish this
+    settlement's cash allocation. The conversion names both opening positions and their
+    zero-based ordinals and the three actual transfer legs. Its envelope names the
+    short owner. Derive unspent cover by subtraction. The exercise amount is the
+    cash-equivalent obligation. Zero payoff closes and returns all cover without conversion.
+
+    Vectors. Strike 100,000, fixing 10,100,000 and survivors 11/1 then 18/0 each owed
+    10,000 USDT with exactly that much float: 11/1 gets 10,000 USDT, 18/0 gets 99,010 sats,
+    the house gets 99,010 sats and each short gets 990 sats released. Swap the longs
+    and replay fails. With strike 100,000, fixing 20,000,000,000 and float 9,850 USDT,
+    give the long 9,850 USDT and 99,951 sats, the house 49 sats and the short zero
+    release. At 140,000 a full cash 40 USDT claim gives 28,572 sats to the house and
+    releases 71,428. Settlement has zero fee.
+
+45. **Restart and public cut.** Encoding 6 retains the inherited state plus the pinned house,
+    phases, series, required sample history, marks and fixing evidence, cohorts, rotation,
+    remembered client and cancel answers, orders, sealed inputs, queues, all owned holds
+    and surviving ordinals, and the settlement and publication cuts. Use the existing
+    envelope and chain anchor, canonical sorted JSON and decimal amounts for option
+    state. Order enumerated state by typed series ID, account ID, record position and
+    ordinal as appropriate. A snapshot covers a committed boundary. Restore validates
+    the digest and ancestry, cross-checks ownership and conservation, and replays the
+    tail. Validate snapshot plus tail against full replay. Confirm through `last_seq`
+    before publishing, and archive a series only after settlement confirmation.
+    Replaying a fixing or settlement advances the stage once. Recovery retains the
+    chosen active ancestry and the house identity on that ancestry.
+
+    Vectors. Restart between seal 10 and outcome 12 with the same frozen mark. Commit a
+    fixing at 14:02 after restart with `evaluated_at:14:00`. Restore after settlement
+    20–24 with confirmation through 23 and report pending publication with zero private
+    positions. After confirmation through 24 publish once, with archival citing 20.
+
+### S1 record inventory
+
+Each record has the format-3 envelope's generation, sequence, previous hash, writer time
+and account scope. The table includes the option kinds and their inherited entry points.
+
+| Kind | Facts | Replay decisions |
+| --- | --- | --- |
+| `format_upgrade` | Format-2 parent and settlement house | Active terms, pinned house, initial checkpoint |
+| `account_opened`, `faucet_credit`, `balance` | Trading account, faucet day and assets, user and faucet-house balances | Initial rotation, conserved opening float, shared funds |
+| `option_sample` | Slot, clock flag, ordered quotes or typed gaps | Index, marks, every fixing branch |
+| `option_listed` | Series, cutoff, expiry, phase, index, sample | Immutable contract, cohort, fallback |
+| `option_mark` | Series, sample, model version, index, volatility, mark and band | Admission and seal reference |
+| `option_order`, `option_order_rejected` | Client ID, effect, cover, quantity, limit, lifetime, mark and refusal | First answer, admission, priority and holds |
+| `cancel_all`, `option_order_change` | Spot results; option target, initiating cancel-all or queue link, expiry or terminal result | Cross-book cancel, drain, exact release |
+| `option_reserve` | Order, locked lot counts and held BTC/USDT | Owned order reserves |
+| `clock_sample`, `seal_skipped`, `option_skip_range` | Clock estimates, missed slot ranges and reasons | Seal eligibility and retained priority |
+| `option_seal` | Schedule, frozen mark and reference, model version, commitment | Cohort, rotation, price and cutoff |
+| `option_outcome` | Seal, price, volume, hold and atomic end | Verify auction and complete confirmation |
+| `option_fill`, `option_rotation` | Seal, order, lots, price and fee; account rotation | Transfers, fee and future priority |
+| `option_position` | Originating order, opening lot, side, quantity and action | FIFO locks and settlement IDs |
+| `option_balance` | Asset, shared available and series reserve subtotals | Exact accounting and conservation |
+| `option_cutoff` | Cutoff and atomic end | Order expiry and position freeze |
+| `option_fixing` | Expiry, decisive minute, evidence, mask, failures and price | First eligible fix |
+| `option_settlement` | Fixing, per-contract payout, lots and atomic end | Exactly-once settlement and publication |
+| `option_exercise` | Opening lot, owner, side, quantity and obligation | Exercise, assignment or worthless close |
+| `option_conversion` | Paired opening lots and ordinals, three transfer legs | Cash priority, holder credit and cover release |
+| `segment_confirmed`, `option_archived` | Confirmed frontier; series and settlement ID | Public cut and listing eligibility |
+| `snapshot`, `region_loss_recovery` | Covered position, encoding and digest; selected ancestor and lost-segment evidence | Restore, retain terms and replay the tail |
+| Inherited spot and custody kinds | Original format-2 bodies | Shared balances, fees and durable spot work |
+
+The S1 journey is decidable from the active chain given its recorded clock and outside
+inputs. The chain cannot prove the authenticity or completeness of outside captures.
+Part (b) still implements and verifies economic replay, encoding-6 bytes, numerical
+conformance and the writer capacity gate. Format validation here uses PostgreSQL's JSON
+operators and the existing decimal wire representation. [PostgreSQL JSON reference](https://www.postgresql.org/docs/17/functions-json.html)

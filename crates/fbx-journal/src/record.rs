@@ -96,6 +96,8 @@ pub enum Body {
     OptionsUpgrade {
         /// The cut from which the format-3 generation continues.
         parent: Checkpoint,
+        /// The trading account that funds cash exercise.
+        settlement_house: AccountId,
     },
     /// An option-specific record of format 3.
     Option(Box<OptionEvent>),
@@ -461,6 +463,7 @@ struct OptionsUpgradeWire {
     parent_gen: String,
     parent_hash: String,
     parent_seq: u64,
+    settlement_house: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -615,11 +618,15 @@ impl Body {
                     rule_version: *rule_version,
                 })
             }
-            Self::OptionsUpgrade { parent } => to_value(&OptionsUpgradeWire {
+            Self::OptionsUpgrade {
+                parent,
+                settlement_house,
+            } => to_value(&OptionsUpgradeWire {
                 parent_gen: format!("{:032x}", parent.position.generation().get()),
                 parent_hash: parent.hash.to_string(),
                 parent_seq: parent.position.seq(),
                 from_format: RecordFormat::Two.number(),
+                settlement_house: format!("{:032x}", settlement_house.get()),
             }),
             Self::Option(event) => event.body_value(),
             Self::BookListed => Ok(listing(format)),
@@ -755,6 +762,7 @@ impl Body {
             ));
         }
         Ok(Self::OptionsUpgrade {
+            settlement_house: AccountId::new(parse_hex128(&wire.settlement_house)?),
             parent: Checkpoint::new(
                 Position::new(
                     Generation::new(parse_hex128(&wire.parent_gen)?),
@@ -1003,7 +1011,13 @@ impl Record {
     fn check_custody(&self) -> Result<(), JournalError> {
         match &self.body {
             Body::Custody(event) => event.check(self.account),
-            Body::Option(event) => event.check(self.account),
+            Body::Option(event) => event.check(self.account, self.position.seq(), self.time),
+            Body::OptionsUpgrade {
+                settlement_house, ..
+            } if is_ledger(*settlement_house) => Err(JournalError::new(
+                "a settlement house must be a trading account",
+                self.position,
+            )),
             Body::CustodyBalance(balance) => balance.check(self.account),
             Body::SegmentConfirmed { last, .. } if self.account.is_some() || last.seq() == 0 => {
                 Err(JournalError::new(
@@ -1149,10 +1163,10 @@ impl Record {
                     self.position,
                 ))
             }
-            Body::OptionsUpgrade { parent } if parent.position.seq() == 0 => Err(
+            Body::OptionsUpgrade { parent, .. } if parent.position.seq() == 0 => Err(
                 JournalError::new("format 3 requires a format-2 parent", self.position),
             ),
-            Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent }
+            Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent, .. }
                 if parent.position.generation() == self.position.generation()
                     || parent.position.seq().checked_add(1) != Some(self.position.seq())
                     || self.prev != parent.hash =>

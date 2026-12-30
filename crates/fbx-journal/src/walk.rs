@@ -148,7 +148,7 @@ impl<'a> Store<'a> {
                         .map(|k| k.generation())
                         .collect::<BTreeSet<_>>(),
                 )),
-                Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent } => {
+                Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent, .. } => {
                     Some((*parent, BTreeSet::new()))
                 }
                 Body::Launch { .. }
@@ -397,7 +397,7 @@ impl Store<'_> {
             if let Some(rails) = rails_set_by(&first) {
                 return Some(rails);
             }
-            let (Body::RegionLossRecovery { parent, .. } | Body::OptionsUpgrade { parent }) =
+            let (Body::RegionLossRecovery { parent, .. } | Body::OptionsUpgrade { parent, .. }) =
                 first.body
             else {
                 return None;
@@ -430,7 +430,7 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
         Body::Launch { .. } => !launch_due,
         Body::RegionLossRecovery { parent, .. }
         | Body::FormatUpgrade { parent, .. }
-        | Body::OptionsUpgrade { parent } => {
+        | Body::OptionsUpgrade { parent, .. } => {
             *parent != end || record.position.generation() == end.position.generation()
         }
         Body::Option(_)
