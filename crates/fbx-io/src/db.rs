@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use fbx_core::AccountId;
 use fbx_journal::{
-    Body, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
+    Body, Checkpoint, Generation, Position, Record, RecordFormat, RecordHash, Segment, SegmentKey,
+    UtcMicros,
 };
 use tokio_postgres::{Client, GenericClient, NoTls};
 
@@ -14,6 +15,24 @@ use crate::Schema;
 use crate::error::IoError;
 use crate::rebuild::Built;
 use crate::trace::{Event, Trace};
+
+fn append_statement(records: &[Record]) -> Result<&'static str, IoError> {
+    let format_3 = |record: &Record| record.format == RecordFormat::Three;
+    if records.first().is_some_and(format_3) {
+        if !records.iter().all(format_3) {
+            return Err(IoError::invalid(
+                "an append cannot mix format 3 with earlier formats",
+            ));
+        }
+        Ok("SELECT public.fbx_append_format_3_s1($1, $2)")
+    } else if records.iter().any(format_3) {
+        Err(IoError::invalid(
+            "an append cannot mix format 3 with earlier formats",
+        ))
+    } else {
+        Ok("SELECT fbx_append($1, $2)")
+    }
+}
 
 mod embedded {
     refinery::embed_migrations!("migrations");
@@ -772,13 +791,14 @@ impl JournalDb {
     /// and fails with [`IoError::is_transaction_timeout`].
     pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
         self.statement()?;
+        let statement = append_statement(records)?;
         bounded(self.bounds.statement, async {
             let lines = records
                 .iter()
                 .map(Record::to_line)
                 .collect::<Result<Vec<_>, _>>()?;
             self.client
-                .execute("SELECT fbx_append($1, $2)", &[&self.epoch, &lines])
+                .execute(statement, &[&self.epoch, &lines])
                 .await
                 .map_err(IoError::from_database)?;
             Ok(())
@@ -807,6 +827,7 @@ impl JournalDb {
     ) -> Result<bool, IoError> {
         self.statement()?;
         let epoch = self.epoch;
+        let statement = append_statement(records)?;
         let lines = records
             .iter()
             .map(Record::to_line)
@@ -843,7 +864,7 @@ impl JournalDb {
             }
             let appended = self
                 .client
-                .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+                .execute(statement, &[&epoch, &lines])
                 .await
                 .map(|_| true)
                 .map_err(IoError::from_database);
@@ -1536,6 +1557,31 @@ impl JournalDb {
         let account = format!("{:032x}", account.get());
         Ok(self
             .lines(NEWEST_BALANCE, &[&account, &asset, &seq_param(through)?])
+            .await?
+            .pop())
+    }
+
+    /// The latest option balance for an account and asset within one journal suffix.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn newest_option_balance(
+        &self,
+        account: AccountId,
+        asset: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<Record>, IoError> {
+        let account = format!("{:032x}", account.get());
+        Ok(self
+            .lines(
+                "SELECT line FROM journal WHERE kind = 'option_balance'
+                AND (line::jsonb ->> 'account') = $1
+                AND (line::jsonb -> 'body' ->> 'asset') = $2 AND seq > $3 AND seq <= $4
+                ORDER BY seq DESC LIMIT 1",
+                &[&account, &asset, &seq_param(after)?, &seq_param(through)?],
+            )
             .await?
             .pop())
     }

@@ -18,6 +18,8 @@ use crate::ledgers::{
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
+pub(crate) mod options;
+
 #[cfg(test)]
 mod outcome_size_tests;
 #[cfg(test)]
@@ -235,7 +237,7 @@ impl Tx {
         }
     }
 
-    fn next(&self) -> Result<u64, WriterError> {
+    pub(crate) fn next(&self) -> Result<u64, WriterError> {
         self.chain
             .head()
             .position
@@ -286,6 +288,7 @@ pub(crate) type Sums = BTreeMap<u64, (Generation, i128)>;
 #[derive(Debug)]
 pub(crate) struct Book {
     pub(crate) engine: Engine,
+    pub(crate) options: Option<options::Options>,
     /// The seal position of each batch the book has sealed, by batch id.
     pub(crate) batches: BTreeMap<u64, Position>,
     /// Whether the book has switched to encoding 5 and keeps only the batches K names (spec
@@ -445,6 +448,7 @@ impl Book {
     pub(crate) fn new() -> Self {
         Self {
             engine: Engine::new(EngineConfig::spec1()),
+            options: None,
             batches: BTreeMap::new(),
             pruned: false,
             sealed: None,
@@ -2895,6 +2899,13 @@ impl Book {
         request: Request,
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
+        if self
+            .options
+            .as_ref()
+            .is_some_and(options::Options::settlement_due)
+        {
+            return Err(WriterError::refused("finish due option settlement first"));
+        }
         match &request {
             Request::Faucet(..) | Request::Modify { .. } => self.refuse_on_mainnet()?,
             Request::Cancel { account, .. } | Request::CancelAll(account) => {
@@ -2909,6 +2920,9 @@ impl Book {
             Request::OpenAccount(account) => Ok(match self.engine.open_account(account, seq) {
                 Ok(()) => {
                     tx.push(Some(account), Body::AccountOpened)?;
+                    if let Some(options) = self.options.as_mut() {
+                        options.mark_account_opened(account);
+                    }
                     done(Reply::Done)
                 }
                 Err(reason) => done(Reply::Rejected(reason)),
@@ -2965,7 +2979,7 @@ impl Book {
                 let Reply::CancelAll { cancelled, queued } = &answer.reply else {
                     return Err(WriterError::unexpected(format!("{:?}", answer.reply)));
                 };
-                tx.push(
+                let cancel_all = tx.push(
                     Some(account),
                     Body::CancelAll {
                         cancelled: numbers(cancelled)?,
@@ -2973,6 +2987,9 @@ impl Book {
                     },
                 )?;
                 self.balances(&before, tx, false)?;
+                if let Some(options) = self.options.as_mut() {
+                    options.cancel_all(tx, self.engine.ledger_mut(), account, cancel_all.seq())?;
+                }
                 Ok(answer)
             }
         }
@@ -3030,6 +3047,9 @@ impl Book {
                     house_balance(c.asset, ledgers.house(c.asset)),
                 )?;
             }
+        }
+        if let Some(options) = self.options.as_mut() {
+            options.mark_funded(account);
         }
         Ok(done(Reply::Done))
     }
@@ -3135,6 +3155,15 @@ impl Book {
         scheduled: UtcMicros,
         reference: Option<Price>,
     ) -> Result<Position, WriterError> {
+        if self
+            .options
+            .as_ref()
+            .is_some_and(|options| options.pending_seal() || options.draining())
+        {
+            return Err(WriterError::refused(
+                "finish durable option work before sealing spot",
+            ));
+        }
         let batch = Position::new(tx.chain.head().position.generation(), tx.next()?);
         self.engine.seal(BatchId::new(batch.seq()), reference)?;
         self.batches.insert(batch.seq(), batch);
@@ -3220,7 +3249,7 @@ impl Book {
     /// account from `before` (record format 2, section 3; amended 2026-11-14).
     fn fee_ledger(&self, tx: &mut Tx, before: u128) -> Result<(), WriterError> {
         let fees = self.engine.ledger().fee_account();
-        if tx.chain.format() != RecordFormat::Two || fees == before {
+        if tx.chain.format() == RecordFormat::One || fees == before {
             return Ok(());
         }
         let available = i128::try_from(fees)
@@ -3301,7 +3330,7 @@ impl Book {
                 clock_error_ns,
             },
         )?;
-        if tx.chain.format() == RecordFormat::Two && self.confirmed.unconfirmed.is_none() {
+        if tx.chain.format() != RecordFormat::One && self.confirmed.unconfirmed.is_none() {
             self.confirmed.unconfirmed = Some(outcome);
         }
         if let Some(f) = fills {
