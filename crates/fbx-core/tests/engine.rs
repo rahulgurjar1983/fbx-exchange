@@ -143,6 +143,55 @@ fn accepted(answer: &Answer) -> OrderId {
 }
 
 #[test]
+fn spot_ledger_preserves_reserves_and_fees_through_restore() {
+    let mut w = Writer::new();
+    let first = w.place(A, 1, Side::Buy, 10_000_000, 3);
+    let buy = accepted(&first);
+    let sell = accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    w.seal();
+    let (queued_at, queued) = w.cancel(A, buy);
+    assert_eq!(queued.reply, Reply::Queued { order: buy });
+    assert_eq!(w.engine.ledger().funds(A).usdt_reserved, 30_004_000);
+    assert_eq!(w.engine.ledger().funds(B).btc_reserved, 10_000);
+
+    let state = w.engine.state();
+    w.engine = Engine::from_state(w.engine.config(), state.clone());
+    assert_eq!(w.engine.state(), state);
+    assert_eq!(w.engine.ledger().fee_account(), 0);
+    let applied = w.engine.outcome().expect("settle restored batch");
+    assert!(matches!(applied.outcome, Outcome::Clear(_)));
+    assert_eq!(applied.fees.get(&buy), Some(&FEE));
+    assert_eq!(applied.fees.get(&sell), Some(&FEE));
+    assert_eq!(w.engine.ledger().funds(A).usdt_reserved, 20_000_000);
+    assert_eq!(w.engine.ledger().funds(B).btc_reserved, 0);
+    assert_eq!(
+        w.drain(),
+        vec![(queued_at, Reply::Cancelled { order: buy })]
+    );
+    assert!(w.engine.open_orders(A).is_empty());
+    assert!(w.engine.open_orders(B).is_empty());
+    assert_eq!(w.place(A, 1, Side::Buy, 10_000_000, 3), first);
+    assert_eq!(w.engine.faucet(A, 0), Err(Reject::FaucetUsed));
+    assert_eq!(
+        w.engine.ledger().funds(A),
+        Funds {
+            usdt_available: USDT_FAUCET_MICROS - 10_000_000 - FEE,
+            btc_available: u128::from(BTC_FAUCET_SATS + LOT_SATS),
+            ..Funds::default()
+        },
+    );
+    assert_eq!(
+        w.engine.ledger().funds(B),
+        Funds {
+            usdt_available: USDT_FAUCET_MICROS + 10_000_000 - FEE,
+            btc_available: u128::from(BTC_FAUCET_SATS - LOT_SATS),
+            ..Funds::default()
+        },
+    );
+    assert_eq!(w.engine.ledger().fee_account(), 2 * FEE);
+}
+
+#[test]
 fn an_order_before_the_seal_joins_this_batch_and_one_after_joins_the_next() {
     let mut w = Writer::new();
     let before = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 5));

@@ -11,12 +11,14 @@ mod allocate;
 /// prices come in as inputs, so a replay of the same inputs gives the same state.
 pub mod engine;
 mod error;
+mod ledger;
 mod outcome;
 mod price;
 mod rotation;
 mod types;
 
 pub use error::ClearError;
+pub use ledger::Ledger;
 pub use outcome::{Batch, Clear, Collar, HoldReason, Outcome, clear};
 pub use price::curves;
 pub use rotation::Rotation;

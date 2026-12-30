@@ -797,7 +797,7 @@ impl Book {
     pub(crate) fn conserved(&self) -> Result<(), WriterError> {
         self.ledgers
             .as_ref()
-            .map_or(Ok(()), |l| l.conserved(self.engine.fee_account()))
+            .map_or(Ok(()), |l| l.conserved(self.engine.ledger().fee_account()))
     }
 
     fn custody(&self) -> Result<&Ledgers, WriterError> {
@@ -1375,7 +1375,7 @@ impl Book {
                 (
                     a,
                     Holding {
-                        funds: self.engine.funds(a),
+                        funds: self.engine.ledger().funds(a),
                         owed: self.debts(a),
                         held: self.holds(a),
                     },
@@ -1430,7 +1430,7 @@ impl Book {
         for (account, old) in before {
             self.repay(*account)?;
             let new = Holding {
-                funds: self.engine.funds(*account),
+                funds: self.engine.ledger().funds(*account),
                 owed: self.debts(*account),
                 held: self.holds(*account),
             };
@@ -3219,7 +3219,7 @@ impl Book {
     /// Writes the USDT fee ledger's balance at the end of a block whose cause changed the fee
     /// account from `before` (record format 2, section 3; amended 2026-11-14).
     fn fee_ledger(&self, tx: &mut Tx, before: u128) -> Result<(), WriterError> {
-        let fees = self.engine.fee_account();
+        let fees = self.engine.ledger().fee_account();
         if tx.chain.format() != RecordFormat::Two || fees == before {
             return Ok(());
         }
@@ -3290,7 +3290,7 @@ impl Book {
             }
         }
         let before = self.funds(sealed.values().map(|(account, _)| *account));
-        let fees_before = self.engine.fee_account();
+        let fees_before = self.engine.ledger().fee_account();
         let effects = self.engine.apply_outcome(fills)?;
         let outcome = tx.push(
             None,
