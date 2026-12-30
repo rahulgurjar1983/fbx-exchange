@@ -24884,7 +24884,10 @@ async fn a_guest_key_is_funded_once_and_cannot_use_custody() {
     };
     let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
-    assert_eq!(balance["usdt_available"], json!("10000.000000"));
+    assert_eq!(
+        balance["usdt_available"],
+        json!(fbx_core::engine::USDT_FAUCET_MICROS.to_string())
+    );
     let (status, claim) = s.call(&key, "POST", "/v1/faucet", Value::Null).await;
     assert_eq!((status, claim["code"].as_str()), (409, Some("faucet_used")));
     let (status, _) = s.call(&key, "GET", "/v1/deposits", Value::Null).await;
@@ -24963,7 +24966,10 @@ async fn guest_browser_creation_and_writes_require_the_visitors_origin_and_csrf(
     let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(
         (status, &balance["usdt_available"]),
-        (200, &json!("10000.000000"))
+        (
+            200,
+            &json!(fbx_core::engine::USDT_FAUCET_MICROS.to_string())
+        )
     );
     let (status, _, _) = s
         .with_cookie(cookie, "GET", "/v1/deposits", &[], &Value::Null)
@@ -25138,17 +25144,25 @@ async fn guest_expiry_and_production_refuse_guest_credentials() {
 async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
     let s = server().await;
     let identity = connect(&s.parts.identity_admin).await;
-    identity.execute(
-        "INSERT INTO guest_quota (kind, subject, window_start, n) VALUES +         ('unit_day', '127.0.0.1', date_trunc('day', now() AT TIME ZONE 'UTC'), $1)",
-        &[&fbx_budget::GUESTS_PER_UNIT_DAY],
-    ).await.expect("a network used its daily places");
+    identity
+        .execute(
+            "INSERT INTO guest_quota (kind, subject, window_start, n) \
+         VALUES ('unit_day', '127.0.0.1', date_trunc('day', now(), 'UTC'), $1)",
+            &[&fbx_budget::GUESTS_PER_UNIT_DAY],
+        )
+        .await
+        .expect("a network used its daily places");
     let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
     assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
-    identity.execute(
-        "INSERT INTO guest_quota (kind, subject, window_start, n) VALUES +         ('day', '', date_trunc('day', now() AT TIME ZONE 'UTC'), $1)",
-        &[&fbx_budget::GUESTS_PER_DAY],
-    ).await.expect("the exchange used its daily places");
-    let (status, _) = s
+    identity
+        .execute(
+            "INSERT INTO guest_quota (kind, subject, window_start, n) \
+         VALUES ('day', '', date_trunc('day', now(), 'UTC'), $1)",
+            &[&fbx_budget::GUESTS_PER_DAY],
+        )
+        .await
+        .expect("the exchange used its daily places");
+    let (status, body) = s
         .http
         .send(
             s.addr,
@@ -25158,7 +25172,8 @@ async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
             Vec::new(),
         )
         .await;
-    assert_eq!(status, 429);
+    let answer: Value = serde_json::from_slice(&body).expect("a quota refusal");
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
 }
 
 #[tokio::test]
