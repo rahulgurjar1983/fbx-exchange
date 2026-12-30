@@ -1637,7 +1637,7 @@ def market_depth_stays_near_the_middle(run):
         expect(band).to_contain_text("3.0000 BTC offer outside the band")
         expect(page.locator("#mk-bids tbody tr")).to_have_count(3)
         expect(page.locator("#mk-asks tbody tr")).to_have_count(2)
-        expect(page.locator("#mk-bids")).not_to_contain_text("1.00")
+        expect(page.locator("#mk-bids td").filter(has_text=re.compile(r"^1\.00$"))).to_have_count(0)
         expect(page.locator("#mk-bids tbody tr").first).to_contain_text("47999.00")
         low = float(page.locator("#mk-depth-chart").get_attribute("data-low"))
         high = float(page.locator("#mk-depth-chart").get_attribute("data-high"))
@@ -1648,7 +1648,7 @@ def market_depth_stays_near_the_middle(run):
         toggle.click()
         expect(toggle).to_have_attribute("aria-pressed", "true")
         expect(page.locator("#mk-bids tbody tr")).to_have_count(4)
-        expect(page.locator("#mk-bids")).to_contain_text("1.00")
+        expect(page.locator("#mk-bids td").filter(has_text=re.compile(r"^1\.00$"))).to_have_count(1)
         expect(page.locator("#mk-depth-chart")).to_have_attribute("data-low", "1")
         expect(band).to_contain_text("Showing all depth")
         if page.evaluate(NO_SIDEWAYS) > 0:
