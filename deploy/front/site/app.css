@@ -1739,11 +1739,11 @@ body:has(.trading) .whatsnew {
 }
 
 @media (min-width: 64rem) {
-  body:not(:has(.trading)) .sitenav {
+  body.sitetop:not(:has(.trading)) .sitenav {
     display: flex;
   }
 
-  body:not(:has(.trading)) .sitemenu {
+  body.sitetop:not(:has(.trading)) .sitemenu {
     display: none;
   }
 }
