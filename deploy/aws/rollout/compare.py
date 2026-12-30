@@ -320,6 +320,8 @@ def judge(directory, spec, budget):
         j.fail("signup", f"the sign-up probe did not prove sign-up {state} (an uninvited registration answered by {'Kratos with 400' if state == 'open' else 'the proxy with 403 invite'}): {signup.strip()[:160] or 'no answer'}")
     if fact(fac_a, "listeners") != LISTENERS:
         j.fail("listeners", f"listening sockets {fact(fac_a, 'listeners')}, want exactly {LISTENERS}")
+    if fact(fac_a, "visitor_counter") != "active":
+        j.fail("logs", f"the visitor counter (fbx-visitor-count) is {fact(fac_a, 'visitor_counter') or 'unread'} after the rollout, want active")
     if fact(fac_a, "listen_settings") != "none":
         j.fail("listeners", f"listener settings {fact(fac_a, 'listen_settings')}")
     wanted = ("true",) if sign_up == "open" else ("false", "unset")
