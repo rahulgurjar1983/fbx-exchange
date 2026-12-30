@@ -772,6 +772,7 @@ def leaderboard_journey(run, page):
     expect(page.locator("#lb-ranked-head")).to_contain_text("Risk score")
     expect(own.locator("td").nth(1)).to_have_text(name)
     challenge_journey(run, page, name)
+    challenge_warming_journey(run, name)
     page.goto("/leaderboard/")
     expect(page.locator("#lb-me-line")).to_contain_text(name)
     page.get_by_label("Hide me from the leaderboard").check()
@@ -844,6 +845,27 @@ def challenge_journey(run, signed_in, name):
         fail("the share text lacks the account's public name or challenge link")
     passed("the challenge scores, start and share work at phone and desktop widths")
     challenge_curl(signed_in, lines[1:])
+
+
+def challenge_warming_journey(run, name):
+    for path in ("/", "/challenge/"):
+        ctx, page = run.context()
+
+        def warming(route):
+            response = route.fetch()
+            body = response.json()
+            body["warming"] = True
+            route.fulfill(response=response, json=body)
+
+        page.route("**/v1/leaderboard?period=week*", warming)
+        page.goto(path)
+        scope = page.locator("#front-challenge" if path == "/" else "#challenge-page")
+        expect(scope).to_contain_text("Scores are still catching up after a restart")
+        expect(scope).to_contain_text("house-bot")
+        expect(scope).to_contain_text(name)
+        expect(scope).not_to_contain_text("Scores are loading")
+        run.close(ctx)
+    passed("the challenge shows the scores it holds, with a catching-up line, while the board is warming")
 
 
 def challenge_curl(page, lines):
