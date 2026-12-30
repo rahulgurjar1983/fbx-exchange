@@ -3,6 +3,7 @@
 (() => {
   const WEEK = "/v1/leaderboard?period=week&limit=5";
   const REFRESH_MS = 30000;
+  const CATCHING_UP = "Scores are still catching up after a restart.";
   const money = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const gap = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1,
     signDisplay: "always", useGrouping: false });
@@ -119,7 +120,10 @@
       const numbers = block.querySelector("[data-challenge-scores]");
       if (state === "absent") block.remove();
       else if (state === "ready") scores(numbers, challenge);
-      else numbers.replaceChildren(el("p", state === "warming" ? "Scores are loading." : "Scores are out of reach. Trying again soon."));
+      else if (state === "warming") {
+        scores(numbers, challenge);
+        numbers.prepend(el("p", CATCHING_UP));
+      } else numbers.replaceChildren(el("p", "Scores are out of reach. Trying again soon."));
     });
   }
 
@@ -179,14 +183,18 @@
       $("challenge-status").textContent = {
         absent: "There is no challenge on this exchange.",
         error: "Scores are out of reach. Trying again soon.",
-        warming: "Scores are loading.",
+        warming: CATCHING_UP,
         ready: "",
       }[state];
       if (challenge && page.hidden) start();
       page.hidden = state === "absent" || (page.hidden && !challenge);
       $("challenge-money").hidden = page.hidden;
       setLinks(!page.hidden);
-      if (state === "ready") {
+      if (state === "warming") {
+        scores(page.querySelector("[data-challenge-scores]"), challenge);
+        $("challenge-last").replaceChildren();
+        $("challenge-share").hidden = true;
+      } else if (state === "ready") {
         scores(page.querySelector("[data-challenge-scores]"), challenge);
         $("challenge-last").replaceChildren(top(challenge.last_week, true));
         share(challenge.this_week);
