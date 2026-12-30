@@ -362,6 +362,58 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    async fn head_of(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut seen = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") {
+            assert_eq!(
+                stream.read(&mut byte).await.unwrap(),
+                1,
+                "the head ended early"
+            );
+            seen.push(byte[0]);
+        }
+        String::from_utf8(seen).unwrap().to_ascii_lowercase()
+    }
+
+    async fn plain_server(
+        router: Router,
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let bound = bind(vec![("public", address(), None)]).await.unwrap();
+        let public = bound[0].socket.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve(bound, vec![router], async {
+            let _ = stopped.await;
+            Ok(())
+        }));
+        (public, stop, task)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_sent_before_the_request_body_arrives_closes_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let refusing = fbx_api::unavailable::holding(fbx_api::unavailable::State::Standby);
+        let (public, stop, task) = plain_server(refusing).await;
+        let mut stream = tokio::net::TcpStream::connect(public).await.unwrap();
+        stream
+            .write_all(b"POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        let head = head_of(&mut stream).await;
+        assert!(head.starts_with("http/1.1 503"), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+        let _ = stream.write_all(b"hello").await;
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn unconfigured_internal_listeners_are_not_served() {
         let bound = bind(vec![("public", address(), None)]).await.unwrap();
