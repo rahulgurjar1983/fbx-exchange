@@ -1494,6 +1494,7 @@ SITE_PAGES = [("/", "Trade"), ("/docs/", "API and agents"), ("/docs/quickstart/"
 
 def site_on_other_pages(run):
     ctx, page = run.context(viewport=DESKTOP)
+    problems = []
     for size in (NARROW, PHONE, DESKTOP):
         page.set_viewport_size(size)
         reference = None
@@ -1508,7 +1509,7 @@ def site_on_other_pages(run):
             if reference is None:
                 reference = boxes
             elif boxes != reference:
-                b.fail(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
+                problems.append(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
             use_inline = size == DESKTOP
             if use_inline:
                 nav = page.get_by_role("navigation", name="Site", exact=True)
@@ -1524,8 +1525,10 @@ def site_on_other_pages(run):
             sideways = page.evaluate(NO_SIDEWAYS)
             small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
             if seen != wanted or marked != [current] or sideways > 0 or small:
-                b.fail(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
+                problems.append(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {current}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
+    if problems:
+        b.fail("\n".join(problems))
     b.passed("shared header: all pages match the front page's wordmark, money pill and navigation at 320, 390 and 1280 px")
 
 

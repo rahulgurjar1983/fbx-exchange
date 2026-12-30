@@ -1611,6 +1611,7 @@ body:not(:has(.trading)) .sitebar {
   top: auto;
   right: auto;
   margin-left: auto;
+  height: calc(var(--size-bar) - var(--border-width));
 }
 
 .sitebar.sitebar-late,
