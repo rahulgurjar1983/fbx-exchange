@@ -35,6 +35,7 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+mod agent_league;
 mod batch_start;
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
@@ -25096,7 +25097,7 @@ async fn guest_browser_creation_and_writes_require_the_visitors_origin_and_csrf(
 }
 
 #[tokio::test]
-async fn guest_creation_counts_browser_and_machine_requests_against_one_network() {
+async fn agent_league_api_guests_have_a_separate_admission_and_funding_allowance() {
     let Page { s, write, .. } = page_server(true).await;
     let origin = write
         .iter()
@@ -25108,33 +25109,20 @@ async fn guest_creation_counts_browser_and_machine_requests_against_one_network(
         .send(s.addr, "POST", "/v1/guest/browser", &[origin], Vec::new())
         .await;
     assert_eq!(status, 200);
-    for _ in 0..2 {
-        let (status, _) = s.call_unsigned("POST", "/v1/guest").await;
-        assert_eq!(status, 200);
-    }
-    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
-    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
-}
-
-#[tokio::test]
-async fn guest_refused_by_the_network_faucet_quota_offers_sign_up() {
-    let s = server().await;
     let admin = connect(&s.parts.identity_admin).await;
-    let limit = i32::try_from(fbx_budget::FAUCET_PER_UNIT).expect("faucet limit fits the database");
     admin
         .execute(
             "INSERT INTO competition_faucet (day, kind, subject, n) \
-             VALUES ((now() AT TIME ZONE 'UTC')::date, 'network', '127.0.0.1', $1)",
-            &[&limit],
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 'network', '127.0.0.1', $1) \
+         ON CONFLICT (day, kind, subject) DO UPDATE SET n = EXCLUDED.n",
+            &[&i32::try_from(fbx_budget::FAUCET_PER_UNIT).expect("faucet limit")],
         )
         .await
-        .expect("the network has reached its daily faucet limit");
-    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
-    assert_eq!(
-        (status, answer["code"].as_str()),
-        (429, Some("faucet_rate"))
-    );
-    assert_eq!(answer["signup"].as_str(), Some("/#signup"), "{answer}");
+        .expect("the human faucet is at its limit");
+    for _ in 0..4 {
+        let (status, reply) = s.call_unsigned("POST", "/v1/guest").await;
+        assert_eq!(status, 200, "{reply}");
+    }
 }
 
 #[tokio::test]
@@ -25280,24 +25268,30 @@ async fn guest_expiry_and_production_refuse_guest_credentials() {
 }
 
 #[tokio::test]
-async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
+async fn agent_league_api_guest_daily_limits_name_the_retry_and_sign_up() {
     let s = server().await;
     let identity = connect(&s.parts.identity_admin).await;
     identity
         .execute(
             "INSERT INTO guest_quota (kind, subject, window_start, n) \
-         VALUES ('unit_day', '127.0.0.1', date_trunc('day', now(), 'UTC'), $1)",
-            &[&fbx_budget::GUESTS_PER_UNIT_DAY],
+         VALUES ('api_unit_day', '127.0.0.1', date_trunc('day', now(), 'UTC'), $1)",
+            &[&i32::MAX],
         )
         .await
         .expect("a network used its daily places");
     let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
     assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(answer["signup"], "/#signup");
+    assert!(
+        answer["retry_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with("T00:00:00Z"))
+    );
     identity
         .execute(
             "INSERT INTO guest_quota (kind, subject, window_start, n) \
-         VALUES ('day', '', date_trunc('day', now(), 'UTC'), $1)",
-            &[&fbx_budget::GUESTS_PER_DAY],
+         VALUES ('api_day', '', date_trunc('day', now(), 'UTC'), $1)",
+            &[&i32::MAX],
         )
         .await
         .expect("the exchange used its daily places");
@@ -25313,6 +25307,12 @@ async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
         .await;
     let answer: Value = serde_json::from_slice(&body).expect("a quota refusal");
     assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(answer["signup"], "/#signup");
+    assert!(
+        answer["retry_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with("T00:00:00Z"))
+    );
 }
 
 #[tokio::test]

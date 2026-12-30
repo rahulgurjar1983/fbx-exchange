@@ -164,6 +164,18 @@ async fn start(p: Parts, journal: &Client) -> Server {
         "large journal: inserted and analyzed {inserted} rows in {:?}",
         started.elapsed()
     );
+    identity.execute(
+        "INSERT INTO agent_profile (account, name, model) VALUES ($1, 'Fixture-Agent', 'fixture')",
+        &[&A.get().to_be_bytes().as_slice()],
+    ).await.expect("an agent at the journal head");
+    let order: i64 = journal.query_one(
+        "SELECT max(seq) FROM journal WHERE kind = 'order_accepted' AND line::jsonb ->> 'account' = $1",
+        &[&format!("{:032x}", A.get())],
+    ).await.expect("the latest fixture order").get(0);
+    identity.execute(
+        "INSERT INTO agent_note (account, anchor, anchor_gen, order_note, note) VALUES ($1, $2, $3, true, 'Fixture note')",
+        &[&A.get().to_be_bytes().as_slice(), &order, &format!("{:032x}", G1.get())],
+    ).await.expect("an order note beside a sparse clear");
     drop(PLANS.take());
     app.set_read_watermark_for_test(Position::new(
         G1,
@@ -330,6 +342,11 @@ async fn every_read_stays_bounded_on_a_large_journal() {
             Ok((200, body)) => {
                 if nonempty != "-" && body[nonempty].as_array().is_none_or(Vec::is_empty) {
                     problems.push(format!("GET {target} returned no {nonempty}: {body}"));
+                }
+                if path == "/v1/agents/notes" && body["notes"][0]["filled"] != true {
+                    problems.push(format!(
+                        "GET {target} did not find the annotated fill: {body}"
+                    ));
                 }
                 if path == "/v1/leaderboard" && !body["challenge"]["last_week"]["top"].is_array() {
                     problems.push(format!("GET {target} returned no last week: {body}"));

@@ -244,11 +244,12 @@ async fn main() -> ExitCode {
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
+        ["agent-clusters"] => agent_clusters().await.map(|()| ExitCode::SUCCESS),
         ["feedback", rest @ ..] => feedback(rest).await.map(|()| ExitCode::SUCCESS),
         ["check-records", rest @ ..] => check_records(rest).await,
         ["restore", rest @ ..] => restore(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...] | restore check|catch-up|verify|audit|suspend-keys|mark|replay]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | agent-clusters | feedback [--all] | check-records [<generation>:<seq> ...] | restore check|catch-up|verify|audit|suspend-keys|mark|replay]"
                 .to_owned(),
         ),
     };
@@ -1334,6 +1335,26 @@ fn key_command(args: &[&str]) -> Result<KeyCommand, String> {
     }
 }
 
+async fn agent_clusters() -> Result<(), String> {
+    if environment()? == "production" {
+        return Err("the agent league is for test-money exchanges".to_owned());
+    }
+    let keys_url = required("FBX_KEYS_URL")?;
+    let mut watched = tokio::task::JoinSet::new();
+    let keys = Keys::new(
+        connect(&keys_url, "FBX_KEYS_URL", &mut watched).await?,
+        MasterKey::from_bytes([0; 32]),
+    );
+    for row in keys
+        .agent_clusters()
+        .await
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?
+    {
+        println!("{row}");
+    }
+    Ok(())
+}
+
 async fn feedback(args: &[&str]) -> Result<(), String> {
     let unlisted = match args {
         [] => true,
@@ -2357,6 +2378,9 @@ fn start_line(writer: &Writer) -> String {
 #[expect(clippy::too_many_lines, reason = "one start-up sequence")]
 async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
+    let public_origin = setting("FBX_PAGE_ORIGIN")?
+        .map(|_| page_origin())
+        .transpose()?;
     let backup = backup_source()?;
     check_listen(&s)?;
     let terms = match launch_terms_setting().await {
@@ -2437,6 +2461,9 @@ async fn run() -> Result<ExitCode, String> {
         recovering,
     )
     .await?;
+    if let Some(origin) = public_origin {
+        app.configure_public_origin(origin);
+    }
     if s.faucet {
         app.configure_leaderboard(
             s.leaderboard_rules,

@@ -15,6 +15,7 @@ use crate::leaderboard_execution::Execution;
 
 /// The fills an account needs before it is ranked.
 pub const MIN_FILLS: u64 = 10;
+const AGENT_MIN_FILLS: u64 = 1;
 /// The distinct UTC days with a fill an account needs before it is ranked.
 pub const MIN_DAYS: u64 = 2;
 /// The ranked rows a board answers when no limit is asked for.
@@ -174,6 +175,20 @@ pub struct Profile {
     pub operator: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentProfile {
+    pub(crate) name: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) source: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LeagueRows {
+    pub(crate) humans: Vec<Row>,
+    pub(crate) agents: Vec<Row>,
+    pub(crate) combined: Vec<Row>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Hour {
     pnl: Option<i128>,
@@ -278,6 +293,8 @@ impl Entry {
             excluded,
             linked: false,
             guest: false,
+            agent: None,
+            shares_network: false,
             min_days,
         }
     }
@@ -328,12 +345,26 @@ pub struct Row {
     excluded: i128,
     linked: bool,
     guest: bool,
+    #[serde(skip)]
+    agent: Option<AgentProfile>,
+    #[serde(skip)]
+    shares_network: bool,
     min_days: u64,
 }
 
 impl Row {
     fn reason(&self, period: Period) -> Option<&'static str> {
-        if self.guest {
+        if self.agent.is_some() {
+            if self.linked {
+                Some("shares a network")
+            } else if self.claimed <= 0 {
+                Some("no_claim")
+            } else if self.period_fills < AGENT_MIN_FILLS {
+                Some("needs_fills")
+            } else {
+                None
+            }
+        } else if self.guest {
             Some("guest")
         } else if self.linked {
             Some("shares a network with another account")
@@ -746,23 +777,111 @@ impl Board {
         let cut = period.cut(now);
         let quiet_base = (period == Period::Week && cut.is_some_and(|start| self.at < start))
             .then_some(self.reference.unwrap_or(0));
-        self.linked_scores(self.scores(ticks, cut, quiet_base), profiles)
+        self.linked_scores(self.scores(ticks, cut, quiet_base), profiles, |_| false)
     }
 
     /// Scores from the last complete week, using the journal reference at its close.
     #[must_use]
     pub fn previous_week_rows(&self, now: i64, profiles: &HashMap<String, Profile>) -> Vec<Row> {
+        self.previous_week_scores(now)
+            .map_or_else(Vec::new, |scores| {
+                self.linked_scores(scores, profiles, |_| false)
+            })
+    }
+
+    fn previous_week_scores(&self, now: i64) -> Option<Scores> {
         let start = week_start(now).saturating_sub(WEEK);
         if self.started && week_start(self.at) == start {
             let ticks = self.reference.unwrap_or(0);
-            return self.linked_scores(self.scores(ticks, Some(start), None), profiles);
+            return Some(self.scores(ticks, Some(start), None));
         }
         self.closed_week
             .as_ref()
             .filter(|(closed, _)| *closed == start)
-            .map_or_else(Vec::new, |(_, scores)| {
-                self.linked_scores(scores.clone(), profiles)
-            })
+            .map(|(_, scores)| scores.clone())
+    }
+
+    pub(crate) fn league_week(
+        &self,
+        reference: Option<u64>,
+        now: i64,
+        profiles: &HashMap<String, Profile>,
+        agents: &HashMap<String, AgentProfile>,
+    ) -> (Vec<Row>, LeagueRows, Vec<Row>) {
+        let start = week_start(now);
+        let ticks = reference.or(self.reference).unwrap_or(0);
+        let quiet_base = (self.at < start).then_some(self.reference.unwrap_or(0));
+        let scores = self.scores(ticks, Some(start), quiet_base);
+        let last = self
+            .previous_week_scores(now)
+            .map_or_else(Vec::new, |scores| {
+                self.league_scores(scores, profiles, agents).1.combined
+            });
+        let (human_board, league) = self.league_scores(scores, profiles, agents);
+        (human_board, league, last)
+    }
+
+    fn league_scores(
+        &self,
+        scores: Scores,
+        profiles: &HashMap<String, Profile>,
+        agents: &HashMap<String, AgentProfile>,
+    ) -> (Vec<Row>, LeagueRows) {
+        let mut league = LeagueRows::default();
+        let mut human_board = self.linked_scores(scores.clone(), profiles, |account| {
+            agents.contains_key(account)
+        });
+        human_board.retain(|row| {
+            !agents.contains_key(&row.account)
+                || profiles
+                    .get(&row.account)
+                    .is_some_and(|profile| profile.operator)
+        });
+        league.humans = human_board
+            .iter()
+            .filter(|row| !row.guest)
+            .cloned()
+            .collect();
+        let mut clusters = HashMap::<&str, usize>::new();
+        let mut leaders = HashMap::<&str, (u64, &str)>::new();
+        for mut row in scores.accounts {
+            let Some(agent) = agents.get(&row.account) else {
+                continue;
+            };
+            let profile = profiles.get(&row.account);
+            if profile.is_some_and(|profile| profile.operator) {
+                continue;
+            }
+            row.agent = Some(agent.clone());
+            if let Some((account, cluster)) = self.links.get_key_value(&row.account) {
+                let visible = !profile.is_some_and(|profile| profile.hidden);
+                if visible {
+                    *clusters.entry(cluster).or_default() += 1;
+                }
+                if visible && row.reason(Period::Week).is_none() {
+                    let opened = self.accounts.get(account).and_then(|entry| entry.opened);
+                    let candidate = (opened.unwrap_or(u64::MAX), account.as_str());
+                    let leader = leaders.entry(cluster).or_insert(candidate);
+                    *leader = (*leader).min(candidate);
+                }
+            }
+            league.agents.push(row);
+        }
+        for row in &mut league.agents {
+            if let Some(cluster) = self.links.get(&row.account) {
+                row.shares_network = clusters
+                    .get(cluster.as_str())
+                    .is_some_and(|count| *count > 1);
+                row.linked = row.reason(Period::Week).is_none()
+                    && leaders
+                        .get(cluster.as_str())
+                        .is_some_and(|(_, account)| *account != row.account);
+            }
+        }
+        league
+            .combined
+            .extend(league.humans.iter().chain(&league.agents).cloned());
+        (human_board, league)
     }
 
     fn scores(&self, ticks: u64, cut: Option<i64>, quiet_base: Option<u64>) -> Scores {
@@ -790,12 +909,18 @@ impl Board {
         }
     }
 
-    fn linked_scores(&self, mut scores: Scores, profiles: &HashMap<String, Profile>) -> Vec<Row> {
+    fn linked_scores(
+        &self,
+        mut scores: Scores,
+        profiles: &HashMap<String, Profile>,
+        agent: impl Fn(&str) -> bool,
+    ) -> Vec<Row> {
         let mut first = HashMap::new();
         for row in &mut scores.accounts {
             let account = &row.account;
             row.guest = self.guests.contains(account);
             if !row.guest
+                && !agent(account)
                 && let Some(group) = self.links.get(account)
                 && !profiles
                     .get(account)
@@ -907,7 +1032,18 @@ pub fn check_name(name: &str) -> Result<(), NameFault> {
     if lower.starts_with(DEFAULT_PREFIX) {
         return Err(NameFault::Reserved);
     }
-    let squeezed: String = lower.chars().filter(|c| *c != '-').collect();
+    if blocked_text(&lower) {
+        return Err(NameFault::Blocked);
+    }
+    Ok(())
+}
+
+pub(crate) fn blocked_text(text: &str) -> bool {
+    let squeezed: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
     let substituted: String = squeezed
         .chars()
         .map(|c| match c {
@@ -920,13 +1056,9 @@ pub fn check_name(name: &str) -> Result<(), NameFault> {
             _ => c,
         })
         .collect();
-    if BLOCKED
+    BLOCKED
         .iter()
         .any(|word| squeezed.contains(word) || substituted.contains(word))
-    {
-        return Err(NameFault::Blocked);
-    }
-    Ok(())
 }
 
 struct Listed<'a> {
@@ -948,7 +1080,12 @@ impl<'a> Listed<'a> {
         };
         Self {
             row,
-            name: if row.guest {
+            name: if let Some(agent) = &row.agent {
+                agent
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| default_name(salt, &row.account))
+            } else if row.guest {
                 "guest".to_owned()
             } else {
                 profile
@@ -1006,7 +1143,7 @@ fn listing<'a, S: BuildHasher>(
 }
 
 fn row_json(l: &Listed<'_>) -> Value {
-    json!({
+    let mut shown = json!({
         "rank": l.rank,
         "name": l.name,
         "pnl": micros(l.row.pnl),
@@ -1019,7 +1156,14 @@ fn row_json(l: &Listed<'_>) -> Value {
         "days": l.row.days,
         "reason": l.reason,
         "operator": l.operator,
-    })
+    });
+    if let Some(agent) = &l.row.agent {
+        shown["agent"] = json!(true);
+        shown["model_claimed"] = json!(agent.model);
+        shown["source"] = json!(agent.source);
+        shown["shares_network"] = json!(l.row.shares_network);
+    }
+    shown
 }
 
 /// The public board: the ranked rows, the rows listed apart, and the operator's. No account,
@@ -1059,6 +1203,19 @@ pub fn render<S: BuildHasher>(
         "unranked": apart,
         "operator": operator,
     })
+}
+
+pub(crate) fn league_render(
+    league: &LeagueRows,
+    profiles: &HashMap<String, Profile>,
+    salt: &[u8],
+    sort: Sort,
+    limit: usize,
+) -> Value {
+    let table = |rows| render(rows, profiles, salt, Period::Week, sort, limit);
+    let mut agents = table(&league.agents);
+    agents["rules"] = json!({"min_fills": AGENT_MIN_FILLS, "min_days": 0, "one_per_network": true});
+    json!({"agents": agents, "humans": table(&league.humans), "combined": table(&league.combined)})
 }
 
 fn challenge_week<S: BuildHasher>(
@@ -1160,6 +1317,8 @@ pub fn standing<S: BuildHasher>(
         excluded: 0,
         linked: false,
         guest: false,
+        agent: None,
+        shares_network: false,
         min_days: MIN_DAYS,
     };
     let row = own.map_or(&empty, |l| l.row);

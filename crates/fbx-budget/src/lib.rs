@@ -288,6 +288,12 @@ pub const GUESTS_PER_WIDE_HOUR: i32 = 9;
 pub const GUESTS_PER_WIDE_DAY: i32 = 18;
 /// New guests across the exchange in a UTC day.
 pub const GUESTS_PER_DAY: i32 = 100;
+/// The daily API guest admissions and initial grants per network unit.
+pub const API_GUESTS_PER_UNIT_DAY: i32 = 24;
+/// The daily API guest admissions and initial grants per wide IPv6 unit.
+pub const API_GUESTS_PER_WIDE_DAY: i32 = 72;
+/// The daily API guest admissions and initial grants per exchange.
+pub const API_GUESTS_PER_DAY: i32 = 200;
 /// The most resting orders an unupgraded guest can hold.
 pub const GUEST_OPEN_ORDERS: usize = 4;
 /// A guest that has not placed an accepted order in this long is closed.

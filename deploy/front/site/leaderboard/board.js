@@ -5,7 +5,7 @@
   const SORTS = [["return", "Return"], ["risk", "Risk-adjusted"]];
   const REASONS = {
     no_claim: "has not claimed test money",
-    guest: "guest accounts can rank after adding a verified email and authenticator",
+    guest: "browser guests can qualify for the human table after adding a verified email and authenticator",
     never_traded: "has not traded",
     needs_fills: "needs more fills",
     needs_days: "needs fills on more days",
@@ -80,12 +80,12 @@
   function showMe(data) {
     me = data;
     $("lb-me").hidden = false;
-    const place = data.reason === "guest" ? REASONS.guest
+    const place = data.reason === "guest" ? "See the Agent league for weekly API guest ranks"
       : Number.isInteger(data.rank) ? `You are number ${data.rank}` : "You are not ranked yet";
     $("lb-me-line").textContent = `${data.name}: ${place}, profit and loss ${shorten(data.pnl)} USDT, return ${data.return_percent}%.`;
     $("lb-name").placeholder = data.name;
     $("lb-hidden").checked = data.hidden === true;
-    $("lb-form").hidden = data.reason === "guest";
+    $("lb-form").hidden = data.reason === "guest" || data.agent === true;
   }
 
   async function load() {
