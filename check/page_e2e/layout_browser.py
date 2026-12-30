@@ -1600,6 +1600,82 @@ def public_pages(run):
     market_page(run)
 
 
+FAR_BOOK = {
+    "as_of": "2026-12-30T00:00:00Z",
+    "generation": "a" * 32,
+    "watermark": {"seq": 1},
+    "bids": [{"price": 4_799_900, "size": "10000"}, {"price": 4_799_800, "size": "5000"},
+             {"price": 4_790_000, "size": "20000"}, {"price": 100, "size": "20000"}],
+    "asks": [{"price": 4_800_100, "size": "10000"}, {"price": 4_800_200, "size": "5000"},
+             {"price": 9_900_000, "size": "30000"}],
+}
+
+
+def axis_labels(page):
+    chart = page.locator("#mk-chart")
+    expect(chart).to_have_attribute("data-axis", re.compile(r"\d"))
+    labels = json.loads(chart.get_attribute("data-axis"))
+    width = float(chart.get_attribute("data-axis-width"))
+    return labels, width
+
+
+def market_axis_shows_full_prices(run):
+    for size in (DESKTOP, PHONE):
+        ctx, page = run.context(viewport=size)
+        last = page.request.get("/v1/ticker").json()["last"]
+        if not last:
+            b.fail("DN9 the price axis check needs a clearing price on the ticker")
+        price = last["price"] / 100
+        page.goto("/market/")
+        expect(page.locator("#mk-status")).to_contain_text("Updated")
+        labels, width = axis_labels(page)
+        values = [float(label.replace(",", "")) for label in labels]
+        if not values or any(not price / 2 < v < price * 2 for v in values):
+            b.fail(f"DN9 the_price_axis_shows_full_prices: at {size['width']} px the axis labels {labels} are not near the last price {price}")
+        need = page.evaluate(
+            "(labels) => { const c = document.createElement('canvas').getContext('2d');"
+            " c.font = '12px sans-serif'; return Math.max(...labels.map((l) => c.measureText(l).width)); }", labels)
+        if width < need:
+            b.fail(f"DN9 the_price_axis_shows_full_prices: at {size['width']} px the axis is {width} px wide, its widest label needs {need:.0f} px")
+        run.close(ctx)
+    b.passed("DN9 the_price_axis_shows_full_prices: at 1280 and 390 px every price-axis label is within a factor of two of the ticker's last price and the axis is as wide as its widest label")
+
+
+def market_depth_stays_near_the_middle(run):
+    for size in (DESKTOP, PHONE):
+        ctx, page = run.context(viewport=size)
+        page.route("**/v1/book*", lambda route: route.fulfill(
+            status=200, content_type="application/json", headers={"Cache-Control": "no-store"},
+            body=json.dumps(FAR_BOOK)))
+        page.goto("/market/")
+        expect(page.locator("#mk-status")).to_contain_text("Updated")
+        if size["width"] < 1024:
+            page.get_by_role("tab", name="Depth", exact=True).click()
+        band = page.locator("#mk-depth-band")
+        expect(band).to_contain_text("2.0000 BTC bid outside the band")
+        expect(band).to_contain_text("3.0000 BTC offer outside the band")
+        expect(page.locator("#mk-bids tbody tr")).to_have_count(3)
+        expect(page.locator("#mk-asks tbody tr")).to_have_count(2)
+        expect(page.locator("#mk-bids td").filter(has_text=re.compile(r"^1\.00$"))).to_have_count(0)
+        expect(page.locator("#mk-bids tbody tr").first).to_contain_text("47999.00")
+        low = float(page.locator("#mk-depth-chart").get_attribute("data-low"))
+        high = float(page.locator("#mk-depth-chart").get_attribute("data-high"))
+        if low < 45_000 or high > 51_000:
+            b.fail(f"DN10 the_depth_chart_stays_within_the_band: at {size['width']} px it spans {low} to {high}")
+        toggle = page.get_by_role("button", name="Show all depth", exact=True)
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("#mk-bids tbody tr")).to_have_count(4)
+        expect(page.locator("#mk-bids td").filter(has_text=re.compile(r"^1\.00$"))).to_have_count(1)
+        expect(page.locator("#mk-depth-chart")).to_have_attribute("data-low", "1")
+        expect(band).to_contain_text("Showing all depth")
+        if page.evaluate(NO_SIDEWAYS) > 0:
+            b.fail(f"DN10 Market depth scrolls sideways at {size['width']} px")
+        run.close(ctx)
+    b.passed("DN10 the_depth_chart_and_ladder_stay_within_five_percent_of_the_middle: with a 2 BTC bid at 1.00 USDT in the book, 1280 and 390 px show only in-band levels and name the BTC outside the band, and Show all depth brings the far levels back")
+
+
 def whats_new(run):
     news = run.context(viewport=PHONE)
     ctx, page = news
@@ -1640,7 +1716,10 @@ def site_navigation(run, page):
     b.passed("DN1 the_site_navigation_is_on_the_signed_in_page: the same links sit in the Menu panel at 320, 390, 820 and 1280 wide, the History view marks History current, and the trade view keeps its own view bar")
     site_nav_keyboard(page)
     b.passed("DN4 the_menu_works_by_keyboard: Enter on Menu opens it, Tab reaches the first link, Escape closes it and puts focus back on Menu")
-    public_pages(run)
+    site_on_other_pages(run)
+    market_page(run)
+    market_axis_shows_full_prices(run)
+    market_depth_stays_near_the_middle(run)
     whats_new(run)
     site_features_reached(page)
     b.passed("DN2 a_feature_without_a_way_to_reach_it_fails: every view in app.js, every openapi.json group and every page in the inventory is reached from the navigation, and each navigation link answers 200")
