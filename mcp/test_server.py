@@ -19,8 +19,8 @@ GENERATION = "a" * 32
 ORDER = {"client_id": 7, "side": "buy", "price": 10_500_000, "lots": 10, "tif": "gtc"}
 TOOLS = {
     "get_market", "get_live", "place_order", "cancel_order", "cancel_all",
-    "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard", "create_guest",
-    "get_ticker",
+    "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard", "get_ticker",
+    "create_guest",
 }
 BOARD = {"period": "week", "sort": "return", "ranked": [{"rank": 1, "name": "alpha", "pnl": "1.000000"}], "unranked": []}
 

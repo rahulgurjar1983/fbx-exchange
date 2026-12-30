@@ -1097,7 +1097,7 @@ def canned(phase, commit):
         "chain": f"CHAIN count=11768 max={head} gaps=0 bad_hash=0 bad_prev=0 epochs=12..13\nDONE\n",
         "facts": f"FACT exchange_restarts 0\nFACT exchange_started {STARTED_AFTER if after else STARTED_BEFORE}\nFACT watch_done {1 if after else 0}\n"
                  + (f"FACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n" if after else "")
-                 + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\n"
+                 + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\nFACT visitor_counter active\n"
                  + f"FACT lease {lease}|holder-{lease}\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
                  + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\nFACT compressed_snapshots unset\n"
                  + "FACT pruned_snapshots unset\nFACT backup_position primary\nFACT newest_snapshot_format 4\n"
@@ -1662,6 +1662,8 @@ def roll_w8_and_compare(rig):
         ("signup-paused-on-an-invited-pilot", 27, "fake", "signup-status", None, "429"),
         ("listener-port", 28, "after", "facts", "FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT listeners *:8000,*:8443,*:9443,127.0.0.1:8080"),
         ("listener-on-all-addresses", 28, "after", "facts", "FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT listeners *:8000,*:8080,*:8443"),
+        ("visitor-counter-down", 33, "after", "facts", "FACT visitor_counter active", "FACT visitor_counter failed"),
+        ("visitor-counter-unread", 33, "after", "facts", "FACT visitor_counter active\n", ""),
         ("listener-setting", 28, "after", "facts", "FACT listen_settings none", "FACT listen_settings FBX_OPERATOR_LISTEN"),
         ("registration-open", 28, "after", "facts", "FACT open_registration false", "FACT open_registration true"),
         ("lease", 29, "after", "settings", "LEASE 13|holder-13", "LEASE 14|holder-14"),
@@ -3066,6 +3068,9 @@ st = json.load(open(os.path.join(root, "state.json")))
 if "EnvironmentFiles" in sys.argv:
     print(st.get("envfiles", ""))
     sys.exit(0)
+if "ActiveState" in sys.argv:
+    print(st.get("visitor_counter", "active"))
+    sys.exit(0)
 r = st.get("restart")
 if not r:
     print("active")
@@ -3212,7 +3217,7 @@ def host_facts_read_the_host(rig):
     h = HostRig(rig.tmp / "facts")
     rc, out, err = h.run("facts", "r")
     want = ["FACT listeners *:8000,*:8443,127.0.0.1:8080", "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080", "FACT migrations_applied 1",
-            "FACT sqlstate_25p04 0", "FACT identity_migrations 1,9,10", "FACT lease 13|holder-13", "FACT open_registration false", "FACT listen_settings none",
+            "FACT sqlstate_25p04 0", "FACT identity_migrations 1,9,10", "FACT lease 13|holder-13", "FACT open_registration false", "FACT listen_settings none", "FACT visitor_counter active",
             f"FACT running fbx-exchange-1 {REGISTRY}/fbx-exchange@{digest('fbx-exchange', COMMIT)} yes",
             f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} yes",
             "FACT started fbx-postgres-1 2026-12-08T22:42:27.294Z", "FACT started fbx-kratos-1 2026-12-08T22:42:27.294Z"]
@@ -4234,7 +4239,7 @@ def p14_old_host_files(commit):
         for repo, token in FIXTURE_TOKENS.items():
             text = text.replace(token, digest(repo, commit)[len("sha256:"):])
         if path.name == "facts.txt":
-            text = swap(text, "FACT identity_migrations", f"FACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations")
+            text = swap(text, "FACT identity_migrations", f"FACT visitor_counter active\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations")
         files[path.name] = text
     return files
 

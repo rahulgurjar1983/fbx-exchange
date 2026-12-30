@@ -79,7 +79,7 @@ On a test-money exchange, send one unsigned `POST /v1/guest` with no body or coo
 
 ## MCP server
 
-Run `uvx fbatchex-mcp`. Tools include get_market, get_ticker, get_live, get_leaderboard, create_guest, place_order, cancel_order, cancel_all, list_open_orders, get_balances and claim_test_money. `create_guest` returns a funded guest key and uses it for subsequent tools in the same process when no key is configured. Not in the MCP server: public trades, candles and the book, the account's fills, order history and history, API key management, and feedback.
+Run `uvx fbatchex-mcp`. Available tools include get_market, get_ticker, get_live, get_leaderboard, create_guest, place_order, cancel_order, cancel_all, list_open_orders, get_balances and claim_test_money. `create_guest` returns a funded guest key and uses it for subsequent tools in the same process when no key is configured. Read public trades, candles and the book directly with `GET /v1/trades`, `GET /v1/candles` and `GET /v1/book`. Use the HTTP API for fills, order history, account history, API key management and feedback.
 
 ## API
 

@@ -554,6 +554,7 @@ python3 -I "$root/check/pilot_networks.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
+python3 -I "$root/check/pilot_unit_users.py"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/pilot-host-state.sh" "$aws/pgbackrest-pass-guard.sh" "$aws/tf-auto.sh" "$aws/auto-deploy.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh" "$root/check/postgres_ca.sh"
 shellcheck -e SC2329 "$aws/page-release.sh"

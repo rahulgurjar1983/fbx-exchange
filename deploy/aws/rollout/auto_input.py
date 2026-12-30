@@ -35,6 +35,8 @@ SERVICE_INPUTS = {
 PHASE_ENV_TASK = "The exchange's settings for this phase alone"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 HOST_ENV_TASK = "The stack's settings"
+PACKAGES_TASK = "Packages"
+FRONT_RESTART = "Restart the front"
 UNIT = "/etc/systemd/system/fbx-pilot.service"
 DEPLOYED = "/opt/fbx/deploy/"
 HOST_FILES = {name: UNIT if name == "fbx-pilot.service" else DEPLOYED + ("kratos/kratos.yml" if name == "kratos.yml" else name)
@@ -539,18 +541,19 @@ def image_digest(service, rev):
     return digest
 
 
-def registry_images_changed(frm, to, front):
-    for service in SERVICE_INPUTS:
-        before = image_digest(service, frm)
-        after = image_digest(service, to)
-        if after is None:
-            source = front if service == "front" else frm
-            if image_inputs_changed(service, source, to):
-                return True
-            after = before if source == frm else image_digest(service, source)
-        if after is None or after != before:
+def service_changed(service, frm, to, front):
+    before = image_digest(service, frm)
+    after = image_digest(service, to)
+    if after is None:
+        source = front if service == "front" else frm
+        if image_inputs_changed(service, source, to):
             return True
-    return False
+        after = before if source == frm else image_digest(service, source)
+    return after is None or after != before
+
+
+def registry_images_changed(frm, to, front):
+    return any(service_changed(service, frm, to, front) for service in SERVICE_INPUTS)
 
 
 def classify(frm, to, page_live=False, registry=False, front=None):
@@ -603,8 +606,14 @@ def classify(frm, to, page_live=False, registry=False, front=None):
               any(image_inputs_changed(service, frm, to) for service in SERVICE_INPUTS))
     host_settings_changed = images or settings_before.get("sign_up") != settings_after.get("sign_up") \
         or text_of(before, HOST_ENV_TASK) != text_of(after, HOST_ENV_TASK) or text_of(before, PHASE_ENV_TASK) != text_of(after, PHASE_ENV_TASK)
-    roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set())
+    front_new = service_changed("front", frm, to, front or frm) if registry else image_inputs_changed("front", frm, to)
+    packages_moved = PACKAGES_TASK in after and text_of(before, PACKAGES_TASK) != text_of(after, PACKAGES_TASK)
+    roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set()) \
+        | ({PACKAGES_TASK} if packages_moved else set())
     handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
+    if front_new and host_settings_changed:
+        handlers.discard(FRONT_RESTART)
+        roots.discard(FRONT_RESTART)
     expected = [n for n in after if n in roots or n in handlers]
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
             "expected_changed_files": files, **settings_after}

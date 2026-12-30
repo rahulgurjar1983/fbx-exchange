@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws bash cat cut date dirname head mkdir rm sort tail wc; do command -v "$tool" >/dev/null || { echo "feedback-watch: $tool is required" >&2; exit 1; }; done
+for tool in aws bash cat cut date dirname grep head mkdir python3 rm sort tail wc; do command -v "$tool" >/dev/null || { echo "feedback-watch: $tool is required" >&2; exit 1; }; done
 [ "$#" = 0 ] || { echo "usage: deploy/aws/pilot-feedback-watch.sh (no arguments)" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 logs="${FBX_DEPLOY_LOGS:-$HOME/.local/state/fbx-deploy}"
@@ -11,6 +11,16 @@ topic=arn:aws:sns:us-east-1:688090942172:fbx-pilot-alerts
 wait_s=86400
 export AWS_PROFILE="${AWS_PROFILE:-fbx-pilot}"
 mkdir -p "$logs"
+day="$(date -u -d yesterday +%F)"
+visitors="$logs/visitors-daily.jsonl"
+if [ ! -f "$visitors" ] || ! grep -Fq "\"day\": \"$day\"" "$visitors"; then
+  if line="$(env -u SSH_AUTH_SOCK bash "$here/pilot-ops.sh" visitor-day "$day" 2>"$logs/visitors-daily.err")"; then
+    python3 -I "$here/pilot-visitors.py" keep-day "$visitors" "$day" <<<"$line" 2>>"$logs/visitors-daily.err" ||
+      echo "feedback-watch: the private visitor record could not be written" >&2
+  else
+    echo "feedback-watch: the daily visitor count is unavailable; details are in the private runner record" >&2
+  fi
+fi
 now="$(date +%s)"
 at() { date -u -d "@$1" +%FT%TZ; }
 keep() { echo "$(at "$now") $*" >> "$logs/feedback-unread.log"; }

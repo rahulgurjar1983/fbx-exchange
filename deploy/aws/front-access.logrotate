@@ -1,0 +1,9 @@
+/opt/fbx/caddy/config/front-access.log {
+    daily
+    rotate 30
+    maxage 30
+    missingok
+    copytruncate
+    nodateext
+    nocompress
+}
