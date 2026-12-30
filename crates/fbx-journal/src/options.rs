@@ -182,6 +182,10 @@ mod amount {
     pub(super) mod optional {
         use super::{Decimal, Deserialize, Deserializer, Serialize, Serializer};
 
+        #[expect(
+            clippy::ref_option,
+            reason = "Serde's field serializer takes the field by reference"
+        )]
         pub(in crate::options) fn serialize<S: Serializer>(
             value: &Option<u128>,
             serializer: S,
