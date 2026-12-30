@@ -24990,3 +24990,353 @@ async fn normalised_mail_and_used_key_ranges_link_accounts_transitively() {
         .await;
     assert_eq!((status, &own["reason"]), (200, &json!("no_claim")), "{own}");
 }
+
+#[tokio::test]
+async fn a_guest_key_is_funded_once_and_cannot_use_custody() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(
+        balance["usdt_available"],
+        json!(fbx_core::engine::USDT_FAUCET_MICROS.to_string())
+    );
+    let (status, claim) = s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!((status, claim["code"].as_str()), (409, Some("faucet_used")));
+    let (status, _) = s.call(&key, "GET", "/v1/deposits", Value::Null).await;
+    assert_eq!(status, 403);
+    let (status, _) = s.call(&key, "DELETE", "/v1/guest", Value::Null).await;
+    assert_eq!(status, 200);
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn guest_browser_creation_and_writes_require_the_visitors_origin_and_csrf() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, _) = s.call_unsigned("POST", "/v1/guest/browser").await;
+    assert_eq!(status, 403);
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            std::slice::from_ref(&origin),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let cookie = headers["set-cookie"].to_str().expect("guest cookie");
+    assert!(cookie.contains("; HttpOnly"));
+    assert!(cookie.contains("; SameSite=Lax"));
+    let (cookie, _) = cookie.split_once(';').expect("cookie attributes");
+    let (status, session, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["guest"], json!(true));
+    let (status, _, _) = s
+        .with_cookie(cookie, "DELETE", "/v1/guest", &[origin], &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+    let csrf = [
+        ("origin", ORIGIN.to_owned()),
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    let (status, issued, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/keys",
+            &csrf,
+            &json!({"scope": "trade", "ranges": []}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, _, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/keys",
+            &csrf,
+            &json!({"scope": "trade", "ranges": []}),
+        )
+        .await;
+    assert_eq!(status, 409);
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, &balance["usdt_available"]),
+        (
+            200,
+            &json!(fbx_core::engine::USDT_FAUCET_MICROS.to_string())
+        )
+    );
+    let (status, _, _) = s
+        .with_cookie(cookie, "GET", "/v1/deposits", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn guest_creation_counts_browser_and_machine_requests_against_one_network() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, _) = s
+        .http
+        .send(s.addr, "POST", "/v1/guest/browser", &[origin], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    for _ in 0..2 {
+        let (status, _) = s.call_unsigned("POST", "/v1/guest").await;
+        assert_eq!(status, 200);
+    }
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+}
+
+#[tokio::test]
+async fn guest_order_capacity_is_lower_and_close_cancels_its_resting_orders() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    for client_id in 1..=5 {
+        let (status, placed) = s.call(&key, "POST", "/v1/orders",
+            json!({"client_id": client_id, "side": "buy", "price": 9_500_000, "lots": 1, "tif": "gtc"})).await;
+        if client_id < 5 {
+            assert_eq!((status, placed["reply"].as_str()), (200, Some("accepted")));
+        } else {
+            assert_eq!(
+                (status, placed["code"].as_str()),
+                (409, Some("too_many_open"))
+            );
+        }
+    }
+    let (status, closed) = s.call(&key, "DELETE", "/v1/guest", Value::Null).await;
+    assert_eq!(status, 200);
+    let count = |name: &str| {
+        closed[name]
+            .as_array()
+            .expect("cancelled or queued orders")
+            .len()
+    };
+    assert_eq!(count("cancelled") + count("queued"), 4);
+}
+
+#[tokio::test]
+async fn guest_session_cannot_cancel_another_accounts_order() {
+    let Page {
+        s,
+        cookie: owner,
+        write,
+        ..
+    } = page_server(true).await;
+    let (status, _, _) = s
+        .with_cookie(&owner, "POST", "/v1/faucet", &write, &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    let (status, order, _) = s
+        .with_cookie(
+            &owner,
+            "POST",
+            "/v1/orders",
+            &write,
+            &json!({"client_id": 1, "side": "buy", "price": 9_500_000, "lots": 1, "tif": "gtc"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{order}");
+    let origin = write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone();
+    let (status, headers, _) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            std::slice::from_ref(&origin),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let cookie = headers["set-cookie"]
+        .to_str()
+        .expect("guest cookie")
+        .split(';')
+        .next()
+        .expect("cookie");
+    let (status, session, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    let auth = [
+        origin,
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    let (status, _, _) = s
+        .with_cookie(
+            &format!("{owner}; {cookie}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        status, 409,
+        "an existing account cannot be replaced by a guest"
+    );
+    let target = format!("/v1/orders/{}", order["order"]);
+    let (status, _, _) = s
+        .with_cookie(cookie, "DELETE", &target, &auth, &Value::Null)
+        .await;
+    assert_eq!(status, 409);
+    let (status, orders, _) = s
+        .with_cookie(&owner, "GET", "/v1/orders/open", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(orders["orders"][0]["id"], order["order"]);
+}
+
+#[tokio::test]
+async fn guest_expiry_and_production_refuse_guest_credentials() {
+    let s = server().await;
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200);
+    let key = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    connect(&s.parts.identity_admin)
+        .await
+        .execute("UPDATE guest_account SET activity_at = '-infinity'", &[])
+        .await
+        .expect("make the guest inactive");
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+
+    let production = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            faucet: false,
+            ..config()
+        },
+    )
+    .await;
+    let (status, _) = production.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn guest_daily_limits_survive_the_hour_and_apply_across_networks() {
+    let s = server().await;
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "INSERT INTO guest_quota (kind, subject, window_start, n) \
+         VALUES ('unit_day', '127.0.0.1', date_trunc('day', now(), 'UTC'), $1)",
+            &[&fbx_budget::GUESTS_PER_UNIT_DAY],
+        )
+        .await
+        .expect("a network used its daily places");
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    identity
+        .execute(
+            "INSERT INTO guest_quota (kind, subject, window_start, n) \
+         VALUES ('day', '', date_trunc('day', now(), 'UTC'), $1)",
+            &[&fbx_budget::GUESTS_PER_DAY],
+        )
+        .await
+        .expect("the exchange used its daily places");
+    let (status, body) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/guest",
+            &[("x-forwarded-for", "198.51.100.1".to_owned())],
+            Vec::new(),
+        )
+        .await;
+    let answer: Value = serde_json::from_slice(&body).expect("a quota refusal");
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+}
+
+#[tokio::test]
+async fn guest_board_lists_the_guest_and_groups_trades_with_a_linked_tester() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let tester = band_traders(&s, &clock, RecordFormat::One)
+        .await
+        .into_iter()
+        .next()
+        .expect("tester key");
+    let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
+    assert_eq!(status, 200);
+    let guest = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let identity = connect(&s.parts.identity_admin).await;
+    identity.execute(
+        "INSERT INTO competition_key_range (account, network) VALUES ($1, '127.0.0.1') ON CONFLICT DO NOTHING",
+        &[&A.get().to_be_bytes().as_slice()],
+    ).await.expect("record a tester using the guest's network");
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let keys = [tester, guest];
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the cross clears", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let board = leaderboard_at_the_head(&s, &clock).await;
+    assert!(
+        board["ranked"].as_array().is_some_and(Vec::is_empty),
+        "{board}"
+    );
+    assert!(
+        board["unranked"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .any(|row| row["name"] == "guest" && row["reason"] == "guest"),
+        "{board}"
+    );
+    let (status, row) = s
+        .call(&keys[0], "GET", "/v1/leaderboard/me", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(row["fills"], 2, "{row}");
+}

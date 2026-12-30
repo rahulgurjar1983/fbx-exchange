@@ -5,6 +5,7 @@
   const SORTS = [["return", "Return"], ["risk", "Risk-adjusted"]];
   const REASONS = {
     no_claim: "has not claimed test money",
+    guest: "guest accounts can rank after adding a verified email and authenticator",
     never_traded: "has not traded",
     needs_fills: "needs more fills",
     needs_days: "needs fills on more days",
@@ -52,7 +53,8 @@
   }
 
   function mine(row) {
-    return Boolean(me && !me.hidden && me.name === row.name && me.rank === row.rank);
+    return Boolean(me && me.reason !== "guest" && row.reason !== "guest"
+      && !me.hidden && me.name === row.name && me.rank === row.rank);
   }
 
   function table(id, columns, rows, cells) {
@@ -78,10 +80,12 @@
   function showMe(data) {
     me = data;
     $("lb-me").hidden = false;
-    const place = Number.isInteger(data.rank) ? `You are number ${data.rank}` : "You are not ranked yet";
+    const place = data.reason === "guest" ? REASONS.guest
+      : Number.isInteger(data.rank) ? `You are number ${data.rank}` : "You are not ranked yet";
     $("lb-me-line").textContent = `${data.name}: ${place}, profit and loss ${shorten(data.pnl)} USDT, return ${data.return_percent}%.`;
     $("lb-name").placeholder = data.name;
     $("lb-hidden").checked = data.hidden === true;
+    $("lb-form").hidden = data.reason === "guest";
   }
 
   async function load() {

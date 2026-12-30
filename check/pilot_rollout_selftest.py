@@ -5610,10 +5610,21 @@ class C:
             return tuple(plan.get("feedback", [200, {"received": True}]))
         return self.ready(method, path, body, extra)
     def ready(self, method, path, body=None, extra=None, tries=None, wait=None):
+        if path == "/v1/guest/browser" and method == "POST":
+            note("guest create")
+            if "guest" in plan:
+                return tuple(plan["guest"])
+            self.jar = "guest"
+            return (200, {"guest": True})
+        if path == "/v1/balance" and self.jar == "guest":
+            note("guest balance")
+            return (200, {"usdt_available": "10000.000000"})
         if path == "/v1/markets":
             note("markets")
             return (200, plan.get("markets", {"reference": {"price": "105100.00"}, "accepted": {"buy_max": "115610.00", "sell_min": "94590.00"}, "lot": "0.0001", "seal_interval_ms": 500}))
         if path == "/v1/session":
+            if self.jar == "guest" and state.get("guest_closed"):
+                return (401, {"code": "session"})
             return (200, {"account": self.jar or "a", "csrf": "csrf", "opened": {"gen": "g", "seq": 1}})
         if path.startswith("/v1/history"):
             note("history")
@@ -5635,10 +5646,16 @@ def session_write(c, o, method, path, body=None):
     if path == "/v1/session":
         return (200, {"account": c.jar, "csrf": "csrf", "opened": {"gen": "g", "seq": 1}})
     if path == "/v1/faucet":
+        if c.jar == "guest":
+            note("guest claim refused")
+            return (409, {"code": "faucet_used"})
         note("faucet")
         return tuple(plan.get("faucet", [200, {"reply": "done"}]))
     if path == "/v1/orders" and method == "POST":
-        note("order " + body["side"])
+        if c.jar == "guest" or body["client_id"] > 2:
+            note("guest trade " + body["side"])
+        else:
+            note("order " + body["side"])
         if "orders" in plan:
             return tuple(plan["orders"])
         state["next"] += 1
@@ -5650,6 +5667,10 @@ def session_write(c, o, method, path, body=None):
     if path == "/v1/feedback":
         note("feedback")
         return (200, {"received": True})
+    if path == "/v1/guest" and method == "DELETE" and c.jar == "guest":
+        note("guest close")
+        state["guest_closed"] = True
+        return (200, {"cancelled": [], "queued": []})
     return (404, {"code": "not_found"})
 ps.session_write = session_write
 k.Client = C
@@ -5690,7 +5711,9 @@ def the_smoke_names_the_part_a_full_day_kept_it_from(rig):
             problems.append(f"{what}, {mode}: the smoke should exit {want} and name {skipped} as not exercised: {x.returncode} {named} {(x.stdout + x.stderr)[-300:]}")
         elif want == 0 and skipped in (None, "signed-out feedback"):
             whole = events.count("faucet") == 2 and events.count("order sell") == 1 and events.count("order buy") == 1 \
-                and events.count("cancel") == 2 and events.count("history") >= 2 \
+                and events.count("cancel") == 4 and events.count("history") >= 4 \
+                and all(e in events for e in ("guest create", "guest balance", "guest claim refused",
+                                               "guest trade sell", "guest trade buy", "guest close")) \
                 and len([e for e in events if e.startswith("sign_in ")]) == 2 \
                 and any("pilot-smoke-cleanup.sh " in e and "--count" not in e for e in events)
             if not whole:
@@ -5744,6 +5767,7 @@ ROLLOUT_SMOKE_ORIGIN = "https://pilot.fbatchex.com"
 def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
     number, name = "R.61", "both_smoke_accounts_prove_their_own_fill_even_when_resting_orders_take_one_side"
     problems = []
+    guest_account = "guest"
     sys.path.insert(0, str(ROOT / "check"))
     try:
         import pilot_smoke_selftest as pss
@@ -5761,6 +5785,8 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             self.faucet_reply = scenario.get("faucet_reply")
             self.order_reply = scenario.get("order_reply")
             self.cancel_reply = scenario.get("cancel_reply")
+            self.guest_reply = scenario.get("guest_reply")
+            self.guest_active = False
             self.fill_sides = scenario.get("fill_sides", ("sell", "buy"))
             self.liquid_side = scenario.get("liquid_side")
             self.fill_price = scenario.get("fill_price", 10510000)
@@ -5847,6 +5873,11 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             return reply(account) if callable(reply) else reply
 
     class RolloutStub(pss.SmokeStub):
+        def account(self):
+            if self.server.host.guest_active and "fbx_guest=rollout-guest" in (self.headers.get("Cookie") or "").split("; "):
+                return guest_account
+            return super().account()
+
         def kratos(self, kind, fid, body):
             h = self.server.host
             if kind == "registration":
@@ -5862,17 +5893,18 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
         def do_GET(self):
             h = self.server.host
             path, _, query = self.path.partition("?")
+            acct = self.account()
+            if path == "/v1/session" and acct == guest_account:
+                return self.send(200, {"account": acct, "guest": True, "csrf": pss.CSRF,
+                                       "opened": {"gen": pss.GENERATION, "seq": 1}})
             if path == "/v1/markets":
                 h.calls.append({"method": "GET", "path": path})
                 return self.send(200, h.market)
             if path == "/v1/orders/open":
-                acct = self.account()
                 return self.send(200, {"orders": h.open_orders.get(acct, [])}) if acct else self.refuse(401, "session")
             if path == "/v1/history":
-                s = self.session()
-                if s is None:
+                if acct is None:
                     return self.refuse(401, "session")
-                acct = h.identities[s["email"]]["account"]
                 h.calls.append({"method": "GET", "path": path, "account": acct, "query": query})
                 entries = [{"position": {"gen": pss.GENERATION, "seq": n + 1}, "time": "2026-12-04T03:14:07Z",
                             "kind": "fill", "body": {"order": order, "lots": 1, "price": h.fill_price, "fee": 0}}
@@ -5884,6 +5916,18 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
         def do_POST(self):
             h = self.server.host
             path, _, query = self.path.partition("?")
+            if path == "/v1/guest/browser":
+                body = self.body()
+                h.calls.append({"method": "POST", "path": path, "origin": self.headers.get("Origin"), "body": body})
+                if self.headers.get("Origin") != h.origin or body:
+                    return self.refuse(403, "csrf")
+                if h.guest_reply is not None:
+                    return self.send(*h.guest_reply)
+                h.credit(guest_account, "btc", pss.BTC_FAUCET_SATS)
+                h.credit(guest_account, "usdt", pss.USDT_FAUCET_MICROS)
+                h.guest_active = True
+                return self.send(200, {"guest": True}, headers={"Content-Type": "application/json",
+                                 "Set-Cookie": "fbx_guest=rollout-guest; Path=/; HttpOnly; SameSite=Lax"})
             if path == "/v1/feedback":
                 s = self.session()
                 if s is None:
@@ -5898,16 +5942,18 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
                                     "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
                 return self.send(200, {"received": True})
             if path in ("/v1/faucet", "/v1/orders"):
-                if self.session() is None:
+                acct = self.account()
+                if acct is None:
                     self.body()
                     return self.refuse(401, "session")
                 _, body = self.written()
                 if body is None:
                     return
-                acct = self.account()
                 h.calls.append({"method": "POST", "path": path, "account": acct, "body": body,
                                 "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
                 if path == "/v1/faucet":
+                    if acct == guest_account:
+                        return self.refuse(409, "faucet_used")
                     reply = h.faucet_answer(acct)
                     if reply is not None:
                         return self.send(*reply)
@@ -5920,16 +5966,22 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
 
         def do_DELETE(self):
             h = self.server.host
-            if self.path == "/v1/orders":
-                if self.session() is None:
+            if self.path in ("/v1/orders", "/v1/guest"):
+                acct = self.account()
+                if acct is None:
                     self.body()
                     return self.refuse(401, "session")
                 _, body = self.written()
                 if body is None:
                     return
-                acct = self.account()
                 h.calls.append({"method": "DELETE", "path": self.path, "account": acct, "body": body,
                                 "origin": self.headers.get("Origin"), "csrf": self.headers.get("X-CSRF-Token")})
+                if self.path == "/v1/guest":
+                    if acct != guest_account:
+                        return self.refuse(403, "scope")
+                    h.guest_active = False
+                    h.open_orders[acct] = []
+                    return self.send(200, {"cancelled": [], "queued": []})
                 reply = h.cancel_answer(acct)
                 if reply is not None:
                     return self.send(*reply)
@@ -6017,14 +6069,17 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
 
     for mode in ("invited", "open"):
         code, said, host, pilot = run_case(mode)
-        faucet = [c for c in host.calls if c["path"] == "/v1/faucet"]
-        orders = [c for c in host.calls if c["method"] == "POST" and c["path"] == "/v1/orders"]
-        history = [c for c in host.calls if c["path"] == "/v1/history"]
-        cancel = [c for c in host.calls if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
+        guest_start = next((i for i, c in enumerate(host.calls) if c["path"] == "/v1/guest/browser"), len(host.calls))
+        tester_calls = host.calls[:guest_start]
+        guest_calls = host.calls[guest_start:]
+        faucet = [c for c in tester_calls if c["path"] == "/v1/faucet"]
+        orders = [c for c in tester_calls if c["method"] == "POST" and c["path"] == "/v1/orders"]
+        history = [c for c in tester_calls if c["path"] == "/v1/history"]
+        cancel = [c for c in tester_calls if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
         invites = [c for c in pilot.calls if "pilot-smoke-invite.sh add " in c]
-        order_at = [i for i, c in enumerate(host.calls) if c["method"] == "POST" and c["path"] == "/v1/orders"]
-        history_at = [i for i, c in enumerate(host.calls) if c["path"] == "/v1/history"]
-        cancel_at = [i for i, c in enumerate(host.calls) if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
+        order_at = [i for i, c in enumerate(tester_calls) if c["method"] == "POST" and c["path"] == "/v1/orders"]
+        history_at = [i for i, c in enumerate(tester_calls) if c["path"] == "/v1/history"]
+        cancel_at = [i for i, c in enumerate(tester_calls) if c["method"] == "DELETE" and c["path"] == "/v1/orders"]
         if code != 0 or "RESULT PASS" not in said or "NOT EXERCISED" in said:
             problems.append(f"{mode}: the whole smoke should pass: {code} {said[-400:]}")
         if not cleaned_both(host, pilot):
@@ -6057,8 +6112,18 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
             problems.append(f"{mode}: both accounts should cancel what is left with the session's origin and CSRF token: {cancel}")
         if order_at and cancel_at and history_at and min(cancel_at) <= max(history_at):
             problems.append(f"{mode}: the cancels should follow the fills read: orders {order_at}, history {history_at}, cancel {cancel_at}")
-        if any(host.open_orders.get(acct) for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)) or any(len(host.fills.get(acct, [])) != 1 for acct in (pss.ACCOUNT, pss.OTHER_ACCOUNT)):
-            problems.append(f"{mode}: both orders should fill and leave nothing open: fills {host.fills}, open {host.open_orders}")
+        guest_writes = [c for c in guest_calls if c.get("account") == guest_account and c["method"] != "GET"]
+        if [(c["method"], c["path"]) for c in guest_writes] != [
+                ("POST", "/v1/faucet"), ("POST", "/v1/orders"), ("DELETE", "/v1/orders"), ("DELETE", "/v1/guest")]:
+            problems.append(f"{mode}: the guest should check its claim, trade and close: {guest_writes}")
+        expected_fills = {pss.ACCOUNT: 2, pss.OTHER_ACCOUNT: 1, guest_account: 1}
+        fills = {acct: len(host.fills.get(acct, [])) for acct in expected_fills}
+        if host.guest_active or any(host.open_orders.values()) or fills != expected_fills:
+            problems.append(f"{mode}: the tester and guest orders should fill and leave nothing open: fills {host.fills}, open {host.open_orders}")
+        tester_guest_order = [c["body"]["client_id"] for c in guest_calls if c.get("account") == pss.ACCOUNT
+                              and c["method"] == "POST" and c["path"] == "/v1/orders"]
+        if tester_guest_order != [3]:
+            problems.append(f"{mode}: the guest's counterparty should use a fresh order ID: {tester_guest_order}")
 
     for liquid_side, interval in (("sell", 500), ("buy", 750)):
         code, said, host, pilot = run_case("open", liquid_side=liquid_side, market={**ROLLOUT_SMOKE_MARKET, "seal_interval_ms": interval})
@@ -6081,6 +6146,8 @@ def the_smoke_claims_the_faucet_trades_reads_fills_cancels_and_cleans_both(rig):
         ("faucet closed", "invited", {"faucet_reply": (409, {"code": "faucet_closed", "message": "x"})}, 0, "NOT EXERCISED faucet: 409 faucet_closed"),
         ("the second account refused the faucet", "open", {"faucet_reply": lambda a: None if a == pss.ACCOUNT else full("faucet_rate")}, 0,
          "NOT EXERCISED faucet: 429 faucet_rate"),
+        ("guest limit reached", "open", {"guest_reply": full("guest_rate")}, 0, "NOT EXERCISED guest creation: 429 guest_rate"),
+        ("guest route missing", "open", {"guest_reply": (404, {"code": "not_found"})}, 1, None),
         ("the sell refused a day limit", "invited", {"order_reply": lambda a, b: full("orders_paused")}, 0, "NOT EXERCISED orders: 429 orders_paused"),
         ("the buy refused a day limit", "invited", {"order_reply": lambda a, b: full("orders_paused") if b.get("side") == "buy" else None}, 0,
          "NOT EXERCISED orders: 429 orders_paused"),

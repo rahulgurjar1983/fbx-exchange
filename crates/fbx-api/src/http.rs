@@ -1,5 +1,7 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
+mod guest;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -1421,6 +1423,7 @@ struct AppState {
     feedback: crate::sign_up::EndpointLimits,
     answers: Arc<crate::otel::AnswerMetrics>,
     leaderboard: Leaderboard,
+    guests: guest::Guests,
     competition_pending: std::sync::atomic::AtomicBool,
 }
 
@@ -1836,6 +1839,10 @@ enum Command {
         reply: Replier,
     },
     Write {
+        request: Request,
+        reply: Replier,
+    },
+    GuestPlace {
         request: Request,
         reply: Replier,
     },
@@ -2373,6 +2380,7 @@ impl App {
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
                 answers: Arc::new(crate::otel::AnswerMetrics::new()),
                 leaderboard: Leaderboard::default(),
+                guests: guest::Guests::default(),
                 competition_pending: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -2814,6 +2822,24 @@ impl App {
                     "/v1/leaderboard/me",
                     get(leaderboard_me).post(leaderboard_profile),
                 )
+        } else {
+            routes
+        };
+        let routes = if self.state.guests_enabled() {
+            self.state.guests.worker.get_or_init(|| {
+                tokio::spawn(guest::sweep(Arc::clone(&self.state)));
+            });
+            routes.route(
+                "/v1/guest",
+                post(guest::start_guest).delete(guest::close_guest),
+            )
+        } else {
+            routes
+        };
+        let routes = if self.state.guests_enabled() && self.state.config.sessions.is_some() {
+            routes
+                .route("/v1/guest/browser", post(guest::start_guest_browser))
+                .route("/v1/guest/upgrade", post(guest::upgrade_guest))
         } else {
             routes
         };
@@ -3844,7 +3870,18 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             service.writer().head(),
         ),
         Command::Write { request, reply } => {
-            queued_write(service, request, reply, pending, cause).await;
+            queued_write(service, request, reply, pending, cause, None).await;
+        }
+        Command::GuestPlace { request, reply } => {
+            queued_write(
+                service,
+                request,
+                reply,
+                pending,
+                cause,
+                Some(fbx_budget::GUEST_OPEN_ORDERS),
+            )
+            .await;
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
         Command::Read {
@@ -4692,8 +4729,9 @@ async fn queued_write<C: Clock + 'static, F: Feed>(
     reply: Replier,
     pending: &mut Vec<PendingAnswer>,
     cause: &Arc<Mutex<Option<String>>>,
+    open_cap: Option<usize>,
 ) {
-    match service.handle(request).await {
+    match service.handle_with_open_cap(request, open_cap).await {
         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
         Err(refusal) => {
             if service.writer().is_stopped() {
@@ -4937,21 +4975,11 @@ impl Command {
                 drop(reply);
                 return;
             }
-            Self::PendingDepositAnswers { reply } => {
-                drop(reply);
-                return;
-            }
-            Self::AddressRequests { reply, .. } => {
-                drop(reply);
-                return;
-            }
-            Self::JournalHead { reply } => {
-                drop(reply);
-                return;
-            }
+            Self::PendingDepositAnswers { reply } => return drop(reply),
+            Self::AddressRequests { reply, .. } => return drop(reply),
+            Self::JournalHead { reply } => return drop(reply),
             Self::ConfigurePrimary { reply } | Self::ConfigureBackup { reply, .. } => {
-                drop(reply);
-                return;
+                return drop(reply);
             }
             Self::VerifiedRun { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
@@ -4989,6 +5017,7 @@ impl Command {
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
+            | Self::GuestPlace { reply, .. }
             | Self::Read { reply, .. } => reply,
         };
         let _ = reply.send(outcome);
@@ -5677,16 +5706,16 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
-        if let Some(sessions) = &self.config.sessions
+        let account = if let Some(sessions) = &self.config.sessions
             && !headers.contains_key("fbx-key")
             && headers.contains_key(header::COOKIE)
         {
-            return self
-                .signed_in(sessions, headers, peer, need)
-                .await
-                .map(|(account, _)| account);
-        }
-        self.signed(method, uri, headers, body, peer, need).await
+            self.signed_in(sessions, headers, peer, need).await?.0
+        } else {
+            self.signed(method, uri, headers, body, peer, need).await?
+        };
+        self.guest_auth(account, need, uri.path()).await?;
+        Ok(account)
     }
 
     async fn signed_in(
@@ -5709,6 +5738,12 @@ impl AppState {
         }
         let opening = std::sync::atomic::AtomicBool::new(false);
         let signing_in = async {
+            if let Some(token) = guest::cookie(headers) {
+                match self.guest_session(sessions, headers, token, need).await {
+                    Err(error) if error.status == StatusCode::UNAUTHORIZED => (),
+                    result => return result,
+                }
+            }
             let (session, identity) = self.session(sessions, headers).await?;
             if need != Scope::Read {
                 csrf_ok(sessions, headers, &session, now_millis())?;
@@ -5716,6 +5751,7 @@ impl AppState {
             let account = self
                 .account_of(&identity, &opening, sessions.open_wait)
                 .await?;
+            let account = self.promote_guest(&identity).await?.unwrap_or(account);
             Ok::<_, ApiError>((account, session))
         };
         let (account, session) =
@@ -5742,6 +5778,17 @@ impl AppState {
         sessions: &SessionConfig,
         headers: &HeaderMap,
     ) -> Result<(String, String), ApiError> {
+        self.kratos_session(sessions, headers, true)
+            .await
+            .map(|(session, identity, _)| (session, identity))
+    }
+
+    async fn kratos_session(
+        &self,
+        sessions: &SessionConfig,
+        headers: &HeaderMap,
+        require_aal2: bool,
+    ) -> Result<(String, String, bool), ApiError> {
         let none = || {
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -5750,13 +5797,7 @@ impl AppState {
             )
         };
         let unavailable = || ApiError::unavailable("the identity service did not answer");
-        let cookies: Vec<&[u8]> = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .map(axum::http::HeaderValue::as_bytes)
-            .collect();
-        let cookie = axum::http::HeaderValue::from_bytes(&cookies.join(&b"; "[..]))
-            .map_err(|_bad| none())?;
+        let cookie = crate::auth::joined_cookies(headers).ok_or_else(none)?;
         let url = sessions
             .kratos_public
             .join("sessions/whoami")
@@ -5800,14 +5841,15 @@ impl AppState {
         if v["active"] != Value::Bool(true) || !verified || id.is_empty() || identity.is_empty() {
             return Err(none());
         }
-        if v["authenticator_assurance_level"] != "aal2" {
+        let aal2 = v["authenticator_assurance_level"] == "aal2";
+        if !aal2 && (require_aal2 || v["authenticator_assurance_level"] != "aal1") {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "aal",
                 "sign in with your second factor",
             ));
         }
-        Ok((id, identity))
+        Ok((id, identity, aal2))
     }
 
     async fn account_of(
@@ -6394,6 +6436,7 @@ async fn markets_answer(st: &AppState) -> Response {
                 json!(if mainnet { "mainnet" } else { "certification" }),
             ),
             ("faucet".to_owned(), json!(st.config.faucet && faucet)),
+            ("guest".to_owned(), json!(st.guests_enabled())),
             ("rails".to_owned(), Value::Array(rails)),
             (
                 "sign_up".to_owned(),
@@ -6460,14 +6503,35 @@ async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap)
     match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
         Ok((account, session)) => match opened_at(&st, account).await {
             Ok(opened) => {
+                let is_guest = guest::is_session(&session);
+                let guest_email_attached = if is_guest {
+                    match st
+                        .bounded(STORE, st.keys.guest_email_attached(account))
+                        .await
+                    {
+                        Ok(attached) => attached,
+                        Err(error) => return st.error(error),
+                    }
+                } else {
+                    false
+                };
                 let body = json!({
                     "account": format!("{:032x}", account.get()),
                     "csrf": csrf_token(&sessions.csrf, &session),
+                    "guest": is_guest,
+                    "guest_email_attached": guest_email_attached,
                     "opened": opened,
                     "watermark": position_json(st.acknowledged(), &st.generation),
                     "generation": st.generation,
                 });
-                (StatusCode::OK, Json(body)).into_response()
+                let mut answer = (StatusCode::OK, Json(body)).into_response();
+                if !is_guest
+                    && guest::cookie(&headers).is_some()
+                    && let Err(error) = guest::set_cookie(&st, &mut answer, "")
+                {
+                    return st.error(error);
+                }
+                answer
             }
             Err(e) => st.error(e),
         },
@@ -6545,11 +6609,13 @@ impl crate::auth::Holdings for App {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
     {
         Box::pin(async move {
-            self.state
-                .keys
-                .holds_account(identity)
-                .await
-                .map_err(|e| e.to_string())
+            let keys = &self.state.keys;
+            if self.state.guests_enabled() {
+                keys.holds_full_account(identity).await
+            } else {
+                keys.holds_account(identity).await
+            }
+            .map_err(|e| e.to_string())
         })
     }
 }
@@ -6680,9 +6746,35 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    match st.write(request).await {
-        Ok(a) => st.answer(a),
-        Err(r) => st.error(r.into()),
+    let account = match request {
+        Request::Place(place) => place.account,
+        Request::Cancel { account, .. }
+        | Request::Modify { account, .. }
+        | Request::CancelAll(account)
+        | Request::OpenAccount(account)
+        | Request::Faucet(account, _) => account,
+    };
+    let guest = match st.guest_trade(account).await {
+        Ok(guest) => guest,
+        Err(error) => return st.error(error),
+    };
+    let result = if guest.is_some() && matches!(request, Request::Place(_)) {
+        st.send(
+            |reply| Command::GuestPlace { request, reply },
+            Fail::Pending,
+        )
+        .await
+    } else {
+        st.write(request).await
+    };
+    match result {
+        Ok(answer) => {
+            if guest.is_some() && matches!(request, Request::Place(_)) {
+                st.guest_note_order(account, &answer).await;
+            }
+            st.answer(answer)
+        }
+        Err(error) => st.error(error.into()),
     }
 }
 
@@ -7398,13 +7490,30 @@ async fn keys_make_inner(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    if !st.config.make_keys {
+    let guest = match st.guest_trade(account).await {
+        Ok(guest) => guest,
+        Err(error) => return st.error(error),
+    };
+    if !st.config.make_keys && guest.is_none() {
         return production_make(&st, account, &body).await;
     }
     let (scope, ranges) = match key_form(&body) {
         Ok(f) => f,
         Err(e) => return st.error(e),
     };
+    if guest.is_some() {
+        match st.bounded(STORE, st.keys.list(account)).await {
+            Ok(keys) if keys.iter().any(|key| key.state != KeyState::Revoked) => {
+                return st.error(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "state",
+                    "the guest already has an API key",
+                ));
+            }
+            Ok(_) => (),
+            Err(error) => return st.error(error),
+        }
+    }
     match st
         .bounded(
             "the key store is unavailable",
@@ -7578,6 +7687,17 @@ async fn key_scopes_inner(
         Ok(v) => v,
         Err(e) => return st.error(e),
     };
+    let guest = match st.guest_trade(account).await {
+        Ok(guest) => guest,
+        Err(error) => return st.error(error),
+    };
+    if guest.is_some() && permissions.can_withdraw() {
+        return st.error(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "guest keys are for test-money trading",
+        ));
+    }
     match st
         .bounded(
             "the key store is unavailable",
@@ -7804,6 +7924,19 @@ async fn faucet(
         Ok(client) => client,
         Err(e) => return st.error(e),
     };
+    claim_faucet(&st, account, client).await
+}
+
+async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) -> Response {
+    let guest = match st.guest_trade(account).await {
+        Ok(guest) => guest,
+        Err(error) => return st.error(error),
+    };
+    if guest.is_some()
+        && let Err(error) = st.guest_claim_available(account).await
+    {
+        return st.error(error);
+    }
     if st.config.open_registration && !st.feedback.take_faucet(client) {
         return st.error(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -7839,7 +7972,7 @@ async fn faucet(
     {
         Ok(true) => (),
         Ok(false) => {
-            return_faucet_quota_later(&st, quota);
+            return_faucet_quota_later(st, quota);
             return st.error(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "faucet_paused",
@@ -7847,9 +7980,16 @@ async fn faucet(
             ));
         }
         Err(e) => {
-            return_faucet_quota_later(&st, quota);
+            return_faucet_quota_later(st, quota);
             return st.error(e);
         }
+    }
+    if guest.is_some()
+        && let Err(error) = st.guest_claim_reserve(account).await
+    {
+        give_back_later(st, Count::Faucet);
+        return_faucet_quota_later(st, quota);
+        return st.error(error);
     }
     let answered = st
         .write_after_open(account, Request::Faucet(account, 0))
@@ -7860,8 +8000,11 @@ async fn faucet(
         |a| a.unavailable.is_some(),
     );
     if !paid && !unknown {
-        give_back_later(&st, Count::Faucet);
-        return_faucet_quota_later(&st, quota);
+        if guest.is_some() {
+            st.guest_claim_return(account).await;
+        }
+        give_back_later(st, Count::Faucet);
+        return_faucet_quota_later(st, quota);
     }
     match answered {
         Ok(a) => st.answer(a),
@@ -9263,14 +9406,18 @@ impl LeaderboardFold {
         watermark: Position,
     ) -> Result<(), &'static str> {
         let _update = st.leaderboard.profile_update.lock().await;
-        let profiles = leaderboard_db(async {
+        let (profiles, guests) = leaderboard_db(async {
             let client = identity.lock().await;
             if self.salt.is_empty() {
                 self.salt = Keys::leaderboard_salt_on(&client).await?;
             }
-            Keys::leaderboard_profiles_on(&client).await
+            Ok::<_, KeyError>((
+                Keys::leaderboard_profiles_on(&client).await?,
+                Keys::guest_board_on(&client).await?,
+            ))
         })
         .await?;
+        self.board.set_guests(guests);
         let reference = leaderboard_open(st)
             .ok()
             .flatten()
@@ -9568,6 +9715,13 @@ async fn leaderboard_profile_answer(
 ) -> Result<Value, ApiError> {
     st.leased()?;
     leaderboard_open(st)?;
+    if st.guest_trade(account).await?.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "add an authenticator to set a leaderboard profile",
+        ));
+    }
     let (name, hidden) = profile_sent(body)?;
     if let Some(name) = &name
         && let Err(fault) = crate::leaderboard::check_name(name)

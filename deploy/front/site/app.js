@@ -249,6 +249,9 @@
       email: "",
       verification: null,
       csrf: null,
+      guest: false,
+      guestAttached: false,
+      upgrading: false,
       account: null,
       opened: null,
       market: null,
@@ -916,11 +919,17 @@
     }
     if (w.status >= 500) return restarting(w, boot, false);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
-      await enterTrading();
+      if (!await readSession()) return;
+      if (s.guest && s.guestAttached) {
+        if (!await attachGuest()) return;
+        return enterTrading();
+      }
+      await enterTrading(true);
       return;
     }
     await readMode();
     if (w.status === 200) {
+      if (s.market?.guest === true && await readSession(true)) return enterTrading(true);
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
       await showTotpLogin(w.data.flow);
@@ -954,6 +963,17 @@
     signupStep = "email";
     visitorEvent("sign_up_opened", "sign-up");
     forgetView();
+    const fields = form(signUp, field("Email", "email", "email", { autocomplete: "username", required: "" }),
+      field("Password", "password", "password", { autocomplete: "new-password", required: "" }),
+      alertBox(), el("button", { type: "submit", text: s.upgrading ? "Add email" : "Sign up" }));
+    if (s.upgrading) {
+      screen("Keep your guest account",
+        el("p", { text: "Verify your email to keep your balances, orders and history. Add an authenticator when you’re ready to join the leaderboard." }),
+        fields,
+        el("button", { type: "button", text: "I already verified my email", on: { click: () => showSignIn(true) } }),
+        el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } }));
+      return;
+    }
     const words = signUpWords();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
@@ -970,9 +990,7 @@
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
         el("p", { text: MODE === "certification" ? "If you ask for a fresh account instead, the old account and its faucet balance are lost." : "If you ask for a fresh account instead, the old account and its balances are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
-      form(signUp, field("Email", "email", "email", { autocomplete: "username", required: "" }),
-        field("Password", "password", "password", { autocomplete: "new-password", required: "" }),
-        alertBox(), el("button", { type: "submit", text: "Sign up" })),
+      fields,
       el("button", { type: "button", text: "I already have an account", on: { click: () => { say(""); showSignIn(); } } }));
   }
 
@@ -1130,7 +1148,12 @@
       form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Sign in" })),
-      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }));
+      s.upgrading
+        ? el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } })
+        : el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
+      ...(!s.upgrading && certification() && s.market && s.market.guest === true && s.market.faucet === true
+        ? [el("button", { type: "button", id: "try-guest", text: "Try it now, no sign-up", on: { click: () => once(startGuest) } })] : []));
+    if (s.upgrading) return;
     const front = el("div", { class: "front" },
       el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
       app.firstChild,
@@ -1142,6 +1165,49 @@
         el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })));
     app.replaceChildren(front);
     watchFront(front);
+  }
+
+  async function startGuest() {
+    try {
+      let r = await request("POST", "/v1/guest/browser");
+      if (r.status === 401) r = await request("POST", "/v1/guest/browser");
+      if (r.status !== 200) return say(refusedWords(r));
+      forgetView();
+      await enterTrading();
+    } catch (e) {
+      unreachable();
+    }
+  }
+
+  async function attachGuest() {
+    const r = await write("POST", "/v1/guest/upgrade");
+    if (r.status !== 200) {
+      showAlert([refusedWords(r)]);
+      say(refusedWords(r));
+      return false;
+    }
+    s.guestAttached = r.data.guest === true;
+    if (!s.guestAttached) {
+      s.upgrading = false;
+      s.guest = false;
+    }
+    return true;
+  }
+
+  async function keepGuest() {
+    s.upgrading = true;
+    if (s.guestAttached) {
+      const w = await kratos("GET", "/sessions/whoami").catch(() => null);
+      if (!w || w.status >= 500) return restarting(w);
+      if (w.status === 401) return showSignIn(true);
+      if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) return showTotpLogin(w.data.flow);
+      if (w.status === 200 && w.data.authenticator_assurance_level === "aal2") {
+        if (await attachGuest()) return enterTrading();
+        return;
+      }
+      return showSecondFactor();
+    }
+    showSignUp();
   }
 
   function groups(n) {
@@ -1201,6 +1267,7 @@
         { method: "password", identifier: email, password, csrf_token: csrfOf(flow.data) });
       const error = r.data && r.data.error && r.data.error.id;
       if (r.status === 200) {
+        if (s.upgrading && !await attachGuest()) return;
         say("");
         return r.data.session && r.data.session.authenticator_assurance_level === "aal2" ? enterTrading() : showSecondFactor();
       }
@@ -1234,7 +1301,10 @@
     }
     if (w.status >= 500) return outage(w);
     if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) return showTotpLogin(w.data.flow);
-    if (w.status === 200 && w.data.authenticator_assurance_level === "aal2") return enterTrading();
+    if (w.status === 200 && w.data.authenticator_assurance_level === "aal2") {
+      if (s.upgrading && !await attachGuest()) return;
+      return enterTrading();
+    }
     sessionEnded();
   }
 
@@ -1263,6 +1333,7 @@
       const r = await kratos("POST", `/self-service/login?flow=${id}`,
         { method: "totp", totp_code: code, csrf_token: csrfOf(flow.data) });
       if (r.status === 200) {
+        if (s.upgrading && !await attachGuest()) return;
         say("");
         return enterTrading();
       }
@@ -1290,7 +1361,7 @@
     }
     const node = flow.data.ui.nodes.find((n) => n.attributes && n.attributes.id === "totp_secret_key");
     const secret = node && node.attributes.text && node.attributes.text.text;
-    if (typeof secret !== "string") return enterTrading();
+    if (typeof secret !== "string") return s.upgrading ? stepUp() : enterTrading();
     signupStep = "authenticator";
     const id = flow.data.id;
     const traits = (flow.data.identity && flow.data.identity.traits) || {};
@@ -1306,7 +1377,8 @@
       el("p", {}, el("code", { "aria-label": "Authenticator secret", text: secret }), " ",
         el("button", { type: "button", text: "Copy key", on: { click: (e) => copyText(e.currentTarget, secret, "Copy key") } })),
       form(() => enrol(id), field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
-        alertBox(), el("button", { type: "submit", text: "Enrol" })));
+        alertBox(), el("button", { type: "submit", text: "Enrol" })),
+      ...(s.upgrading ? [el("button", { type: "button", text: "Set up later", on: { click: () => once(enterTrading) } })] : []));
   }
 
   async function enrol(id) {
@@ -1318,7 +1390,12 @@
         { method: "totp", totp_code: code, csrf_token: csrfOf(flow.data) });
       if (r.status === 200) {
         say("");
-        return enterTrading();
+        if (!s.upgrading) return enterTrading();
+        const login = await kratos("GET", "/self-service/login/browser?refresh=true&aal=aal2");
+        if (login.status === 200 && login.data?.requested_aal === "aal2" && uuid(login.data.id)) return showTotpLogin(login.data.id);
+        if (login.status === 429) return showAlert([refusedWords(login)]);
+        if (login.status >= 500) return restarting(login);
+        return unreachable();
       }
       if (r.status === 403 && r.data && r.data.code === "aal" && uuid(r.data.flow)) return showTotpLogin(r.data.flow);
       showAlert(messages(r.data));
@@ -1345,17 +1422,23 @@
     }
   }
 
-  async function readSession() {
+  async function readSession(attachedGuestOnly = false) {
     const mine = s;
     for (let i = 0; i < 60; i += 1) {
-      const r = await startRead("/v1/session");
-      if (s !== mine) return false;
+      const r = attachedGuestOnly
+        ? await request("GET", "/v1/session").catch(() => null)
+        : await startRead("/v1/session");
+      if (s !== mine || !r) return false;
       if (r.status === 200) {
+        if (attachedGuestOnly && (r.data?.guest !== true || r.data.guest_email_attached !== true)) return false;
         s.csrf = r.data.csrf;
         s.account = r.data.account;
         s.opened = r.data.opened;
+        s.guest = r.data.guest === true;
+        s.guestAttached = r.data.guest_email_attached === true;
         return true;
       }
+      if (attachedGuestOnly) return false;
       if (r.status === 503 && r.data && r.data.code === "opening") {
         say(UNAVAILABLE.opening);
         await new Promise((done) => setTimeout(done, 1000));
@@ -1379,11 +1462,11 @@
     return false;
   }
 
-  async function enterTrading() {
+  async function enterTrading(sessionReady = false) {
     signupStep = "";
     stop();
     try {
-      if (!(await readSession())) return;
+      if (sessionReady !== true && !(await readSession())) return;
       const sentMono = performance.now();
       const sentAt = Date.now();
       const m = await startRead("/v1/markets");
@@ -1408,7 +1491,7 @@
     await refresh(true);
     await readKeys(true);
     schedule();
-    startFunds();
+    if (!s.guest) startFunds();
   }
 
   function stop() {
@@ -1506,6 +1589,10 @@
           head("c-bal", ["Balances"], el("span", { id: "faucet-slot" })),
           balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
           el("p", { class: "hint", id: "rank-line", "aria-label": "Leaderboard rank", hidden: "" })),
+        ...(s.guest ? [card("c-guest", "trade",
+          head("c-guest", ["Trade with test money"]),
+          el("p", { id: "guest-first-order", text: "For your first order, use the reference price and enter a size in the order ticket." }),
+          el("p", { id: "guest-first-fill", hidden: "" }, el("a", { href: "#account", text: "Keep this account and join the leaderboard" })))] : []),
         card("c-how", "desk",
           head("c-how", ["How this market works"]),
           el("p", { class: "how-line", text: `Everyone in a batch gets one price, a seal every ${seconds(s.sealMs)}.` }),
@@ -1541,7 +1628,7 @@
         el("p", { class: "hint", id: "history-shown", "aria-live": "polite" }),
         el("ul",{ class: "list", "aria-label": "History", id: "history-list" }),
         el("p", { class: "empty", id: "history-empty", hidden: "", text: HISTORY_NO_MATCH })),
-      fundsPart(),
+      ...(s.guest ? [] : [fundsPart()]),
       card("c-keys", "account",
         head("c-keys", ["API keys"], el("a", { href: "/docs/", text: "API documentation" })),
         form(() => once(createKey),
@@ -1560,12 +1647,15 @@
           el("a", { class: "touch", href: TERMS_PATH, text: "About this test" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
-        el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
-        el("p", { class: "phone-only" }, el("button", { type: "button", text: "Sign out", on: { click: signOut } }))));
+        s.guest
+          ? el("p", {}, el("button", { type: "button", text: s.guestAttached ? "Add authenticator" : "Add email", on: { click: () => once(keepGuest) } }))
+          : el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
+        el("p", { class: "phone-only" }, el("button", { type: "button", text: s.guest ? "Close guest account" : "Sign out", on: { click: signOut } }))));
     trading = el("section", { class: "trading view-trade" }, el("h2", { class: "vh", text: "Trading" }), views);
     app.replaceChildren(trading);
     renderFaucet();
     chrome(true);
+    barEnd.querySelector("button").textContent = s.guest ? "Close guest account" : "Sign out";
     applyView();
     renderTicket();
     renderLive();
@@ -1592,7 +1682,8 @@
       line.hidden = true;
     } else {
       const sign = d.pnl.startsWith("-") ? "" : "+";
-      const place = Number.isInteger(d.rank) ? `Leaderboard rank ${d.rank}` : "Not ranked yet";
+      const place = d.reason === "guest" ? "Guest accounts are unranked"
+        : Number.isInteger(d.rank) ? `Leaderboard rank ${d.rank}` : "Not ranked yet";
       line.replaceChildren(`${place}, profit and loss ${sign}${d.pnl.replace(/(\.\d\d)\d*$/, "$1")} USDT. `, el("a", { class: "touch", href: "/leaderboard/", text: "Leaderboard" }));
       line.hidden = false;
     }
@@ -1643,7 +1734,7 @@
     if (!slot) return;
     const held = heldDeposits(s.funds);
     const hide = held.some((d) => noAssetBalance(s.balance, d.asset));
-    const show = Boolean(s.market && s.market.faucet === true) && !hide;
+    const show = Boolean(s.market && s.market.faucet === true) && !hide && !s.guest;
     renderStart(show);
     if (!show) {
       slot.replaceChildren();
@@ -1662,6 +1753,7 @@
 
   function viewName() {
     const v = location.hash.slice(1);
+    if (s.guest && v === "funds") return "trade";
     return VIEWS.includes(v) ? v : "trade";
   }
 
@@ -1679,6 +1771,9 @@
     const v = viewName();
     if (location.hash && v === "trade") forgetView();
     trading.className = `trading view-${v}`;
+    for (const a of [topnav, tabs].flatMap((nav) => [...nav.querySelectorAll('[data-view="funds"]')])) {
+      a.hidden = s.guest;
+    }
     for (const a of topnav.querySelectorAll("a")) {
       if (a.dataset.view === v || (v === "orders" && a.dataset.view === "trade")) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
@@ -3285,6 +3380,10 @@
     const list = document.getElementById("history-list");
     if (!list) return;
     const all = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq);
+    const firstFill = document.getElementById("guest-first-fill");
+    if (firstFill) firstFill.hidden = !all.some((entry) => entry.kind === "fill");
+    const firstOrder = document.getElementById("guest-first-order");
+    if (firstOrder) firstOrder.hidden = all.some((entry) => entry.kind === "order_accepted");
     const kind = fieldValue("history-kind") || "all";
     const term = fieldValue("history-search").trim().toLowerCase();
     const matching = all.filter((e) => (kind === "all" || kindOf(e) === kind) && (!term || searchText(e).includes(term)));
@@ -3905,7 +4004,22 @@
   }
 
   function signOut() {
-    return leave("signed out");
+    return s.guest ? once(closeGuest) : leave("signed out");
+  }
+
+  async function closeGuest() {
+    try {
+      const r = await write("DELETE", "/v1/guest");
+      if (r.status !== 200) return say(refusedWords(r));
+      if (s.guestAttached) return leave("guest account closed");
+      stop();
+      renew();
+      await readMode();
+      showSignIn();
+      say("guest account closed");
+    } catch (e) {
+      unreachable();
+    }
   }
 
   async function leave(done) {

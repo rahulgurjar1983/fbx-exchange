@@ -771,6 +771,22 @@ impl Writer {
         now: UtcMicros,
         reference: Option<Price>,
     ) -> Result<Handled, WriterError> {
+        self.handle_with_open_cap(request, now, reference, None)
+            .await
+    }
+
+    /// Handles a request with an additional live open-order cap, under the same checks as
+    /// [`Writer::handle`].
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Writer::handle`].
+    pub async fn handle_with_open_cap(
+        &mut self,
+        request: Request,
+        now: UtcMicros,
+        reference: Option<Price>,
+        open_cap: Option<usize>,
+    ) -> Result<Handled, WriterError> {
         self.running()?;
         in_range(&request, reference)?;
         if let Request::OpenAccount(account) = request
@@ -788,7 +804,12 @@ impl Writer {
                 &place,
                 Admission {
                     book_open_max: self.book_open_max,
-                    account_open_max: self.account_open_max.map(AccountOpenMax::get),
+                    account_open_max: self
+                        .account_open_max
+                        .map(AccountOpenMax::get)
+                        .into_iter()
+                        .chain(open_cap)
+                        .min(),
                     account_order_max: self.account_order_max,
                     order_window: self.order_window,
                 },

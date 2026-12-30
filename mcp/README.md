@@ -24,10 +24,14 @@ For hosts that use an `mcpServers` configuration, the public tools need only thi
 `get_market` returns the market settings, reference price and `seal_interval_ms` batch cadence.
 `get_ticker` returns the last clearing price and rolling 24-hour market statistics.
 `get_leaderboard` reads the public leaderboard of profit and loss on test money, with its `period`, `limit` and `sort`.
-`get_challenge` reads this week’s and last week’s top five and bot scores, plus the bot’s all-time score. Weeks start Monday at 00:00 UTC. No key needed.
-`get_live` returns the exchange process state. These three are public.
+`get_challenge` reads this week’s and last week’s top five and bot scores, plus the bot’s all-time score. Weeks start Monday at 00:00 UTC.
+`get_live` returns the exchange process state. These are public reads.
 
-To use account tools, make a key in the pilot's Account view. Set `FBX_KEY` to the key ID and
+Call `create_guest` to start with test funds and receive a trade key and secret once. When the MCP
+server starts without a configured key, it uses the new credentials for subsequent account
+calls in that process. Store the key and secret if you want to reconnect before the guest expires.
+
+To use an existing account, make a key in the pilot's Account view. Set `FBX_KEY` to the key ID and
 `FBX_SECRET` to the secret in the environment the host passes to the server. Use your host's secret
 storage for these values. A `read` or `trade` key can use `list_open_orders` and `get_balances`.
 A `trade` key can also call `claim_test_money`, `place_order`, `cancel_order` and `cancel_all`.
@@ -40,8 +44,8 @@ and gets a fresh signing generation before sending credentials.
 
 ## Place and check a test order
 
-Call `get_market` for the limits, tick, lot and current reference price. Claim test funds if the
-market reports `faucet: true`. To place a limit order, give `place_order` a numeric `client_id`,
+Call `get_market` for the limits, tick, lot and current reference price. An unfunded account can
+claim test funds when the market reports `faucet: true`. To place a limit order, give `place_order` a numeric `client_id`,
 `buy` or `sell` for `side`, integer `price` in ticks, integer `lots`, and `gtc` or `ioc` for `tif`.
 `gtc` orders stay open until filled or cancelled. `ioc` orders take part in one batch.
 

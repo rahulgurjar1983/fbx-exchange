@@ -931,7 +931,7 @@
       "post": {
         "operationId": "claimFaucet",
         "summary": "Claim the day's test money",
-        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for the whole exchange at its daily limit (`faucet_paused`), and, while sign-up is open to anyone, for a network that claims too often (`faucet_rate`). Only present when `faucet` is true in `GET /v1/markets`.",
+        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for the whole exchange at its daily limit (`faucet_paused`), and, while sign-up is open to anyone, for a network that claims too often (`faucet_rate`). Only present when `faucet` is true in `GET /v1/markets`. Guests receive one claim on creation.",
         "tags": [
           "Account"
         ],
@@ -1476,7 +1476,7 @@
       "get": {
         "operationId": "getSession",
         "summary": "The signed-in session's account and CSRF token",
-        "description": "For the page. A signed-in session (second factor done) gets its account id, the `csrf` token its writes must carry, and the position its account was opened at. A key is refused (`scope`).",
+        "description": "For the page. A guest session or a full Kratos session with its second factor gets its account id, CSRF token and the position its account was opened at. A key is refused (`scope`).",
         "tags": [
           "Keys and session"
         ],
@@ -1505,6 +1505,174 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/guest": {
+      "post": {
+        "operationId": "createGuest",
+        "summary": "Create a funded guest and issue a trade key",
+        "description": "Test-money exchanges only. Send an unsigned POST with no body or cookies. Save the key id and secret from the no-store reply. Test funds are credited once during creation. Creation is limited by network and exchange quotas. Guests have a lower open-order ceiling, close after seven days without an accepted order, and cannot rank or use custody routes.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The new guest key and secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyCreated"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "closeGuest",
+        "summary": "Close the guest account and cancel its orders",
+        "description": "Send no body. Authenticate with the guest trade key, or with the guest session, Origin and session CSRF token. Access ends as soon as the account closes. Sealed orders follow the normal cancellation queue.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Guest access ended. Unfinished cancellations are retried."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/guest/browser": {
+      "post": {
+        "operationId": "createBrowserGuest",
+        "summary": "Create a funded guest browser session",
+        "description": "For the page on a test-money exchange. Send the page's Origin and no body. The reply sets an HttpOnly guest cookie. GET /v1/session returns the CSRF token and account.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Guest session set."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/guest/upgrade": {
+      "post": {
+        "operationId": "upgradeGuest",
+        "summary": "Attach a verified identity to the guest",
+        "description": "For the page. Send the guest session and its Origin and CSRF token alongside the verified identity's Kratos session. After authenticator sign-in, the Kratos identity owns the same account, and guest credentials are retired. An identity with an existing exchange account cannot take over a guest.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The reply indicates whether guest access is still in effect."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -2055,7 +2223,7 @@
       "post": {
         "operationId": "setLeaderboardProfile",
         "summary": "Choose a public name or leave the board",
-        "description": "Sets the account's public name (3 to 20 letters, digits or dashes; unique without regard to case; not starting with `trader-`; a short list of words is not allowed; changeable once a day) and whether it hides from the board. A taken name is `name_taken`, an unfit one `name_unfit`, a second change within a day `name_changed_today`.",
+        "description": "Sets the account's public name (3 to 20 letters, digits or dashes; unique without regard to case; not starting with `trader-`; a short list of words is not allowed; changeable once a day) and whether it hides from the board. Guest accounts can set a profile after upgrading. A taken name is `name_taken`, an unfit one `name_unfit`, a second change within a day `name_changed_today`.",
         "tags": [
           "Account"
         ],
@@ -2126,7 +2294,7 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "ory_kratos_session",
-        "description": "The page's signed-in session cookie, with the second factor done. A write also sends `X-CSRF-Token` and the page's `Origin`. For people on the page, not for agents."
+        "description": "The page uses `ory_kratos_session` after second-factor sign-in and `fbx_guest` for a guest's test-money trading session. A write also sends `X-CSRF-Token` and the page's `Origin`."
       }
     },
     "responses": {
@@ -2626,6 +2794,7 @@
               "frozen",
               "funds",
               "generation",
+              "guest_rate",
               "header",
               "insufficient",
               "key",
@@ -2943,6 +3112,10 @@
             ],
             "description": "Who may sign up now: `invited` (only addresses the operator listed) or `open` (any email address)."
           },
+          "guest": {
+            "type": "boolean",
+            "description": "Guest accounts are supported. New guests can be funded when faucet is true."
+          },
           "server_time": {
             "type": "string",
             "description": "Exchange UTC clock sample used for price ages and the batch countdown.",
@@ -2976,6 +3149,7 @@
           "watermark",
           "mode",
           "faucet",
+          "guest",
           "rails",
           "sign_up",
           "server_time",
@@ -3535,6 +3709,14 @@
           },
           "generation": {
             "type": "string"
+          },
+          "guest": {
+            "type": "boolean",
+            "description": "This is an exchange guest session."
+          },
+          "guest_email_attached": {
+            "type": "boolean",
+            "description": "This guest has attached a verified identity and can finish authenticator enrollment."
           }
         },
         "required": [
@@ -4631,7 +4813,7 @@
       "status": [
         409
       ],
-      "meaning": "This account already claimed the faucet today."
+      "meaning": "This account already claimed today or has received its one guest claim."
     },
     "feedback": {
       "status": [
@@ -4676,6 +4858,12 @@
         401
       ],
       "meaning": "The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again."
+    },
+    "guest_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "The network or exchange has reached a guest creation limit."
     },
     "header": {
       "status": [

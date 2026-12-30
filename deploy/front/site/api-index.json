@@ -51,8 +51,11 @@
     },
     {
       "name": "Keys and session",
-      "about": "Make, change and revoke API keys, and read the signed-in session.",
+      "about": "Start, upgrade or close a test-money guest, manage API keys, and read the signed-in session.",
       "paths": [
+        "/v1/guest",
+        "/v1/guest/browser",
+        "/v1/guest/upgrade",
         "/v1/keys",
         "/v1/keys/{id}",
         "/v1/keys/{id}/addresses",

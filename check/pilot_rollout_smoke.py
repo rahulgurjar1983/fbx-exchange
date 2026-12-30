@@ -172,9 +172,10 @@ def wait_for_clear(interval, deadline):
         time.sleep(min(interval, remaining))
 
 
-def trade(origin, users, seller, buyer):
+def trade(origin, users, seller, buyer, first_client_id=1):
     deadline, seen = None, set()
-    for client_id, (sell, buy) in enumerate(((seller, buyer), (buyer, seller)), 1):
+    for attempt, (sell, buy) in enumerate(((seller, buyer), (buyer, seller))):
+        client_id = first_client_id + attempt
         price, sell_min, buy_max, interval = trade_market(origin)
         orders, queued = {}, []
         try:
@@ -187,7 +188,7 @@ def trade(origin, users, seller, buyer):
                 for address, order in orders.items():
                     if address not in seen and filled(origin, users[address], order, sell_min, buy_max, deadline):
                         seen.add(address)
-                if len(seen) == len(users) or (client_id == 1 and saw_one):
+                if len(seen) == len(users) or (attempt == 0 and saw_one):
                     break
                 saw_one = bool(seen)
                 wait_for_clear(interval, deadline)
@@ -202,9 +203,31 @@ def trade(origin, users, seller, buyer):
                 wait_for_clear(interval, deadline)
             else:
                 need(False, "the queued cancel clears")
-        if len(seen) != 1 or client_id != 1 or time.monotonic() >= deadline:
+        if len(seen) != 1 or attempt != 0 or time.monotonic() >= deadline:
             break
     need(len(seen) == len(users), f"both accounts read their fills ({len(seen)} of {len(users)})")
+
+
+def guest_walk(origin, tester):
+    guest = k.Client(origin)
+    status, answer = guest.call("POST", "/v1/guest/browser", extra={"Origin": origin})
+    code = answer.get("code") if status == 429 and isinstance(answer, dict) else None
+    if code in ("guest_rate", "faucet_rate", "faucet_paused"):
+        say(f"NOT EXERCISED guest creation: {status} {code}")
+        raise NotExercised
+    need(status == 200 and answer.get("guest") is True, f"a guest signs in in one click ({status})")
+    try:
+        status, balance = guest.call("GET", "/v1/balance")
+        need(status == 200 and decimal.Decimal(balance["usdt_available"]) > 0,
+             f"guest creation claims test funds ({status})")
+        status, claim = ps.session_write(guest, origin, "POST", "/v1/faucet")
+        need(status == 409 and claim.get("code") == "faucet_used", f"the guest gets one claim ({status})")
+        trade(origin, {"guest": guest, "tester": tester}, "guest", "tester", first_client_id=3)
+    finally:
+        status, _ = ps.session_write(guest, origin, "DELETE", "/v1/guest")
+        need(status == 200, f"the guest closes ({status})")
+        status, _ = guest.call("GET", "/v1/session")
+        need(status == 401, f"the closed guest cannot trade ({status})")
 
 
 def main():
@@ -227,6 +250,7 @@ def main():
         need(status == 200 and answer == {"received": True}, f"feedback sent signed in is received ({status})")
         claim_faucet(origin, users)
         trade(origin, users, first, second)
+        guest_walk(origin, users[first])
         rc = 0
     except NotExercised:
         rc = 0

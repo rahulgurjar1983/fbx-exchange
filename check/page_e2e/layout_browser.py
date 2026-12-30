@@ -1153,7 +1153,8 @@ FRONT_TIME = "2026-12-28T08:33:57.550866Z"
 FRONT_POLL_MS = 5000
 FRONT_LINE = "Reference price from 08:33:57 UTC."
 FRONT_PARTS = ("#front-pitch", "#front-price", "#front-note", "#p-outside", "#front-state span", "#front-facts strong", "#front-facts span", "#front-facts a")
-FRONT_TABS = ["email", "password", "Sign in", "Create an account", "See the challenge", "API documentation", "Send feedback", "About this test"]
+FRONT_TABS = ["email", "password", "Sign in", "Create an account", "try-guest", "See the challenge",
+              "API documentation", "Send feedback", "About this test"]
 FORM = ["#email", "#password", "#app button[type=submit]", "#app section > button"]
 FRONT_PLACES = """
 () => ["#email", "#password", "#app button[type=submit]", "#app section > button", "#front-price", "#front-note", "#p-outside"]

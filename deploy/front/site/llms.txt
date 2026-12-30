@@ -63,12 +63,16 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 `POST /v1/feedback` (no key) with `{"message":"...","may_reply":false,"view":"docs"}`, or Send feedback on the page. Do not put secrets in it. Feedback is deleted 90 days after you send it.
 
+## Try with a guest
+
+On a test-money exchange, send one unsigned `POST /v1/guest` with no body or cookies. The guest is funded and the reply gives `id` and `secret` once. Use them to sign normal trading and read requests. A guest gets one faucet claim, fewer open orders, and closes after seven days without an accepted order. If creation reaches a network or exchange limit, it returns 429 `guest_rate`. Use signed `DELETE /v1/guest` to close early. Guests are listed apart on the leaderboard. On the page, **Try it now** opens a guest session. Add a verified email in Account and set up an authenticator to keep the account and qualify for ranking.
+
 ## Route groups
 
 - **Market**: public reads, no key. `GET /v1/markets`, `GET /v1/ticker`, `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book` and `GET /v1/leaderboard`. The same data is on the page at /market/ and /leaderboard/.
 - **Trading**: `POST /v1/orders`, `DELETE /v1/orders`, `PATCH` and `DELETE /v1/orders/{id}`, `GET /v1/orders/open`, `GET /v1/orders/history` and `GET /v1/fills`. Needs a trade or read key.
 - **Account**: `GET /v1/balance`, `GET /v1/history`, `POST /v1/faucet`, `GET` and `POST /v1/leaderboard/me`, `POST /v1/feedback` and `POST /v1/page-error`.
-- **Keys and session**: `GET /v1/session` and `/v1/keys`; keys are made on the page, in Account.
+- **Keys and session**: `GET /v1/session`, `/v1/keys`, `POST` and `DELETE /v1/guest`, and the browser-only `POST /v1/guest/browser` and `POST /v1/guest/upgrade`.
 - **Health**: `GET /v1/status`, `GET /v1/live` and `GET /v1/backup-position`.
 - **Funds (not offered)**: `/v1/rails`, `/v1/deposit-address`, `/v1/deposits` and `/v1/withdrawals`. Not available to pilot testers.
 
@@ -76,7 +80,11 @@ Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Ge
 
 ## MCP server
 
-Run `uvx fbatchex-mcp`. Tools: get_market, get_ticker, get_live, get_leaderboard, get_challenge, place_order, cancel_order, cancel_all, list_open_orders, get_balances, claim_test_money. Not in the MCP server: public trades, candles and the book (read them with `GET /v1/trades`, `GET /v1/candles`, `GET /v1/book`), the account's fills, order history and history, API keys, and feedback.
+Run `uvx fbatchex-mcp`. Available tools include get_market, get_ticker, get_live, get_leaderboard, get_challenge, create_guest, place_order, cancel_order, cancel_all, list_open_orders, get_balances and claim_test_money. `create_guest` returns a funded guest key and uses it for subsequent tools in the same process when no key is configured.
+
+### Not in the MCP server
+
+Use the HTTP API for public trades (`GET /v1/trades`), candles (`GET /v1/candles`), the book (`GET /v1/book`), fills, order history, account history, guest closure, API key management and feedback.
 
 ## API
 

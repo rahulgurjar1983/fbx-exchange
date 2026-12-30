@@ -29,6 +29,7 @@
 <h3>Cross-origin requests (CORS)</h3>
 <p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/ticker</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
 <h3>Get an API key</h3>
+<p>For one-step test trading, send an unsigned <code>POST /v1/guest</code> with no body. The reply gives a trade key <code>id</code> and <code>secret</code> once. The guest already has test funds. Sign requests as shown below. A guest has a lower open-order cap and closes after seven days without an accepted order. Use signed <code>DELETE /v1/guest</code> to close early.</p>
 <ol>
 <li>Open the exchange page and sign up with an email, a password and the code we email you.</li>
 <li>Sign in and set up the second factor with an authenticator app.</li>
@@ -275,6 +276,10 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>POST /v1/withdrawals</code></td><td>a key that may withdraw, or a session</td><td>Ask for a withdrawal</td></tr>
 <tr><td><code>DELETE /v1/withdrawals/{id}</code></td><td>a key that may withdraw, or a session</td><td>Cancel a withdrawal</td></tr>
 <tr><td><code>GET /v1/session</code></td><td>a signed-in session only (the page)</td><td>The signed-in session&#x27;s account and CSRF token</td></tr>
+<tr><td><code>POST /v1/guest</code></td><td>anyone</td><td>Create a funded guest and issue a trade key</td></tr>
+<tr><td><code>DELETE /v1/guest</code></td><td>a trade key, or a session</td><td>Close the guest account and cancel its orders</td></tr>
+<tr><td><code>POST /v1/guest/browser</code></td><td>anyone</td><td>Create a funded guest browser session</td></tr>
+<tr><td><code>POST /v1/guest/upgrade</code></td><td>a signed-in session only (the page)</td><td>Attach a verified identity to the guest</td></tr>
 <tr><td><code>GET /v1/keys</code></td><td>a signed-in session only (the page)</td><td>List the account&#x27;s API keys</td></tr>
 <tr><td><code>POST /v1/keys</code></td><td>a signed-in session only (the page)</td><td>Make an API key</td></tr>
 <tr><td><code>DELETE /v1/keys/{id}</code></td><td>a signed-in session only (the page)</td><td>Revoke an API key</td></tr>
@@ -321,7 +326,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>faucet_empty</code></td><td>409</td><td>The exchange&#x27;s faucet account cannot cover the credit right now. Nothing was credited.</td></tr>
 <tr><td><code>faucet_paused</code></td><td>429</td><td>The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC).</td></tr>
 <tr><td><code>faucet_rate</code></td><td>429</td><td>Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow.</td></tr>
-<tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed the faucet today.</td></tr>
+<tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed today or has received its one guest claim.</td></tr>
 <tr><td><code>feedback</code></td><td>400, 415</td><td>400: the feedback is empty, over 2,000 characters, holds `&lt;`, `&gt;` or control characters, or the body or page view is not the one described. 415: the body is not JSON.</td></tr>
 <tr><td><code>feedback_paused</code></td><td>429</td><td>Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in.</td></tr>
 <tr><td><code>feedback_rate</code></td><td>429</td><td>You have sent a lot of feedback in the last hour. Try again later.</td></tr>
@@ -329,6 +334,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>frozen</code></td><td>403, 409</td><td>The account owes a debt, so it is frozen and cannot trade or take funds out.</td></tr>
 <tr><td><code>funds</code></td><td>409</td><td>The balance does not cover the order&#x27;s reserve: price times size for a buy plus the fee reserve, or the size for a sell.</td></tr>
 <tr><td><code>generation</code></td><td>401</td><td>The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again.</td></tr>
+<tr><td><code>guest_rate</code></td><td>429</td><td>The network or exchange has reached a guest creation limit.</td></tr>
 <tr><td><code>header</code></td><td>401</td><td>A signing header is missing, repeated or malformed.</td></tr>
 <tr><td><code>insufficient</code></td><td>409</td><td>The amount is more than the account has available.</td></tr>
 <tr><td><code>key</code></td><td>401</td><td>There is no API key with that id.</td></tr>

@@ -117,10 +117,9 @@ impl Transport for Http {
     }
 }
 
-/// Whether an identity already holds an account: once it does, it may add a second factor only
-/// from an AAL2 session (spec 1 part 2, the assurance table).
+/// Account state used to enforce the AAL2 settings guard (spec 1 part 2, the assurance table).
 pub trait Holdings: Send + Sync + std::fmt::Debug {
-    /// Whether `identity` has an account, opening or open.
+    /// Whether `identity` has an opening or open account that requires AAL2 for TOTP enrolment.
     fn holds_account<'a>(
         &'a self,
         identity: &'a str,
@@ -189,6 +188,13 @@ struct CompetitionSubmission {
     email: String,
     identity: Option<String>,
     client: IpAddr,
+}
+
+#[derive(Default)]
+struct Submission {
+    held: Option<Held>,
+    competition: Option<CompetitionSubmission>,
+    enrolling: Option<String>,
 }
 
 struct Halt(Box<Response>);
@@ -531,16 +537,18 @@ fn settings_target(path: &str, query: Option<&str>) -> Result<String, Halt> {
     ))
 }
 
-fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
-    let parts: Vec<&[u8]> = headers
+pub(crate) fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+    let parts: Vec<&str> = headers
         .get_all(header::COOKIE)
         .iter()
-        .map(HeaderValue::as_bytes)
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';').map(str::trim))
+        .filter(|part| !part.is_empty() && !part.starts_with("fbx_guest="))
         .collect();
     if parts.is_empty() {
         return None;
     }
-    HeaderValue::from_bytes(&parts.join(&b"; "[..])).ok()
+    HeaderValue::from_str(&parts.join("; ")).ok()
 }
 
 fn error_id(body: &[u8]) -> Option<String> {
@@ -1169,7 +1177,7 @@ impl Inner {
         form: Option<&[u8]>,
         headers: &HeaderMap,
         peer: Option<SocketAddr>,
-    ) -> Result<(Option<Held>, Option<CompetitionSubmission>), Halt> {
+    ) -> Result<Submission, Halt> {
         let parsed = read_form(form);
         let method = settings_method(&parsed)?;
         let session = self.session(cookie).await?;
@@ -1186,10 +1194,17 @@ impl Inner {
             return Err(refused);
         }
         let Some(email) = email.and_then(Value::as_str) else {
-            return Ok((None, None));
+            let enrolling = match session {
+                Session::Aal1(identity) if method == "totp" => Some(identity),
+                _ => None,
+            };
+            return Ok(Submission {
+                enrolling,
+                ..Submission::default()
+            });
         };
         if self.open.is_none() && self.holdings.competition_keys().is_none() {
-            return Ok((None, None));
+            return Ok(Submission::default());
         }
         let client = self.client(headers, peer)?;
         let held = if let Some(open) = &self.open {
@@ -1201,7 +1216,7 @@ impl Inner {
         } else {
             None
         };
-        let entry = match session {
+        let competition = match session {
             Session::Aal2(identity) => Some(CompetitionSubmission {
                 email: email.to_owned(),
                 identity: Some(identity),
@@ -1209,7 +1224,11 @@ impl Inner {
             }),
             Session::Aal1(_) => None,
         };
-        Ok((held, entry))
+        Ok(Submission {
+            held,
+            competition,
+            enrolling: None,
+        })
     }
 
     async fn serve(
@@ -1245,8 +1264,7 @@ impl Inner {
         } else {
             None
         };
-        let mut held: Option<Held> = None;
-        let mut competition = None;
+        let mut submission = Submission::default();
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
@@ -1262,7 +1280,7 @@ impl Inner {
             }
             let parsed = read_form(form.as_deref());
             sign_up_fields(path, &parsed)?;
-            held = self.open_gate(client, path, form.as_deref()).await?;
+            submission.held = self.open_gate(client, path, form.as_deref()).await?;
             if self.invites.is_some() {
                 if path == "/self-service/registration" {
                     self.check_invite(parsed.get("traits").and_then(|traits| traits.get("email")))
@@ -1277,7 +1295,7 @@ impl Inner {
                 && (self.open.is_some() || self.holdings.competition_keys().is_some())
                 && let Some(email) = parsed["traits"]["email"].as_str()
             {
-                competition = Some(CompetitionSubmission {
+                submission.competition = Some(CompetitionSubmission {
                     email: email.to_owned(),
                     identity: None,
                     client,
@@ -1291,16 +1309,32 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                (held, competition) = self
+                submission = self
                     .guard_settings(cookie, form.as_deref(), headers, peer)
                     .await?;
             }
         }
+        self.forward(method, target, joined, form, submission).await
+    }
+
+    async fn forward(
+        self: &Arc<Self>,
+        method: Method,
+        target: String,
+        cookie: Option<HeaderValue>,
+        form: Option<Vec<u8>>,
+        submission: Submission,
+    ) -> Result<Response, Halt> {
+        let Submission {
+            held,
+            competition,
+            enrolling,
+        } = submission;
         if let Some(entry) = competition {
             let inner = Arc::clone(self);
             let answer = tokio::spawn(async move {
                 let answer = inner
-                    .competition_submit(&target, joined.as_ref(), form, entry)
+                    .competition_submit(&target, cookie.as_ref(), form, entry)
                     .await;
                 if let Some(held) = held {
                     inner.settle(held, &answer);
@@ -1311,7 +1345,13 @@ impl Inner {
             .map_err(|_failed| unavailable())??;
             return Ok(into_response(answer));
         }
-        let answer = self.public(method, &target, cookie, form).await;
+        let answer = self.public(method, &target, cookie.as_ref(), form).await;
+        if let (Some(identity), Ok(reply)) = (enrolling, &answer)
+            && reply.status.is_success()
+            && let Some(new) = new_session_cookie(&reply.headers)
+        {
+            self.tables.remember(&new, &identity);
+        }
         if let Some(held) = held {
             self.settle(held, &answer);
         }

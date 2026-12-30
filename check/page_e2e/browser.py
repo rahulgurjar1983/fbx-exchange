@@ -4071,6 +4071,63 @@ def refusal_words(page):
            f"{len(codes['order'])} order and {len(codes['funds'])} funds codes, and an unknown code shows a sentence, not the code")
 
 
+def guest_journey(run):
+    ctx, page = run.context()
+    page.goto("/")
+    page.get_by_role("button", name="Try it now").click()
+    heading(page, "Trading")
+    original = session(page)
+    if not original["guest"]:
+        fail("Try it now did not create a guest session")
+    expect(page.get_by_text("For your first order", exact=False)).to_be_visible()
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    status, seller_order = signed(run.seller, "POST", "/v1/orders",
+                                  {"client_id": 2, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or seller_order.get("reply") != "accepted":
+        fail(f"the guest's counterparty could not place an order ({status})")
+    place(page, "buy", "100000.00", "0.0001")
+    prompt = page.get_by_role("link", name="Keep this account and join the leaderboard")
+    expect(prompt).to_be_visible()
+    status, balance = page_read(page, "/v1/balance")
+    if status != 200:
+        fail(f"the guest balance answered {status}")
+    funds = balance["usdt_available"]
+    prompt.click()
+    page.get_by_role("button", name="Add email").click()
+    email = f"guest-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Add email").click()
+    heading(page, "Verify your email")
+    verify(page, mail_codes(email, 1)[-1])
+    sign_in(page, email, password)
+    heading(page, "Second factor")
+    page.get_by_role("button", name="Set up later").click()
+    heading(page, "Trading")
+    attached = session(page)
+    if not attached["guest_email_attached"] or attached["account"] != original["account"]:
+        fail("verified email did not attach to the existing guest")
+    page.reload()
+    heading(page, "Trading")
+    show(page, "Account")
+    page.get_by_role("button", name="Add authenticator").click()
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Enrol").click()
+    second_factor(page, secret, step)
+    upgraded = session(page)
+    if upgraded["guest"] or upgraded["account"] != original["account"]:
+        fail("upgrading the guest changed or failed to upgrade its account")
+    status, balance = page_read(page, "/v1/balance")
+    if status != 200 or balance["usdt_available"] != funds:
+        fail("upgrading the guest changed its balance")
+    expect(history_items(page, "Fill of order")).to_have_count(1)
+    ctx.close()
+    passed("guest trades with one click, attaches email, and keeps its balance and fill after upgrading")
+
+
 def main():
     with open("/run/page/seller.json", encoding="utf-8") as f:
         seller = json.load(f)
@@ -4102,6 +4159,7 @@ def main():
             origins(run)
             no_csp_violation(run)
             ctx.close()
+            guest_journey(run)
             browser.close()
             return
         if os.environ.get("FBX_PAGE_ONLY") == "keys":

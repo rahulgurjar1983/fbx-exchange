@@ -276,6 +276,7 @@ impl Entry {
             drawdown: self.drawdown,
             excluded,
             linked: false,
+            guest: false,
             min_days,
         }
     }
@@ -325,12 +326,15 @@ pub struct Row {
     pub drawdown: i128,
     excluded: i128,
     linked: bool,
+    guest: bool,
     min_days: u64,
 }
 
 impl Row {
     fn reason(&self, period: Period) -> Option<&'static str> {
-        if self.linked {
+        if self.guest {
+            Some("guest")
+        } else if self.linked {
             Some("shares a network with another account")
         } else if self.claimed <= 0 {
             Some("no_claim")
@@ -378,6 +382,7 @@ pub struct Board {
     rules: Rules,
     groups: BTreeMap<String, Entry>,
     links: HashMap<String, String>,
+    guests: std::collections::HashSet<String>,
     opening_order: u64,
     first_reference: Option<u64>,
     deposits: HashMap<(String, u64), Deposit>,
@@ -688,6 +693,10 @@ impl Board {
         self.reference
     }
 
+    pub(crate) fn set_guests(&mut self, guests: std::collections::HashSet<String>) {
+        self.guests = guests;
+    }
+
     /// Each account's standing at `now` (microseconds since 1970), with BTC at `reference`
     /// ticks, or at the last one the fold saw.
     #[must_use]
@@ -754,9 +763,11 @@ impl Board {
 
     fn linked_scores(&self, mut scores: Scores, profiles: &HashMap<String, Profile>) -> Vec<Row> {
         let mut first = HashMap::new();
-        for row in &scores.accounts {
+        for row in &mut scores.accounts {
             let account = &row.account;
-            if let Some(group) = self.links.get(account)
+            row.guest = self.guests.contains(account);
+            if !row.guest
+                && let Some(group) = self.links.get(account)
                 && !profiles
                     .get(account)
                     .is_some_and(|profile| profile.operator)
@@ -900,18 +911,23 @@ struct Listed<'a> {
 
 impl<'a> Listed<'a> {
     fn new(row: &'a Row, profile: Profile, salt: &[u8], period: Period) -> Self {
-        let reason = if profile.operator {
+        let operator = profile.operator && !row.guest;
+        let reason = if operator {
             Some("operator")
         } else {
             row.reason(period)
         };
         Self {
             row,
-            name: profile
-                .name
-                .unwrap_or_else(|| default_name(salt, &row.account)),
+            name: if row.guest {
+                "guest".to_owned()
+            } else {
+                profile
+                    .name
+                    .unwrap_or_else(|| default_name(salt, &row.account))
+            },
             reason,
-            operator: profile.operator,
+            operator,
             hidden: profile.hidden,
             rank: None,
         }
@@ -1067,7 +1083,7 @@ pub fn challenge<S: BuildHasher>(
 ) -> Value {
     let bot = all
         .iter()
-        .filter(|row| row.claimed > 0)
+        .filter(|row| row.claimed > 0 && !row.guest)
         .filter_map(|row| profiles.get(&row.account).map(|profile| (row, profile)))
         .filter(|(_, profile)| profile.operator && !profile.hidden)
         .min_by_key(|(row, _)| row.account.as_str())
@@ -1114,13 +1130,14 @@ pub fn standing<S: BuildHasher>(
         drawdown: 0,
         excluded: 0,
         linked: false,
+        guest: false,
         min_days: MIN_DAYS,
     };
     let row = own.map_or(&empty, |l| l.row);
     json!({
         "period": period.name(),
         "sort": sort.name(),
-        "name": profile.name.unwrap_or_else(|| default_name(salt, account)),
+        "name": own.map_or_else(|| profile.name.unwrap_or_else(|| default_name(salt, account)), |listed| listed.name.clone()),
         "hidden": profile.hidden,
         "rank": rank,
         "ranked": rank.is_some(),
