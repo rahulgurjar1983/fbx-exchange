@@ -2336,7 +2336,7 @@ def roll_u10_tidies_the_host_after_the_smoke_and_never_fails_for_it(rig):
     n.go(step="U10")
     if "prune" in n.ssh_names() or "archive" in n.ssh_names():
         problems.append("nothing is pruned or archived before the smoke passed")
-    check("R.61", "u10_prunes_images_and_archives_old_backups_only_after_the_smoke_and_never_fails_for_it", problems)
+    check("R.62", "u10_prunes_images_and_archives_old_backups_only_after_the_smoke_and_never_fails_for_it", problems)
 
 
 def roll_backup_fresh_at_c2(rig):
@@ -2668,10 +2668,12 @@ def roll_host_script_arguments(rig):
     for line in lines:
         parts = line.split(" ", 2)
         name, args = parts[1], (parts[2] if len(parts) > 2 else "").split()
-        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
+        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "prune": None, "archive": [["r", "7", "3", "1200"]], "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
+            ok = len(args) == len(REPO_VARS) and all("@sha256:" in a for a in args)
+        elif name == "prune":
             ok = len(args) == len(REPO_VARS) and all("@sha256:" in a for a in args)
         else:
             ok = args in want
