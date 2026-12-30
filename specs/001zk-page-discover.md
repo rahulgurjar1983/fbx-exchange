@@ -39,7 +39,7 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | Market (`/market/`): trades, book, candles | visitor, API user, AI agent | Market in the Site navigation; the API docs routes table |
 | API docs (`/docs/`) | API user, AI agent | API and agents |
 | Python quickstart (`/docs/quickstart/`) | API user | the Menu panel; the API docs |
-| Agent page (`/agents/`): the zero-human path for a bot or AI agent | AI agent | the API docs; llms.txt; the page's no-script list |
+| Agent page (`/agents/`): the zero-human path for a bot or AI agent | AI agent | the Menu panel; the API docs; llms.txt; the page's no-script list |
 | API description (`/openapi.json`) | API user, AI agent | the Menu panel; the API docs |
 | API index (`/api-index.json`): every route group, one line each | API user, AI agent | the Menu panel; the API docs; llms.txt |
 | Summary for AI agents (`/llms.txt`) | AI agent | the Menu panel; the page footer |
