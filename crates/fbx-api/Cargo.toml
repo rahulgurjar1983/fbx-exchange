@@ -34,6 +34,7 @@ fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 fbx-server = { path = "../fbx-server" }
 hmac = "0.13"
+http-body = "1"
 ipnet = "2"
 libc = "0.2"
 num-bigint = "0.4"
@@ -60,7 +61,6 @@ sha3 = "0.12"
 ed25519-dalek = "3"
 fbx-operator = { path = "../fbx-operator" }
 fbx-test-db = { path = "../fbx-test-db" }
-http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
