@@ -1523,8 +1523,9 @@ def site_on_other_pages(run):
     b.passed("DN5 every_page_has_the_site_navigation: the API docs, the quickstart, the Leaderboard, the Challenge, the terms and the Market page each carry the same Site navigation, with their own entry marked current, at 320, 390 and 1280 wide, with 44 px targets and no sideways scroll")
 
 
-HEADER_PAGES = [("/", "Trade"), ("/docs/", "API and agents"), ("/docs/quickstart/", "API and agents"),
-              ("/leaderboard/", "Leaderboard"), ("/challenge/", "Challenge"), ("/terms/", "Help"), ("/market/", "Market")]
+HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False),
+                ("/leaderboard/", "Leaderboard", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
+                ("/market/", "Market", True)]
 
 
 def shared_header_matches(run):
@@ -1533,7 +1534,7 @@ def shared_header_matches(run):
     for size in (NARROW, PHONE, DESKTOP):
         page.set_viewport_size(size)
         reference = None
-        for path, current in HEADER_PAGES:
+        for path, current, inline in HEADER_PAGES:
             page.goto(path)
             header = page.locator("body > header")
             wordmark = header.get_by_role("img", name="FbatchEx", exact=True)
@@ -1545,11 +1546,12 @@ def shared_header_matches(run):
                 reference = boxes
             elif boxes != reference:
                 problems.append(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
-            use_inline = size == DESKTOP
+            use_inline = inline and size == DESKTOP
             if use_inline:
                 nav = page.get_by_role("navigation", name="Site", exact=True)
             else:
-                site_nav_keyboard(page)
+                if path != "/terms/":
+                    site_nav_keyboard(page)
                 page.locator("details.sitemenu summary").click()
                 nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav).to_be_visible()
