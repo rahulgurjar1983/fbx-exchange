@@ -9603,6 +9603,7 @@ async fn starts_after_a_forged_seal(
             .start_format_2_with(holder, signed_custody(regtest()))
             .await
             .is_ok(),
+        RecordFormat::Three => unreachable!("this fixture tests the two writable formats"),
     }
 }
 
