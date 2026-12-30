@@ -6,20 +6,26 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use axum::http::Request;
-use fbx_api::leaderboard::Rules;
+use fbx_api::leaderboard::{PAGE, Rules};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::super::{
-    A, App, AppConfig, BackupSource, Client, FixedFeed, G1, HEALTHY, JournalDb, ManualClock, Parts,
-    Position, Price, Quote, ServiceConfig, Startup, TEST_CLOCK_ERROR_NS, UtcMicros, Writer,
+    A, App, AppConfig, B, BackupSource, Client, FixedFeed, G1, HEALTHY, JournalDb, ManualClock,
+    Parts, Position, Price, Quote, ServiceConfig, Startup, TEST_CLOCK_ERROR_NS, UtcMicros, Writer,
     archive_all, config, connect, fenced_keys, now_micros, parts, time_text,
 };
 
 const PERIODS: [&str; 3] = ["all", "day", "week"];
 
-async fn start_board(writer: &Parts, reads: &Parts, now: UtcMicros, seq: i64) -> App {
+async fn start_board(
+    writer: &Parts,
+    reads: &Parts,
+    now: UtcMicros,
+    seq: i64,
+) -> (App, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
     let db = JournalDb::connect(&writer.journal_url, "leaderboard-restart", writer.lease)
         .await
         .expect("take the writer lease");
@@ -29,7 +35,7 @@ async fn start_board(writer: &Parts, reads: &Parts, now: UtcMicros, seq: i64) ->
     archive_all(&mut service).await;
     let mut app = App::start(
         service,
-        Arc::new(ManualClock::new(now, HEALTHY)),
+        Arc::clone(&clock),
         FixedFeed::new(Some(Quote {
             mid: Price::new(10_000_000),
             time: now,
@@ -56,7 +62,7 @@ async fn start_board(writer: &Parts, reads: &Parts, now: UtcMicros, seq: i64) ->
         reads.identity_admin.clone(),
     );
     app.set_read_watermark_for_test(Position::new(G1, u64::try_from(seq).expect("positive seq")));
-    app
+    (app, clock)
 }
 
 async fn insert(journal: &Client, seq: i64, time: UtcMicros, kind: &str, body: &Value) {
@@ -137,6 +143,81 @@ async fn seed(journal: &Client, now: UtcMicros, deposit: &Value) -> i64 {
         .get(0)
 }
 
+async fn observe_link_refresh(
+    identity: &Client,
+    clock: &ManualClock,
+    router: &Router,
+    resumed: &[Bytes],
+    tail: i64,
+) -> Vec<Bytes> {
+    let wall = clock.now_utc();
+    let refresh = || {
+        clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+        clock.set_now(wall);
+    };
+    let mut poll = tokio::time::interval(fbx_budget::LEADERBOARD_PAGE_EVERY * 2);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+    for _ in 0..8 {
+        refresh();
+        poll.tick().await;
+        assert_eq!(answers(router).await.as_slice(), resumed);
+    }
+    identity
+        .execute(
+            "INSERT INTO competition_key_range (account, network)
+             VALUES ($1, '192.0.2.0/24'), ($2, '192.0.2.0/24')",
+            &[
+                &A.get().to_be_bytes().as_slice(),
+                &B.get().to_be_bytes().as_slice(),
+            ],
+        )
+        .await
+        .expect("link the two traders after the board is ready");
+    refresh();
+
+    let pages = u32::try_from(tail.unsigned_abs().div_ceil(PAGE.unsigned_abs()))
+        .expect("fixture page count");
+    let bound = fbx_budget::LEADERBOARD_PAGE_EVERY * pages + fbx_budget::LEADERBOARD_REFRESH;
+    tokio::time::timeout(bound, async {
+        loop {
+            poll.tick().await;
+            let board = answers(router).await;
+            if board[0] != resumed[0] {
+                refresh();
+                poll.tick().await;
+                assert_eq!(answers(router).await, board);
+                return board;
+            }
+        }
+    })
+    .await
+    .expect("the link rebuild should publish an updated board")
+}
+
+async fn check_link_refresh_against_full_fold(
+    writer: &Parts,
+    reads: &Parts,
+    identity: &Client,
+    now: UtcMicros,
+    tail: i64,
+    linked: &[Bytes],
+) {
+    identity
+        .execute("DELETE FROM public.leaderboard_checkpoint", &[])
+        .await
+        .expect("force a full fold with the new links");
+    let (full, _) = start_board(writer, reads, now, tail).await;
+    full.fold_leaderboard_for_test().await;
+    assert_eq!(answers(&full.router()).await.as_slice(), linked);
+    full.shutdown().await.expect("stop the linked full fold");
+    identity
+        .execute("DELETE FROM competition_key_range", &[])
+        .await
+        .expect("restore the original link evidence");
+    eprintln!("link rebuild stayed ready and all three periods matched the full fold");
+}
+
 #[tokio::test]
 async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
     let writer = parts().await;
@@ -148,7 +229,7 @@ async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
         "rail": "BTC/bitcoin-regtest", "occurrence": 1, "identity": {"amount": "1000000"}
     });
     let prefix = seed(&journal, now, &deposit).await;
-    let first = start_board(&writer, &reads, now, prefix).await;
+    let (first, _) = start_board(&writer, &reads, now, prefix).await;
     first.fold_leaderboard_for_test().await;
     first.shutdown().await.expect("stop the first API");
     let table: bool = identity
@@ -171,7 +252,7 @@ async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
 
     let tail = prefix + 1;
     insert(&journal, tail, now, "deposit_removed", &deposit).await;
-    let restarted = start_board(&writer, &reads, now, tail).await;
+    let (restarted, clock) = start_board(&writer, &reads, now, tail).await;
     let started = Instant::now();
     let router = restarted.router();
     let resumed = tokio::time::timeout(fbx_budget::LEADERBOARD_RESUME_BOUND, async {
@@ -197,7 +278,9 @@ async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
         )
     });
     eprintln!("leaderboard restart ready in {:?}", started.elapsed());
+    let linked = observe_link_refresh(&identity, &clock, &router, &resumed, tail).await;
     restarted.shutdown().await.expect("stop the resumed API");
+    check_link_refresh_against_full_fold(&writer, &reads, &identity, now, tail, &linked).await;
 
     assert_eq!(
         identity
@@ -206,7 +289,7 @@ async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
             .expect("delete the cached fold"),
         1
     );
-    let missing = start_board(&writer, &reads, now, tail).await;
+    let (missing, _) = start_board(&writer, &reads, now, tail).await;
     missing.fold_leaderboard_for_test().await;
     assert_eq!(answers(&missing.router()).await, resumed);
     missing.shutdown().await.expect("stop the rebuilt API");
@@ -224,7 +307,7 @@ async fn leaderboard_restart_resumes_and_rebuilds_to_identical_rows() {
             .expect("plant an otherwise usable checkpoint with a stale board"),
         1
     );
-    let wrong = start_board(&writer, &reads, now, tail).await;
+    let (wrong, _) = start_board(&writer, &reads, now, tail).await;
     wrong.fold_leaderboard_for_test().await;
     assert_eq!(answers(&wrong.router()).await, resumed);
     wrong.shutdown().await.expect("stop the rebuilt API");
