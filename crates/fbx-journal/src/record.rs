@@ -16,6 +16,7 @@ use crate::custody_kinds::{
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
 use crate::kinds::{self, Asset, Credit, RecordedOutcome};
+use crate::options::{BookId, OptionEvent};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -91,6 +92,13 @@ pub enum Body {
         /// B and F per asset at the parent (sections 3 and 4).
         opening: Opening,
     },
+    /// The format-3 generation inherits the format-2 terms from its parent.
+    OptionsUpgrade {
+        /// The cut from which the format-3 generation continues.
+        parent: Checkpoint,
+    },
+    /// An option-specific record of format 3.
+    Option(Box<OptionEvent>),
     /// The book the launch lists, right after the launch in the same transaction: under record
     /// format 1 always BTC-USDT with section 5's terms, which its line carries.
     BookListed,
@@ -382,7 +390,7 @@ fn format_1_assets() -> Vec<AssetScale> {
 #[must_use]
 pub fn listing(format: RecordFormat) -> Value {
     let mut value = format_1_listing();
-    if format == RecordFormat::Two {
+    if format != RecordFormat::One {
         value["rule_version"] = RULE_VERSION_2.into();
     }
     value
@@ -448,6 +456,15 @@ struct RecoveryWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OptionsUpgradeWire {
+    from_format: u64,
+    parent_gen: String,
+    parent_hash: String,
+    parent_seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecordWire {
     account: Option<String>,
     body: Value,
@@ -469,6 +486,8 @@ impl Body {
             Self::Custody(event) => event.rails(),
             Self::Launch { .. }
             | Self::FormatUpgrade { .. }
+            | Self::OptionsUpgrade { .. }
+            | Self::Option(_)
             | Self::BookListed
             | Self::CustodyBalance(_)
             | Self::SegmentConfirmed { .. }
@@ -502,7 +521,8 @@ impl Body {
         }
         match self {
             Self::Launch { .. } => "launch",
-            Self::FormatUpgrade { .. } => "format_upgrade",
+            Self::FormatUpgrade { .. } | Self::OptionsUpgrade { .. } => "format_upgrade",
+            Self::Option(event) => event.kind(),
             Self::BookListed => "book_listed",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
@@ -595,6 +615,13 @@ impl Body {
                     rule_version: *rule_version,
                 })
             }
+            Self::OptionsUpgrade { parent } => to_value(&OptionsUpgradeWire {
+                parent_gen: format!("{:032x}", parent.position.generation().get()),
+                parent_hash: parent.hash.to_string(),
+                parent_seq: parent.position.seq(),
+                from_format: RecordFormat::Two.number(),
+            }),
+            Self::Option(event) => event.body_value(),
             Self::BookListed => Ok(listing(format)),
             Self::ClockSample {
                 offset_ns,
@@ -660,6 +687,9 @@ impl Body {
     ) -> Option<Result<Self, JournalError>> {
         match kind {
             "launch" => Some(Self::launch_from_value(value.clone(), format)),
+            "format_upgrade" if format == RecordFormat::Three => {
+                Some(Self::options_upgrade_from_value(value.clone()))
+            }
             "format_upgrade" => Some(Self::upgrade_from_value(value.clone())),
             _ => None,
         }
@@ -716,6 +746,25 @@ impl Body {
         })
     }
 
+    fn options_upgrade_from_value(value: Value) -> Result<Self, JournalError> {
+        let wire: OptionsUpgradeWire = from_value(value)?;
+        if wire.from_format != RecordFormat::Two.number() || wire.parent_seq == 0 {
+            return Err(JournalError::new(
+                "format 3 requires a format-2 parent",
+                wire.parent_seq,
+            ));
+        }
+        Ok(Self::OptionsUpgrade {
+            parent: Checkpoint::new(
+                Position::new(
+                    Generation::new(parse_hex128(&wire.parent_gen)?),
+                    wire.parent_seq,
+                ),
+                wire.parent_hash.parse()?,
+            ),
+        })
+    }
+
     fn upgrade_from_value(value: Value) -> Result<Self, JournalError> {
         let w: UpgradeWire = from_value(value)?;
         if w.assets != format_2_assets() {
@@ -767,6 +816,9 @@ impl Body {
         mut value: Value,
         format: RecordFormat,
     ) -> Result<Self, JournalError> {
+        if kind.starts_with("option_") {
+            return OptionEvent::from_body(kind, value).map(|event| Self::Option(Box::new(event)));
+        }
         if kinds::names_the_book(kind) {
             let book = value
                 .as_object_mut()
@@ -778,7 +830,7 @@ impl Body {
                 return Err(JournalError::new("a book that is not listed", book));
             }
         }
-        if format == RecordFormat::Two && kind == "balance" {
+        if format != RecordFormat::One && kind == "balance" {
             return CustodyBalance::from_value(&value).map(Self::CustodyBalance);
         }
         if kind == "segment_confirmed" {
@@ -860,6 +912,8 @@ pub enum RecordFormat {
     One,
     /// Record format 2 (`specs/001c-record-format-2.md`): custody.
     Two,
+    /// Record format 3 (plan 1zzk): typed book IDs and option records.
+    Three,
 }
 
 impl RecordFormat {
@@ -869,6 +923,7 @@ impl RecordFormat {
         match self {
             Self::One => 1,
             Self::Two => 2,
+            Self::Three => 3,
         }
     }
 
@@ -876,6 +931,7 @@ impl RecordFormat {
         match n {
             1 => Some(Self::One),
             2 => Some(Self::Two),
+            3 => Some(Self::Three),
             _ => None,
         }
     }
@@ -932,9 +988,22 @@ impl Record {
         Ok(out)
     }
 
+    /// The typed identity when this record concerns a specific book.
+    #[must_use]
+    pub fn book_id(&self) -> Option<BookId> {
+        if let Body::Option(event) = &self.body {
+            return event.series().cloned().map(BookId::Option);
+        }
+        (kinds::names_the_book(self.body.kind())
+            || matches!(&self.body, Body::CustodyBalance(balance) if balance.book)
+            || matches!(self.body, Body::BookListed))
+        .then_some(BookId::Spot)
+    }
+
     fn check_custody(&self) -> Result<(), JournalError> {
         match &self.body {
             Body::Custody(event) => event.check(self.account),
+            Body::Option(event) => event.check(self.account),
             Body::CustodyBalance(balance) => balance.check(self.account),
             Body::SegmentConfirmed { last, .. } if self.account.is_some() || last.seq() == 0 => {
                 Err(JournalError::new(
@@ -943,14 +1012,14 @@ impl Record {
                 ))
             }
             Body::AccountOpened
-                if self.format == RecordFormat::Two && self.account.is_some_and(is_ledger) =>
+                if self.format != RecordFormat::One && self.account.is_some_and(is_ledger) =>
             {
                 Err(JournalError::new(
                     "an account opened under record format 2 starting with ff, the ledgers' prefix",
                     self.position,
                 ))
             }
-            _ if self.format == RecordFormat::Two && self.account.and_then(ledger_of).is_some() => {
+            _ if self.format != RecordFormat::One && self.account.and_then(ledger_of).is_some() => {
                 Err(JournalError::new(
                     "a ledger id on a record that is not its ledger's",
                     self.position,
@@ -958,6 +1027,7 @@ impl Record {
             }
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
+            | Body::OptionsUpgrade { .. }
             | Body::BookListed
             | Body::SegmentConfirmed { .. }
             | Body::ClockSample { .. }
@@ -987,16 +1057,28 @@ impl Record {
     fn check_format(&self) -> Result<(), JournalError> {
         match (&self.body, self.format) {
             (
+                Body::Option(_) | Body::OptionsUpgrade { .. },
+                RecordFormat::One | RecordFormat::Two,
+            ) => Err(JournalError::new(
+                "an option kind requires record format 3",
+                self.body.kind(),
+            )),
+            (Body::Launch { .. } | Body::FormatUpgrade { .. }, RecordFormat::Three) => {
+                Err(JournalError::new(
+                    "record format 3 starts from a format-2 generation",
+                    self.position,
+                ))
+            }
+            (
                 Body::Custody(_) | Body::CustodyBalance(_) | Body::SegmentConfirmed { .. },
                 RecordFormat::One,
             ) => Err(JournalError::new(
                 "a format-2 kind in a format-1 record",
                 self.body.kind(),
             )),
-            (Body::Balance { .. }, RecordFormat::Two) => Err(JournalError::new(
-                "a format-1 balance in a format-2 record",
-                self.position,
-            )),
+            (Body::Balance { .. }, RecordFormat::Two | RecordFormat::Three) => Err(
+                JournalError::new("a format-1 balance in a format-2 record", self.position),
+            ),
             (Body::Launch { custody: None, .. }, RecordFormat::Two) => Err(JournalError::new(
                 "a format-2 launch carries rails and operator keys",
                 self.position,
@@ -1067,7 +1149,10 @@ impl Record {
                     self.position,
                 ))
             }
-            Body::FormatUpgrade { parent, .. }
+            Body::OptionsUpgrade { parent } if parent.position.seq() == 0 => Err(
+                JournalError::new("format 3 requires a format-2 parent", self.position),
+            ),
+            Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent }
                 if parent.position.generation() == self.position.generation()
                     || parent.position.seq().checked_add(1) != Some(self.position.seq())
                     || self.prev != parent.hash =>
@@ -1079,6 +1164,8 @@ impl Record {
             }
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
+            | Body::OptionsUpgrade { .. }
+            | Body::Option(_)
             | Body::BookListed
             | Body::Custody(_)
             | Body::CustodyBalance(_)
@@ -1110,7 +1197,10 @@ impl Record {
     pub(crate) const fn starts_generation(&self) -> bool {
         matches!(
             self.body,
-            Body::Launch { .. } | Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. }
+            Body::Launch { .. }
+                | Body::RegionLossRecovery { .. }
+                | Body::FormatUpgrade { .. }
+                | Body::OptionsUpgrade { .. }
         )
     }
 
@@ -1139,14 +1229,14 @@ impl Record {
                 None => {
                     return Err(JournalError::new(
                         "record format",
-                        format!("{n} is not 1 or 2"),
+                        format!("{n} is not 1, 2 or 3"),
                     ));
                 }
             },
             Some(other) => {
                 return Err(JournalError::new(
                     "record format",
-                    format!("{other} is not 1 or 2"),
+                    format!("{other} is not 1, 2 or 3"),
                 ));
             }
             None => return Err(JournalError::new("record format", "missing")),

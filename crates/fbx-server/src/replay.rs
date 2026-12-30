@@ -436,6 +436,8 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
             )
         }
         Body::Launch { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -1017,7 +1019,19 @@ async fn confirm_again(
 #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
+    if r.format == RecordFormat::Three {
+        return Err(WriterError::replay(
+            r.position,
+            "record format 3 requires an options writer",
+        ));
+    }
     match &r.body {
+        Body::OptionsUpgrade { .. } | Body::Option(_) => {
+            return Err(WriterError::replay(
+                r.position,
+                "an option record before format 3",
+            ));
+        }
         Body::Launch { .. } | Body::BookListed => {
             return Err(WriterError::replay(
                 r.position,
@@ -1276,6 +1290,8 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
         } => (from_queued(account, *order, *request), *reference),
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)

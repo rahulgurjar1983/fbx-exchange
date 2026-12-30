@@ -873,6 +873,7 @@ fn verified_rails(previous: Option<&Previous>, records: &[Record]) -> Option<Vec
                     .flat_map(|terms| terms.rails().iter().map(|rail| rail.id.clone()))
                     .collect();
             }
+            Body::OptionsUpgrade { .. } if !rails.is_empty() => return None,
             Body::FormatUpgrade { custody, .. } => {
                 rails = custody.rails().iter().map(|rail| rail.id.clone()).collect();
             }

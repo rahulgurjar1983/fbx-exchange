@@ -11,6 +11,7 @@ mod error;
 mod hash;
 mod kinds;
 mod launch_terms;
+mod options;
 mod position;
 mod record;
 mod segment;
@@ -38,12 +39,17 @@ pub use custody_kinds::{
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{
-    Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SNAPSHOT_FORMATS,
-    SNAPSHOT_SWITCH_READERS, reject_name,
+    Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SNAPSHOT_FORMAT_6,
+    SNAPSHOT_FORMATS, SNAPSHOT_SWITCH_READERS, reject_name,
 };
 pub use launch_terms::{
     MONEY_V0_BTC_LIMIT, MONEY_V0_USDT_LIMIT, MoneyV0Refusal, check_money_v0_floor,
     check_money_v0_limits, check_money_v0_lowering,
+};
+pub use options::{
+    BookId, OptionAsset, OptionCover, OptionEffect, OptionEvent, OptionFixingFailure,
+    OptionLotAction, OptionOrderChange, OptionOrderRejection, OptionSide, OptionSkipReason,
+    OptionSource, OptionTimeInForce, SeriesId,
 };
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{

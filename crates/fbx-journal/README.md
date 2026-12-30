@@ -8,8 +8,8 @@ rule 11). It does no I/O.
 
 A record is one line of canonical JSON: keys sorted, no spaces, integers only and none above
 2^53 − 1 (so every JSON reader reads them exactly), ids and hashes as lowercase hex, times as
-`YYYY-MM-DDThh:mm:ss.ffffffZ`. Its fields are `account`, `body`, `gen`, `kind`, `prev`, `seq`
-and `time`. A record's hash is the SHA-256 of its line, and the next record names it as `prev`;
+`YYYY-MM-DDThh:mm:ss.ffffffZ`. Its fields are `account`, `body`, `fmt`, `gen`, `kind`, `prev`,
+`seq` and `time`. A record's hash is the SHA-256 of its line, and the next record names it as `prev`;
 a launch record names 64 zeros. A reader refuses any line that is not exactly the canonical
 line of the record it holds. Anyone can check the chain with a JSON parser and SHA-256:
 `check/journal_lines.py` does, apart from this crate, on `tests/record_lines.json`.
@@ -19,8 +19,13 @@ Kinds so far: `launch`, `clock_sample`, `seal`, `seal_skipped` and `region_loss_
 `order_rejected`, `order_cancelled`, `order_modified`, `order_replaced`, `order_expired`,
 `request_queued`, `request_refused`, `outcome` (with the two curves) and `fill`. An order's id
 is the sequence number of the record that accepted it, and a fill's transaction id is its own
-position. The journal database accepts only kinds listed in its `record_kind` table, which each
-migration that adds a kind extends.
+position. The format-1 and format-2 append function takes its kind list from `record_kind`.
+
+Format 3 adds the option kinds of plan 1zzk. An option book name such as
+`btc-20270108-0800-100000-c` names its expiry, whole-USDT strike and right. A format-3
+`format_upgrade` names its format-2 parent and inherits the parent's terms. Format-3
+`snapshot` records name encoding 6. `tests/record_lines_format3.json` pins the record lines,
+hashes and an option book's seal preimage.
 
 A segment is consecutive records of one generation, one line each, then a trailer line
 `{"segment":{"end_hash":…,"first":…,"gen":…,"last":…}}`, each ending in a line break. Its key

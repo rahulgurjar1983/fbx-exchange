@@ -77,6 +77,9 @@ pub const SNAPSHOT_FORMAT_2: u32 = 4;
 /// S2).
 pub const SNAPSHOT_FORMAT_5: u32 = 5;
 
+/// The snapshot encoding number carried by format-3 snapshot records.
+pub const SNAPSHOT_FORMAT_6: u32 = 6;
+
 /// Marks a release whose every reader takes a journal holding the switch (spec 001zz S2b).
 ///
 /// Such a release reads, replays and writes encoding 5 (S2a) in slice 15's form. The pilot rollout
@@ -185,6 +188,8 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
         )),
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -221,7 +226,9 @@ fn faucet_credits_allowed(credits: &[Credit], format: RecordFormat) -> Result<bo
     let all = format_1_credits()?;
     Ok(match format {
         RecordFormat::One => credits[..] == all,
-        RecordFormat::Two => [&all[..], &all[..1], &all[1..]].contains(&credits),
+        RecordFormat::Two | RecordFormat::Three => {
+            [&all[..], &all[..1], &all[1..]].contains(&credits)
+        }
     })
 }
 
@@ -232,7 +239,7 @@ fn format_2_allowed(reason: Reject, format: RecordFormat) -> bool {
     matches!(
         reason,
         Reject::Frozen | Reject::PriceRange | Reject::ValueTooLarge
-    ) && format == RecordFormat::Two
+    ) && format != RecordFormat::One
 }
 
 /// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
@@ -288,6 +295,7 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         } if !match format {
             RecordFormat::One => SNAPSHOT_FORMATS.contains(encoding),
             RecordFormat::Two => *encoding == SNAPSHOT_FORMAT_2 || *encoding == SNAPSHOT_FORMAT_5,
+            RecordFormat::Three => *encoding == SNAPSHOT_FORMAT_6,
         } =>
         {
             Err(JournalError::new(
@@ -337,6 +345,8 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         }
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -424,6 +434,8 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::Snapshot { .. } => "snapshot",
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -534,6 +546,8 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         }
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -606,6 +620,8 @@ fn order_value(body: &Body) -> Option<Value> {
         Body::OrderExpired { order } => json!({"order": order}),
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. }
+        | Body::Option(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
