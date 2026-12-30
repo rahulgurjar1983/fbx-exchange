@@ -1117,7 +1117,7 @@ fn fixing_time(step: u8, expiry: UtcMicros, evaluated: UtcMicros) -> bool {
 fn valid_failures(step: u8, failures: &[OptionFixingFailure]) -> bool {
     use OptionFixingFailure::{Anchor, Coverage, Deadline, Disabled, Gap};
 
-    failures.len() + 1 == usize::from(step)
+    usize::from(step).checked_sub(1) == Some(failures.len())
         && failures.iter().enumerate().all(|(index, reason)| {
             matches!(
                 (index, reason),
