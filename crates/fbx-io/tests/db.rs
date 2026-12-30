@@ -4801,17 +4801,38 @@ mod prior_journal_migrations {
     refinery::embed_migrations!("migrations");
 }
 
-fn format_3_lines() -> Vec<String> {
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+fn format_3_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_format3.json"
     ))
-    .expect("format-3 fixture");
-    fixture["lines"]
+    .expect("format-3 fixture")
+}
+
+fn format_3_lines() -> Vec<String> {
+    format_3_fixture()["lines"]
         .as_array()
         .expect("fixture lines")
         .iter()
         .map(|row| row["line"].as_str().expect("line").to_owned())
         .collect()
+}
+
+fn amended_format_3_lines(lines: &[String], amendment: &str) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+
+    let change: serde_json::Value = serde_json::from_str(amendment).expect("amended line");
+    let seq = usize::try_from(change["seq"].as_u64().expect("sequence")).expect("index");
+    let mut amended = lines[2..seq - 1].to_vec();
+    amended.push(amendment.to_owned());
+    let mut prev = fbx_journal::RecordHash::from_bytes(Sha256::digest(amendment.as_bytes()).into());
+    for line in &lines[seq..] {
+        let mut row: serde_json::Value = serde_json::from_str(line).expect("fixture line");
+        row["prev"] = json!(prev.to_string());
+        let line = row.to_string();
+        prev = fbx_journal::RecordHash::from_bytes(Sha256::digest(line.as_bytes()).into());
+        amended.push(line);
+    }
+    amended
 }
 
 #[tokio::test]
@@ -4828,7 +4849,7 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
     let schema = fbx_io::schema_against(&admin, &previous)
         .await
         .expect("the previous release can use the upgraded schema");
-    assert_eq!(schema.database, Some(26));
+    assert_eq!(schema.database, Some(27));
     assert_eq!(schema.release, 24);
     let mut writer = writer(&db, "a", MAX_LEASE).await;
     let records: Vec<_> = format_3_lines()[..2]
@@ -4843,7 +4864,7 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
     assert!(
         !admin
             .query_one(
-                "SELECT has_function_privilege($1, 'public.fbx_append_format_3(bigint,text[])', 'EXECUTE')",
+                "SELECT has_function_privilege($1, 'public.fbx_append_format_3_s1(bigint,text[])', 'EXECUTE')",
                 &[&db.role],
             )
             .await
@@ -4864,7 +4885,7 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
 }
 
 #[tokio::test]
-async fn format_3_append_checks_the_floor_scope_and_tail() {
+async fn format_3_append_checks_the_floor_scope_and_atomic_end() {
     let db = fresh().await;
     let admin = connect(&db.admin_url).await;
     let mut writer = writer(&db, "a", MAX_LEASE).await;
@@ -4874,7 +4895,7 @@ async fn format_3_append_checks_the_floor_scope_and_tail() {
         .map(|line| Record::parse_line(line).expect("format-2 fixture"))
         .collect();
     writer.append(&records).await.expect("format-2 launch");
-    let append = "SELECT public.fbx_append_format_3($1, $2)";
+    let append = "SELECT public.fbx_append_format_3_s1($1, $2)";
     let epoch = writer.epoch();
     let refused = admin
         .execute(append, &[&epoch, &&lines[2..3]])
@@ -4884,23 +4905,30 @@ async fn format_3_append_checks_the_floor_scope_and_tail() {
     admin
         .batch_execute(
             "CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
-             INSERT INTO public.schema_floor (release) VALUES (26)",
+             INSERT INTO public.schema_floor (release) VALUES (28)",
         )
         .await
         .expect("the future reader floor");
     for bad in [
-        lines[3].replace("btc-20270108-0800-100000-c", "BTC-USDT"),
-        lines[3].replace("2027-01-08T08:00:00.000000Z", "2027-01-08T08:00Z"),
-        lines[3].replace("\"fmt\":3", "\"fmt\":2"),
+        lines[4].replace("btc-20270108-0800-100000-c", "BTC-USDT"),
+        lines[4].replace("2027-01-08T08:00:00.000000Z", "2027-01-08T08:00Z"),
+        lines[4].replace("\"fmt\":3", "\"fmt\":2"),
+        lines[26].replace("2027-01-08T08:00:00.000000Z", "2027-01-08T08:00:01.000000Z"),
     ] {
-        let broken = [lines[2].clone(), bad];
+        let broken = amended_format_3_lines(&lines, &bad);
         let refused = admin
-            .execute(append, &[&epoch, &&broken[..]])
+            .execute(append, &[&epoch, &broken])
             .await
-            .expect_err("bad record");
+            .expect_err("bad scope or group member");
         assert_eq!(append_error(&refused).0, "FB003");
         assert_eq!(journal_lines(&admin).await, lines[..2]);
     }
+    let refused = admin
+        .execute(append, &[&epoch, &&lines[2..27]])
+        .await
+        .expect_err("incomplete settlement");
+    assert_eq!(append_error(&refused).0, "FB003");
+    assert_eq!(journal_lines(&admin).await, lines[..2]);
     admin
         .execute(append, &[&epoch, &&lines[2..]])
         .await
@@ -4911,10 +4939,10 @@ async fn format_3_append_checks_the_floor_scope_and_tail() {
 }
 
 #[tokio::test]
-async fn decimal_format_3_append_requires_its_grant_floor_and_canonical_amounts() {
+async fn format_3_s1_validator_requires_its_grant_and_checks_the_wire_vectors() {
     let db = fresh().await;
     let admin = connect(&db.admin_url).await;
-    let raw = connect(&db.writer_url).await;
+    let mut raw = connect(&db.writer_url).await;
     let mut writer = writer(&db, "a", MAX_LEASE).await;
     let lines = format_3_lines();
     let records: Vec<_> = lines[..2]
@@ -4922,18 +4950,18 @@ async fn decimal_format_3_append_requires_its_grant_floor_and_canonical_amounts(
         .map(|line| Record::parse_line(line).expect("format-2 fixture"))
         .collect();
     writer.append(&records).await.expect("format-2 launch");
-    let append = "SELECT public.fbx_append_format_3_decimal($1, $2)";
+    let append = "SELECT public.fbx_append_format_3_s1($1, $2)";
     let epoch = writer.epoch();
     let refused = raw
         .execute(append, &[&epoch, &&lines[2..3]])
         .await
-        .expect_err("decimal append is private");
+        .expect_err("S1 append is private");
     assert_eq!(append_error(&refused).0, "42501");
     admin
         .batch_execute(&format!(
-            "GRANT EXECUTE ON FUNCTION public.fbx_append_format_3_decimal(bigint,text[]) TO {};
+            "GRANT EXECUTE ON FUNCTION public.fbx_append_format_3_s1(bigint,text[]) TO {};
              CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
-             INSERT INTO public.schema_floor (release) VALUES (26)",
+             INSERT INTO public.schema_floor (release) VALUES (27)",
             db.role,
         ))
         .await
@@ -4945,67 +4973,55 @@ async fn decimal_format_3_append_requires_its_grant_floor_and_canonical_amounts(
     assert_eq!(append_error(&refused).0, "FB003");
     assert_eq!(journal_lines(&admin).await, lines[..2]);
     admin
-        .execute("INSERT INTO public.schema_floor (release) VALUES (27)", &[])
+        .execute("INSERT INTO public.schema_floor (release) VALUES (28)", &[])
         .await
         .expect("raise only the fixture reader floor");
     let runner = prior_journal_migrations::migrations::runner();
     let previous: Vec<_> = runner
         .get_migrations()
         .iter()
-        .filter(|migration| migration.version() <= 25)
+        .filter(|migration| migration.version() <= 26)
         .cloned()
         .collect();
     let refused = fbx_io::schema_against(&admin, &previous)
         .await
-        .expect_err("the old format-3 reader must stop at the floor");
-    assert!(refused.contains("schema floor is V27"), "{refused}");
+        .expect_err("the old reader must stop at the floor");
+    assert!(refused.contains("schema floor is V28"), "{refused}");
 
-    for (at, before, after) in [
-        (
-            3,
-            r#""index_cents":"10000000""#,
-            r#""index_cents":10000000"#,
-        ),
-        (4, r#""bid_size_sats":"10""#, r#""bid_size_sats":"010""#),
-        (
-            5,
-            r#""band_ticks":["225","375"]"#,
-            r#""band_ticks":[225,"375"]"#,
-        ),
-        (6, r#""lots":"1""#, r#""lots":"+1""#),
-        (9, r#""reference_ticks":null"#, r#""reference_ticks":300"#),
-        (
-            22,
-            r#""available":"71428""#,
-            r#""available":"340282366920938463463374607431768211456""#,
-        ),
-    ] {
-        let mut broken = lines[2..at].to_vec();
-        let bad = lines[at].replacen(before, after, 1);
-        assert_ne!(bad, lines[at]);
-        broken.push(bad);
+    let fixture = format_3_fixture();
+    for row in fixture["refused"].as_array().expect("refused vectors") {
+        let bad = row["line"].as_str().expect("invalid line");
+        let case = row["case"].as_str().expect("case");
+        let amended = amended_format_3_lines(&lines, bad);
         let refused = raw
-            .execute(append, &[&epoch, &broken])
+            .execute(append, &[&epoch, &amended])
             .await
-            .expect_err("a noncanonical option amount");
-        assert_eq!(append_error(&refused).0, "FB003");
+            .expect_err(case);
+        assert_eq!(append_error(&refused).0, "FB003", "{case}: {refused}");
         assert_eq!(journal_lines(&admin).await, lines[..2]);
     }
-
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../fbx-journal/tests/record_lines_format3.json"
-    ))
-    .expect("format-3 fixture");
+    for key in ["accepted", "fixings"] {
+        for row in fixture[key].as_array().expect("accepted vectors") {
+            let line = row["line"].as_str().expect("valid line");
+            let amended = amended_format_3_lines(&lines, line);
+            let transaction = raw.transaction().await.expect("transaction");
+            transaction
+                .execute(append, &[&epoch, &amended])
+                .await
+                .unwrap_or_else(|error| panic!("{line}: {error:?}"));
+            transaction.rollback().await.expect("rollback vector");
+        }
+    }
     let wide: Vec<_> = fixture["wide_amounts"]
         .as_array()
         .expect("wide amount rows")
         .iter()
         .map(|row| row["line"].as_str().expect("line").to_owned())
         .collect();
-    let expected = [&lines[..18], &wide].concat();
+    let expected = [&lines[..22], &wide].concat();
     raw.execute(append, &[&epoch, &&expected[2..]])
         .await
-        .expect("append wide amounts through the leased writer grant");
+        .expect("append the max fixing and wide balance through the leased writer grant");
     assert_eq!(journal_lines(&admin).await, expected);
     let read = writer.records_page(0, expected.len()).await.expect("read");
     assert_eq!(raw_append_lines(&read), expected);
