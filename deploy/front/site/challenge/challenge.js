@@ -40,7 +40,7 @@
   function rules(node) {
     const list = el("ul");
     list.append(
-      el("li", "The bot quotes buys and sells from the outside price."),
+      el("li", "The bot quotes both sides of the outside price."),
       el("li", "It uses small orders, a wide gap and test money."),
       el("li", "The bot has no rank."),
     );
