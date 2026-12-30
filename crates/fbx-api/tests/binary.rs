@@ -8381,6 +8381,32 @@ async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
         "feedback schema upgrade",
     )
     .await;
+    let newest = newest_migration();
+    assert!(
+        recovery_write_seen(
+            &keys,
+            &format!("SELECT max(version) = {newest} FROM refinery_schema_history"),
+            Duration::from_secs(30)
+        )
+        .await,
+        "the key store upgrade stopped before migration {newest}: {}",
+        x.died().await.unwrap_or_default()
+    );
+}
+
+fn newest_migration() -> u32 {
+    std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .expect("the migrations directory")
+        .filter_map(|entry| {
+            let name = entry.expect("an entry").file_name().into_string().ok()?;
+            name.strip_prefix('V')?
+                .split("__")
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .expect("a migration")
 }
 
 async fn recovery_holds_key_job(kind: &str) {
