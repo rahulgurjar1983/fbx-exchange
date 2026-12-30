@@ -151,6 +151,10 @@ def main():
     async def get_market() -> CallToolResult:
         return await exchange.call("GET", "/v1/markets")
 
+    @server.tool(description="Read the last clearing price and rolling 24-hour market statistics. Test money only.", annotations=READ_ONLY)
+    async def get_ticker() -> CallToolResult:
+        return await exchange.call("GET", "/v1/ticker")
+
     @server.tool(description="Read the exchange process state. Test money only.", annotations=READ_ONLY)
     async def get_live() -> CallToolResult:
         return await exchange.call("GET", "/v1/live")
