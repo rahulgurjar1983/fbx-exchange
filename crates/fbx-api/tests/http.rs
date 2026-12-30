@@ -23670,6 +23670,7 @@ async fn aligned_band_traders(
 }
 
 async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed) {
+    archived_to_the_head(s, clock).await;
     let admin = connect(&s.parts.journal_admin).await;
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);

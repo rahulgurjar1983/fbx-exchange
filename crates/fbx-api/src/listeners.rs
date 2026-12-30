@@ -1,6 +1,19 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use axum::Router;
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::Request,
+    http::{HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
+use http_body::{Body as _, Frame, SizeHint};
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+};
 
 #[derive(Clone)]
 struct Peer(SocketAddr);
@@ -42,6 +55,60 @@ impl axum_server::AddrListener<tokio::net::TcpStream, Peer> for ObservedListener
     fn get_local_addr(&self) -> std::io::Result<Peer> {
         self.socket.local_addr().map(Peer)
     }
+}
+
+struct Watched {
+    inner: Body,
+    finished: Arc<AtomicBool>,
+}
+
+impl http_body::Body for Watched {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        let ended = match &polled {
+            Poll::Ready(None | Some(Err(_))) => true,
+            Poll::Ready(Some(Ok(_))) | Poll::Pending => false,
+        };
+        if ended || self.inner.is_end_stream() {
+            self.finished.store(true, Ordering::Release);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Tells the client to open a new connection when the answer was sent without the request's
+/// body read: the server then closes the connection, and a client that reused it would meet
+/// a connection closed under its next request.
+async fn close_when_the_body_was_left_unread(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let finished = Arc::new(AtomicBool::new(body.is_end_stream()));
+    let watched = Watched {
+        inner: body,
+        finished: Arc::clone(&finished),
+    };
+    let mut response = next
+        .run(Request::from_parts(parts, Body::new(watched)))
+        .await;
+    if !finished.load(Ordering::Acquire) {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 pub(crate) struct Bound {
@@ -152,7 +219,11 @@ where
         handles.push(handle.clone());
         let name = observed.name;
         tasks.spawn(async move {
-            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            let service = router
+                .layer(axum::middleware::from_fn(
+                    close_when_the_body_was_left_unread,
+                ))
+                .into_make_service_with_connect_info::<SocketAddr>();
             let result = match tls {
                 Some(config) => {
                     axum_server::Server::<Peer>::from_listener(observed)
