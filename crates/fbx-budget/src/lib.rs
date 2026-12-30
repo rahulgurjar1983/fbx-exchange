@@ -113,6 +113,8 @@ pub const LEADERBOARD_REFRESH: Duration = ms(30_000);
 pub const LEADERBOARD_PAGE_EVERY: Duration = ms(100);
 /// The server timeout for a leaderboard database statement (plan 1zzj).
 pub const LEADERBOARD_STATEMENT_BOUND: Duration = ms(750);
+/// From starting the leaderboard worker with a current checkpoint to serving the caught-up board.
+pub const LEADERBOARD_RESUME_BOUND: Duration = ms(10_000);
 /// The window each address's request count covers (spec 1 rule 15 limits).
 pub const ADDRESS_WINDOW: Duration = ms(1_000);
 /// How often the address counts are swept once there are many (spec 1 rule 15 limits).

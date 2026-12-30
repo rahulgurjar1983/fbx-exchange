@@ -1,3 +1,5 @@
+mod leaderboard_restart;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
