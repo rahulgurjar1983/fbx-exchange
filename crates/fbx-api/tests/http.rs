@@ -1908,7 +1908,7 @@ async fn the_trades_read_skips_empty_batches_between_clears() {
         (1, 2, vec![]),
     ] {
         let outcomes: Vec<i64> = client
-            .query(&query, &[&upper, &fetch])
+            .query(&query, &[&upper, &fetch, &None::<&str>])
             .await
             .expect("read the trade page")
             .iter()
