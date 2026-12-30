@@ -782,7 +782,7 @@ def leaderboard_journey(run, page):
     expect(page.locator("#lb-me-line")).to_contain_text("not ranked")
     ctx, visitor = run.context()
     visitor.goto("/leaderboard/")
-    expect(visitor.locator("#lb-ranked-body tr").first).to_be_visible()
+    expect(visitor.locator("#lb-operator-body tr").first).to_be_visible()
     expect(visitor.locator("#lb-ranked-body").get_by_text(name, exact=True)).to_have_count(0)
     expect(visitor.locator("#lb-me")).to_be_hidden()
     ctx.close()
