@@ -3576,6 +3576,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION IF EXISTS public.fbx_append_format_3_decimal(bigint, text[]); \
              DROP FUNCTION public.fbx_append_format_3(bigint, text[]); \
              DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
              DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
@@ -3646,6 +3647,18 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         row_loop
             .contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
         "the second install brought back the newest migration's rails rule"
+    );
+    let decimal_append: bool = admin
+        .query_one(
+            "SELECT to_regprocedure('public.fbx_append_format_3_decimal(bigint,text[])') IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        decimal_append,
+        "the second install restored decimal option append"
     );
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;

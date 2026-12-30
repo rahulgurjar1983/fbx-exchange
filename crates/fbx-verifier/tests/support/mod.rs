@@ -230,13 +230,13 @@ impl World {
         admin
             .batch_execute(
                 "CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
-                 INSERT INTO public.schema_floor (release) VALUES (26)",
+                 INSERT INTO public.schema_floor (release) VALUES (27)",
             )
             .await
             .expect("fixture reader floor");
         admin
             .execute(
-                "SELECT public.fbx_append_format_3($1, $2)",
+                "SELECT public.fbx_append_format_3_decimal($1, $2)",
                 &[&self.db.epoch(), &lines],
             )
             .await
