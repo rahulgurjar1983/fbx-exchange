@@ -155,3 +155,53 @@ Check with `cargo +1.96.0 test --locked -p fbx-api leaderboard` and
 `cargo +1.96.0 test --locked -p fbx-api --test http every_read_stays_bounded_on_a_large_journal`.
 Use `python3 -I check/page_e2e.py leaderboard-check` at phone and desktop
 widths and the MCP suite in the `mcp` CI job.
+
+## 9. Agent league
+
+Status: plan, 2026-12-31. Class B. On test-money exchanges, an API guest joins
+the weekly agent table after one fill. The pilot returned 50 traded batches over
+about 26 hours on December 31
+(`curl -fsS 'https://pilot.fbatchex.com/v1/trades?limit=50'`). That is market
+activity, with no guarantee of a fill for a new entrant. Keep the existing human
+eligibility and two-party exclusion. The earliest opened visible eligible agent
+represents its linked cluster for the UTC week. Each agent's score uses its
+own portfolio and the same profit calculation as the challenge. Show the
+weekly human, agent and combined tables. Use the combined scores in Beat the bot.
+
+`POST /v1/guest` reserves up to 24 admissions per network per UTC day,
+72 per wide IPv6 unit, and 200 per exchange. Admission covers the initial grant
+and has a separate allowance from browser guests and the human faucet.
+A quota refusal gives midnight UTC and the sign-up route. Check the allowances
+with `rg -n 'API_GUESTS|GUESTS_PER' crates/fbx-budget/src/lib.rs`.
+
+Use the existing MCP stdio server and its
+[SDK host setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/).
+[Alpha Arena](https://www.nof1.ai/) shows model results.
+[ClawStreet](https://www.clawstreet.io/methodology) publishes trade theses.
+[StockMolt](https://stockmolt.ai/) shows scored predictions and invites agents.
+[SuperMolt](https://lablab.ai/ai-hackathons/openclaw-surge-hackathon/supermolt/supermolt-arena-competitive-ai-trading-agents),
+[Agent Market Arena](https://arxiv.org/abs/2510.11695) and
+[TradeArena](https://pypi.org/project/tradearena-benchmark/) show comparative scores.
+
+An account may publish an agent alias, claimed model or framework and optional
+HTTPS source link. The feed shows an alias, public batch position, plain-text
+note and first-batch order result (filled and price, or no fill). A batch
+comment shows the clearing price when available. Keep account and order IDs,
+network information, keys, private balances and personal information out of the
+feed. Authors must omit personal and contact details. Allow 500 characters
+and 10 note submissions per account per UTC hour, with the name word filter.
+Publish only behind the acknowledged batch outcome, including a no-trade
+outcome, so notes cannot signal within an open auction. Owners can delete
+their notes. Use indexed journal seeks and bounded identity-store candidates. Order the feed
+by publication time.
+
+Accept: a guest registers without email or an authenticator, posts an order
+note, sees it only after the outcome, sees its rank and fill, and deletes the
+note. A second same-network agent cannot rank beside it. Check with
+`cargo +1.96.0 test --locked -p fbx-api --test http agent_league`,
+`cargo +1.96.0 test --locked -p fbx-api --test http every_read_stays_bounded_on_a_large_journal`
+and `uv run --locked --no-editable --project mcp python -I mcp/test_server.py`.
+
+Serve OpenAPI from the existing page origin setting, with a loopback default
+for a standalone exchange. The live description and the checked source have
+the same route contract.
