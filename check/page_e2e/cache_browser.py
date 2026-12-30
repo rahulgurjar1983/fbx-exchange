@@ -109,7 +109,8 @@ def fingerprints(browser):
     page = ctx.new_page()
     index = page.request.get("/")
     need(index.headers.get("cache-control") == "no-cache", f"/ carries Cache-Control no-cache: {index.headers.get('cache-control')!r}")
-    refs = re.findall(r'(?:href|src)="(/[^"]*)"', index.text())
+    markup = re.sub(r'<header\b[^>]*>.*?</header>', "", index.text(), flags=re.S)
+    refs = re.findall(r'(?:href|src)="(/[^"]*)"', markup)
     plain = sorted({VERSIONED.match(r).group(1) if VERSIONED.match(r) else r for r in refs})
     need({"/app.css", "/app.js"} <= set(plain), f"index.html loads /app.css and /app.js: {plain}")
     for ref in refs:

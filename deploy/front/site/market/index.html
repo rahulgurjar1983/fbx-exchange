@@ -10,10 +10,8 @@
 <link rel="stylesheet" href="/market/market.css">
 </head>
 <body class="sitetop">
-<header>
-<a class="brand-link" href="/">FbatchEx</a>
-<span class="pill-test" id="money" hidden></span>
-</header>
+<site-header></site-header>
+<script src="/header.js"></script>
 <main class="mk">
 <div class="mk-heading">
 <h1>BTC/USDT market</h1>
@@ -108,34 +106,8 @@
 <p id="mk-status">Loading the market.</p>
 <noscript><p>Read the <a href="/v1/ticker">ticker</a>, <a href="/v1/trades">trades</a>, <a href="/v1/book?depth=2">book</a> and <a href="/v1/candles?interval=1h">candles</a> as JSON.</p></noscript>
 </main>
-<div class="sitebar">
-<nav class="sitenav" aria-label="Site">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/" aria-current="page">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/">API and agents</a>
-<a href="/terms/">Help</a>
-</nav>
-<details class="sitemenu">
-<summary>Menu</summary>
-<nav aria-label="Site menu">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/" aria-current="page">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/">API and agents</a>
-<a href="/terms/">Help</a>
-<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
-<a href="/docs/quickstart/">Python quickstart</a>
-<a href="/openapi.json">OpenAPI description</a>
-<a href="/api-index.json">API index</a>
-<a href="/llms.txt">Summary for AI agents</a>
-<a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
-</nav>
-</details>
-</div>
 <script src="/vendor/lightweight-charts-5.4.0.js" integrity="sha256-xGyM8Ozm27LIJyIKw8T1MLg5dms/h+xgTG5KRYf0jL0="></script>
 <script src="/market/market.js"></script>
+<script src="/challenge/challenge.js"></script>
 </body>
 </html>

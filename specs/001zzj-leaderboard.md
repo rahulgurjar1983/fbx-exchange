@@ -128,3 +128,30 @@ Add red cases for mailbox aliases and disposable domains, persistent faucet quot
 links and group scoring, two-party batches, deposit principal, and both operator commands.
 The browser check reads a ranked row, identifies the visitor's row on both sorts and opts out
 through the form. Run the API suite, workspace clippy and the browser check through server 2.
+
+## 8. Beat the bot
+
+Status: plan, 2026-12-30. Class B. On test-money exchanges, show the bot and the
+top five challengers by return on `/challenge/` and the signed-out front page.
+The bot quotes both sides of the outside price, small and wide. It has no rank.
+There are no prizes. The start goes to Create an account. The Python quickstart
+supplies the curl lines for a signed-in session and the MCP start command. Use
+curl's documented session cookie, JSON and config options
+([curl manual](https://curl.se/docs/manpage.html)).
+
+`period=week` now starts on Monday at 00:00 UTC. The closing score uses the
+last journal reference before the cut. Keep the last week's scores in the
+existing paged fold, including across replay, and honour current public names
+and opt-outs. The weekly public reply adds `challenge`: this week's bot
+score, strict ahead/behind counts, ties, and the top five, plus the bot's
+all-time score and last week's top five with their result against the bot.
+Compare the same return shown on the board. The signed-in copy line uses the
+difference in percentage points and the player's public name. The API index,
+OpenAPI, docs, llms.txt and `get_challenge` point to the same weekly reply.
+
+Accept: after Monday's cut, Sunday's ranked row stays in Last week, while
+a fill at midnight counts toward This week. A hidden row never appears.
+Check with `cargo +1.96.0 test --locked -p fbx-api leaderboard` and
+`cargo +1.96.0 test --locked -p fbx-api --test http every_read_stays_bounded_on_a_large_journal`.
+Use `python3 -I check/page_e2e.py leaderboard-check` at phone and desktop
+widths and the MCP suite in the `mcp` CI job.

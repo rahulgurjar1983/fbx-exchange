@@ -20,9 +20,12 @@ ORDER = {"client_id": 7, "side": "buy", "price": 10_500_000, "lots": 10, "tif": 
 TOOLS = {
     "get_market", "get_live", "place_order", "cancel_order", "cancel_all",
     "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard", "get_ticker",
-    "create_guest",
+    "get_challenge", "create_guest",
 }
 BOARD = {"period": "week", "sort": "return", "ranked": [{"rank": 1, "name": "alpha", "pnl": "1.000000"}], "unranked": []}
+
+
+CHALLENGE = {"this_week": {"ahead": 1, "behind": 2, "top": []}, "last_week": {"top": []}}
 
 
 class FakeExchange(HTTPServer):
@@ -84,6 +87,8 @@ class ExchangeHandler(BaseHTTPRequestHandler):
                 return self.reply(200, {"last": None, "day": {"batches": 0}})
             case "GET", "/v1/live" if not signed:
                 return self.reply(200, {"state": server.live_state})
+            case "GET", "/v1/leaderboard?period=week&limit=5" if not signed:
+                return self.reply(200, {**BOARD, "challenge": CHALLENGE, "warming": False})
             case "GET", "/v1/leaderboard?period=week&limit=5&sort=risk" if not signed:
                 return self.reply(200, BOARD)
             case "GET", "/v1/leaderboard?period=all&limit=50&sort=return" if not signed:
@@ -195,6 +200,11 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             ("GET", "/v1/leaderboard?period=week&limit=5&sort=risk", False),
             ("GET", "/v1/leaderboard?period=all&limit=50&sort=return", False),
         ])
+
+    async def test_challenge_reads_the_week_without_a_key(self):
+        async with self.connect() as client:
+            self.assertEqual(await self.call(client, "get_challenge"), {**CHALLENGE, "warming": False})
+        self.assertEqual(self.exchange.requests, [("GET", "/v1/leaderboard?period=week&limit=5", False)])
 
     async def test_signed_trade_journey_and_generation_change(self):
         async with self.connect(key=KEY, secret=SECRET, mode="legacy") as client:

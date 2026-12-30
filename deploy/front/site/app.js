@@ -594,6 +594,7 @@
     if (!mine.marketGood) return;
     mine.market = m.data;
     learnMode(m.data);
+    window.fbxChallenge?.setMarket(m.data);
     mine.marketAt = Date.now();
     mine.marketMono = performance.now();
     mine.marketSentMono = sentMono;
@@ -890,11 +891,7 @@
     const mode = data.mode === "mainnet" || data.mode === "certification" ? data.mode : "unknown";
     if (MODE === mode) return;
     MODE = mode;
-    const pill = document.getElementById("money");
-    if (!pill) return;
-    pill.textContent = mainnet() ? "REAL MONEY" : certification() ? "TEST MONEY" : "";
-    pill.className = mainnet() ? "pill-real" : "pill-test";
-    pill.hidden = !mainnet() && !certification();
+    window.fbxSetMoneyMode(MODE);
   }
 
   async function readMode() {
@@ -935,6 +932,8 @@
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
       await showTotpLogin(w.data.flow);
+    } else if (location.hash === "#signup" && certification() && s.market?.faucet === true) {
+      showSignUp();
     } else {
       showSignIn();
     }
@@ -1122,6 +1121,7 @@
     const shown = () => s === mine && front.isConnected;
     const draw = (asked) => {
       renderFront(asked);
+      window.fbxChallenge?.updateFront(front, mine.market);
       if (mine.marketGood && recent(mine.marketAt)) setTimeout(() => shown() && renderFront(true), mine.marketAt + BALANCE_FRESH_MS - Date.now());
     };
     const read = async () => {
@@ -1156,6 +1156,7 @@
     const front = el("div", { class: "front" },
       el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
       app.firstChild,
+      window.fbxChallenge?.front() || "",
       el("ul", { id: "front-facts", "aria-label": "Good to know" }),
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
@@ -1463,6 +1464,7 @@
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       learnMode(m.data);
+      window.fbxChallenge?.setMarket(m.data);
       s.marketGood = true;
       s.marketAt = Date.now();
       s.marketMono = performance.now();
@@ -1809,7 +1811,6 @@
       news.textContent = latest.text;
       news.hidden = false;
     }
-    const menu = document.getElementById("sitemenu");
     document.addEventListener("click", (e) => {
       const link = e.target.closest("[data-site]");
       if (!link || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey) return;
@@ -1817,14 +1818,6 @@
         e.preventDefault();
         location.hash = "#trade";
       }
-    });
-    menu.addEventListener("click", (e) => {
-      if (e.target.closest("nav a")) menu.open = false;
-    });
-    menu.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !menu.open) return;
-      menu.open = false;
-      menu.querySelector("summary").focus();
     });
   }
 

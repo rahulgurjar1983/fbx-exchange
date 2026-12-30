@@ -10,16 +10,12 @@
 <link rel="stylesheet" href="/docs/docs.css">
 </head>
 <body class="docs">
-<header>
-<a class="docs-home" href="/">FbatchEx</a>
-<span class="pill-test">test money</span>
-<nav class="docs-nav" aria-label="Documentation">
-<a href="/docs/">API documentation</a>
-</nav>
-</header>
+<site-header></site-header>
+<script src="/header.js"></script>
 <main class="docs-main">
 <h1>Python quickstart</h1>
 <p>From sign-up to one order, with Python 3 and nothing to install. All money here is test money.</p>
+<p><a href="#curl">Three curl calls</a> for a signed-in session.</p>
 
 <h2 id="key">1. Make a key on the page</h2>
 <ol>
@@ -79,34 +75,23 @@ if "order" in order:
 <li>A second faucet claim on the same UTC day answers <code>faucet_used</code>. The rest still works.</li>
 </ul>
 <p>Every refusal has a <code>code</code>. The <a href="/docs/#refusals">list of codes</a> says what each one means.</p>
-</main>
-<div class="sitebar">
-<nav class="sitenav" aria-label="Site">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/" aria-current="page">API and agents</a>
-<a href="/terms/">Help</a>
-</nav>
-<details class="sitemenu">
-<summary>Menu</summary>
-<nav aria-label="Site menu">
-<a href="/">Trade</a>
-<a href="/leaderboard/">Leaderboard</a>
-<a href="/market/">Market</a>
-<a href="/#history">History</a>
-<a href="/docs/" aria-current="page">API and agents</a>
-<a href="/terms/">Help</a>
-<span class="sitemenu-group">For programs and AI agents. Start the MCP server with uvx fbatchex-mcp</span>
-<a href="/docs/quickstart/">Python quickstart</a>
-<a href="/openapi.json">OpenAPI description</a>
-<a href="/api-index.json">API index</a>
-<a href="/llms.txt">Summary for AI agents</a>
-<a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">MCP server</a>
-</nav>
-</details>
-</div>
 
+<h2 id="curl">Three curl calls on the pilot</h2>
+<p>Sign in and claim test money on the page. In your browser's network tools, find the <code>GET /v1/session</code> request. Use its <code>ory_kratos_session</code> cookie value and the <code>csrf</code> value from its reply. Keep both private. In Bash, make a private curl config in a new working folder:</p>
+<pre class="code" tabindex="0">umask 077
+FBX_BASE=https://pilot.fbatchex.com
+FBX_SESSION_CONFIG="$PWD/fbx-session.curl"
+read -rsp 'Session cookie value: ' cookie; printf '\n'
+read -rsp 'CSRF value: ' csrf; printf '\n'
+printf 'cookie = "ory_kratos_session=%s"\nheader = "Origin: %s"\nheader = "X-CSRF-Token: %s"\n' "$cookie" "$FBX_BASE" "$csrf" &gt; "$FBX_SESSION_CONFIG"
+unset cookie csrf</pre>
+<p>Run one line at a time. After reading the book, set <code>FBX_PRICE_TICKS</code> to an ask's integer <code>price</code>, or use the current reference in ticks if the book is empty. Set <code>FBX_CLIENT_ID</code> to a new positive integer for this order and reuse it if the reply is lost. The order uses one lot and lasts one batch.</p>
+<pre class="code" id="challenge-curl" tabindex="0">curl -qfsS --config "$FBX_SESSION_CONFIG" --json '{"scope":"trade","ranges":[]}' -o fbx-key.json "$FBX_BASE/v1/keys"
+curl -qfsS "$FBX_BASE/v1/book?depth=1"
+curl -qfsS --config "$FBX_SESSION_CONFIG" --json "{\"client_id\":${FBX_CLIENT_ID:?},\"side\":\"buy\",\"price\":${FBX_PRICE_TICKS:?},\"lots\":1,\"tif\":\"ioc\"}" "$FBX_BASE/v1/orders"</pre>
+<p>The curl writes use your session. The first line saves a trade key for the Python example or MCP. Give your MCP client the <code>id</code> and <code>secret</code> from <code>fbx-key.json</code> as <code>FBX_KEY</code> and <code>FBX_SECRET</code>, and start the server with <code>uvx fbatchex-mcp</code>. Keep the key file private and remove the curl config when done.</p>
+</main>
+
+<script src="/challenge/challenge.js"></script>
 </body>
 </html>

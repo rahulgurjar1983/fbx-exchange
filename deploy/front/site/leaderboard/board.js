@@ -1,7 +1,7 @@
 "use strict";
 
 (() => {
-  const PERIODS = [["all", "All time"], ["day", "Last day"], ["week", "Last week"]];
+  const PERIODS = [["all", "All time"], ["day", "Last day"], ["week", "This week"]];
   const SORTS = [["return", "Return"], ["risk", "Risk-adjusted"]];
   const REASONS = {
     no_claim: "has not claimed test money",

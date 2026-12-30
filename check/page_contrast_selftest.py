@@ -67,7 +67,7 @@ def main():
         "setAttribute style from script (Codex 4)": (js + '\nnode.setAttribute("style", "x");\n', html),
         "a style key in el() (Codex 4)": (js + '\nel("p", { style: "x" });\n', html),
         "a hex colour in script that is not a QR token (Codex 4)": (js + '\nconst c = "#ff0000";\n', html),
-        "an inline style attribute in index.html (Codex 4)": (js, html.replace("<header>", '<header style="color: red">', 1)),
+        "an inline style attribute in index.html (Codex 4)": (js, html.replace("<body", '<body style="color: red"', 1)),
         "a style element in index.html (Codex 4)": (js, html.replace("</head>", "<style>body{color:red}</style></head>", 1)),
         "a bracketed style from script (review 3-4)": (js + '\nnode["style"].color = "x";\n', html),
         "markup with a style attribute from script (review 3-4)": (js + '\nnode.innerHTML = "<b style=x>";\n', html),
