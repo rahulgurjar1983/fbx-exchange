@@ -5748,13 +5748,10 @@ impl AppState {
             if need != Scope::Read {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
-            let account = match self.promote_guest(&identity).await? {
-                Some(account) => account,
-                None => {
-                    self.account_of(&identity, &opening, sessions.open_wait)
-                        .await?
-                }
-            };
+            let account = self
+                .account_of(&identity, &opening, sessions.open_wait)
+                .await?;
+            let account = self.promote_guest(&identity).await?.unwrap_or(account);
             Ok::<_, ApiError>((account, session))
         };
         let (account, session) =
@@ -6612,11 +6609,13 @@ impl crate::auth::Holdings for App {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
     {
         Box::pin(async move {
-            self.state
-                .keys
-                .holds_account(identity)
-                .await
-                .map_err(|e| e.to_string())
+            let keys = &self.state.keys;
+            if self.state.guests_enabled() {
+                keys.holds_full_account(identity).await
+            } else {
+                keys.holds_account(identity).await
+            }
+            .map_err(|e| e.to_string())
         })
     }
 }

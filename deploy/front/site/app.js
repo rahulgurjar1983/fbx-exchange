@@ -929,6 +929,7 @@
     }
     await readMode();
     if (w.status === 200) {
+      if (s.market?.guest === true && await readSession(true)) return enterTrading(true);
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
       await showTotpLogin(w.data.flow);
@@ -1389,7 +1390,12 @@
         { method: "totp", totp_code: code, csrf_token: csrfOf(flow.data) });
       if (r.status === 200) {
         say("");
-        return s.upgrading ? stepUp() : enterTrading();
+        if (!s.upgrading) return enterTrading();
+        const login = await kratos("GET", "/self-service/login/browser?refresh=true&aal=aal2");
+        if (login.status === 200 && login.data?.requested_aal === "aal2" && uuid(login.data.id)) return showTotpLogin(login.data.id);
+        if (login.status === 429) return showAlert([refusedWords(login)]);
+        if (login.status >= 500) return restarting(login);
+        return unreachable();
       }
       if (r.status === 403 && r.data && r.data.code === "aal" && uuid(r.data.flow)) return showTotpLogin(r.data.flow);
       showAlert(messages(r.data));
@@ -1416,12 +1422,15 @@
     }
   }
 
-  async function readSession() {
+  async function readSession(attachedGuestOnly = false) {
     const mine = s;
     for (let i = 0; i < 60; i += 1) {
-      const r = await startRead("/v1/session");
-      if (s !== mine) return false;
+      const r = attachedGuestOnly
+        ? await request("GET", "/v1/session").catch(() => null)
+        : await startRead("/v1/session");
+      if (s !== mine || !r) return false;
       if (r.status === 200) {
+        if (attachedGuestOnly && (r.data?.guest !== true || r.data.guest_email_attached !== true)) return false;
         s.csrf = r.data.csrf;
         s.account = r.data.account;
         s.opened = r.data.opened;
@@ -1429,6 +1438,7 @@
         s.guestAttached = r.data.guest_email_attached === true;
         return true;
       }
+      if (attachedGuestOnly) return false;
       if (r.status === 503 && r.data && r.data.code === "opening") {
         say(UNAVAILABLE.opening);
         await new Promise((done) => setTimeout(done, 1000));

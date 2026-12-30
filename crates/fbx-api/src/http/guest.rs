@@ -309,6 +309,21 @@ impl Keys {
         ).await?.map(|row| account_from(row.get(0))).transpose()
     }
 
+    pub(super) async fn holds_full_account(&self, identity: &str) -> Result<bool, KeyError> {
+        Ok(self
+            .store()
+            .lock()
+            .await
+            .query_opt(
+                "SELECT 1 FROM account a WHERE a.identity = $1 AND NOT EXISTS (\
+                 SELECT 1 FROM guest_account g WHERE g.account = a.account \
+                 AND g.upgrade_identity = a.identity AND g.state <> 'upgraded')",
+                &[&identity],
+            )
+            .await?
+            .is_some())
+    }
+
     pub(super) async fn guest_email_attached(&self, account: AccountId) -> Result<bool, KeyError> {
         Ok(self
             .store()

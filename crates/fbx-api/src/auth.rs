@@ -117,10 +117,9 @@ impl Transport for Http {
     }
 }
 
-/// Whether an identity already holds an account: once it does, it may add a second factor only
-/// from an AAL2 session (spec 1 part 2, the assurance table).
+/// Account state used to enforce the AAL2 settings guard (spec 1 part 2, the assurance table).
 pub trait Holdings: Send + Sync + std::fmt::Debug {
-    /// Whether `identity` has an account, opening or open.
+    /// Whether `identity` has an opening or open account that requires AAL2 for TOTP enrolment.
     fn holds_account<'a>(
         &'a self,
         identity: &'a str,
