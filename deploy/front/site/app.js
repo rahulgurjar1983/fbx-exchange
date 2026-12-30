@@ -931,10 +931,6 @@
       return;
     }
     await readMode();
-    if (s.market && s.market.guest === true) {
-      const current = await request("GET", "/v1/session").catch(() => null);
-      if (current && current.status === 200 && current.data.guest) return enterTrading();
-    }
     if (w.status === 200) {
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
@@ -1117,8 +1113,6 @@
       noref: "No reference price now, so orders are refused.", outage: "Not answering now. This page keeps trying." }[state]);
     setText("front-pitch", `FbatchEx collects BTC/USDT orders and matches them together${s.market ? `, ${pace(Number(s.market.seal_interval_ms))}` : " in batches"}.`);
     renderFacts();
-    const tryButton = document.getElementById("try-guest");
-    if (tryButton) tryButton.hidden = !(s.market && s.market.guest === true && s.market.faucet === true);
     renderOutside();
   }
 
@@ -1155,12 +1149,12 @@
         alertBox(), el("button", { type: "submit", text: "Sign in" })),
       s.upgrading
         ? el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } })
-        : el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }));
+        : el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
+      ...(!s.upgrading && certification() && s.market && s.market.guest === true && s.market.faucet === true
+        ? [el("button", { type: "button", id: "try-guest", text: "Try it now, no sign-up", on: { click: () => once(startGuest) } })] : []));
     if (s.upgrading) return;
     const front = el("div", { class: "front" },
-      el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }),
-        el("button", { type: "button", id: "try-guest", class: "action", hidden: "", text: "Try it now",
-          on: { click: () => once(startGuest) } }), frontMarket()),
+      el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
       app.firstChild,
       el("ul", { id: "front-facts", "aria-label": "Good to know" }),
       el("p", { class: "foot" },
