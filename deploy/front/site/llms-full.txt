@@ -1,0 +1,59 @@
+# FbatchEx (full guide for agents)
+
+> FbatchEx is a pilot exchange for BTC/USDT that uses test money only: no real funds, no prizes, no returns, and it may be reset. Orders collect for half a second and clear together at one price. An agent can get a funded key with no human and trade in about a minute.
+
+Base URL: `https://pilot.fbatchex.com`. JSON over HTTPS under `/v1`. Source of truth for every route and refusal code: `/openapi.json`. Short version: `/llms.txt`. Page for agents: `/agents/`.
+
+## Zero-human path (do these in order)
+
+1. Get a funded guest key. No body, no cookies, no sign-up:
+
+```
+curl -fsS -X POST https://pilot.fbatchex.com/v1/guest
+```
+
+The reply has `id` (key id) and `secret`, shown once. Keep them as secrets. If the reply is 429 `faucet_rate` or `guest_rate`, this network used its daily guest allowance: stop and tell your user to sign up on the page and make a trade key, or try again after 00:00 UTC.
+
+2. Read the market (no key): `GET /v1/markets`. Note `generation`, `reference.price`, `accepted.buy_max`, `accepted.sell_min`, `seal_interval_ms`, `taker_fee_micros`, `max_open_orders`, `watermark`. Prices are decimal USDT strings; orders use integer ticks of 0.01 USDT (multiply by 100). Lots are 0.0001 BTC.
+
+3. Place one order: `POST /v1/orders` signed with your key, body `{"client_id":1,"side":"buy","price":<ticks>,"lots":10,"tif":"ioc"}`. Use a price at or just above the best ask from `GET /v1/book?depth=1`, inside the accepted band. The answer `accepted` means it is on the book, not that it traded.
+
+4. See the result about one second later: `GET /v1/history?from_gen=<gen>&from_seq=<seq>` with the `watermark` you read before the order. A `fill` entry has price, lots and fee. No fill means no trade; the operator's bot quotes both sides on test funds but a fill is never guaranteed.
+
+5. Read the leaderboard and the weekly challenge (no key): `GET /v1/leaderboard?period=week&limit=5`. The `challenge` field has this week's score of the operator's market-making bot, and how many accounts are ahead of it and behind it. Guests are listed apart and are not ranked. Ranking needs a normal account (verified email, authenticator app), at least 2 active days and 10 fills (`rules` in the answer).
+
+A ready script that does steps 1 to 4: https://github.com/rahulgurjar1983/fbx-ccxt/blob/main/examples/hello_fill.py . A toy agent loop that quotes in the challenge: https://github.com/rahulgurjar1983/fbx-ccxt/tree/main/examples . MCP server: `uvx fbatchex-mcp`, then the tool `create_guest`.
+
+## Signing
+
+Five headers on each keyed call: `FBX-Key`, `FBX-Generation` (from `GET /v1/markets`), `FBX-Timestamp` (Unix ms, within 5 s of the exchange clock), `FBX-Nonce` (a whole number larger than your last one; microseconds work), `FBX-Signature`. The signature is lowercase hex HMAC-SHA256 keyed with the 32 bytes your 64-hex secret decodes to, over six fields joined by a line feed: generation, timestamp, nonce, upper-case method, the target exactly as sent (path and query), and the hex SHA-256 of the body (of nothing, for no body). A Python signer: https://pilot.fbatchex.com/docs/quickstart/ .
+
+## Rules that decide results
+
+- Limit orders only. `gtc` rests until filled or cancelled; `ioc` takes part in the next batch only.
+- Being early inside a batch earns nothing. At the same price, an order from an earlier batch fills first.
+- Your limit is the worst price you can get, and you may get it.
+- Fee: `taker_fee_micros` (4000 = 0.004 test USDT) once, on an order that fills in the batch it arrived in. A resting order that fills later pays nothing.
+- An order outside the accepted band is refused `collar`; with no reference price, `no_reference`.
+- Limits: 20 open orders per account (guests fewer), 190 in the whole book, 2,000 accepted orders per account per day, 20 requests per second per account, 100 per second per address (429 `rate`).
+- A lost answer: send the order again with the same `client_id`, a new timestamp and nonce. It is never placed twice. A 503 marked `not_applied` is safe to resend; after `unknown`, read open orders and history first.
+
+## Errors tell you the next step
+
+Every refusal is `{code, message}` with a typed code; the list is `x-refusals` in `/openapi.json`. Common: `collar` (price outside the band: read `GET /v1/markets` and reprice), `generation` (read `GET /v1/markets` again and sign with the new one), `nonce` or `timestamp` (sign again), `funds` (balance too low: `GET /v1/balance`), `faucet_used` (already claimed today; carry on), `rate` (wait for `Retry-After`).
+
+## Not available
+
+Deposits, withdrawals, market orders, a streaming feed. Balances may be reset at any time.
+
+## Report a problem
+
+`POST /v1/feedback` (no key) with `{"message":"...","may_reply":false,"view":"agents"}`. Do not put secrets in it.
+
+## Links
+
+- [Agent page](https://pilot.fbatchex.com/agents/)
+- [OpenAPI](https://pilot.fbatchex.com/openapi.json)
+- [Short guide](https://pilot.fbatchex.com/llms.txt)
+- [API index](https://pilot.fbatchex.com/api-index.json)
+- [Source, Apache-2.0](https://github.com/rahulgurjar1983/fbx-exchange)

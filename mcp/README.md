@@ -4,22 +4,29 @@ mcp-name: io.github.rahulgurjar1983/fbatchex-mcp
 
 Run the FbatchEx pilot's market and account tools in an MCP host over stdio. All trading uses test money only.
 
-## Start from a checkout
+## Start in one minute
 
-Install [uv](https://docs.astral.sh/uv/) and use Python 3.11 or newer. In your MCP host, set the command
-to `uvx` and the arguments to `--from`, `/absolute/path/to/fbx-exchange/mcp`, `fbatchex-mcp`.
-For hosts that use an `mcpServers` configuration, the public tools need only this entry.
+Install [uv](https://docs.astral.sh/uv/). In your MCP host, run the command `uvx` with the argument `fbatchex-mcp` (from PyPI). For hosts that use an `mcpServers` configuration:
 
 ```json
 {
   "mcpServers": {
     "fbatchex": {
       "command": "uvx",
-      "args": ["--from", "/absolute/path/to/fbx-exchange/mcp", "fbatchex-mcp"]
+      "args": ["fbatchex-mcp"]
     }
   }
 }
 ```
+
+Then ask the agent to call `create_guest`. That gives a funded test account with no sign-up, and `place_order` works at once. This is a pilot with test money only, no real funds, and it may be reset.
+
+## Start from a checkout
+
+Use Python 3.11 or newer. Set the command to `uvx` and the arguments to `--from`, `/absolute/path/to/fbx-exchange/mcp`, `fbatchex-mcp`.
+For hosts that use an `mcpServers` configuration, the public tools need only this entry.
+
+## Tools
 
 `get_market` returns the market settings, reference price and `seal_interval_ms` batch cadence.
 `get_ticker` returns the last clearing price and rolling 24-hour market statistics.
