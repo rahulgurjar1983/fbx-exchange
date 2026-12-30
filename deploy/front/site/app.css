@@ -2006,3 +2006,11 @@ body > header.header-late {
   right: 0;
   left: 0;
 }
+
+body > header.header-late {
+  pointer-events: none;
+}
+
+body > header.header-late > * {
+  pointer-events: auto;
+}
