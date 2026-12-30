@@ -23672,11 +23672,50 @@ async fn aligned_band_traders(
     format: RecordFormat,
 ) -> Vec<Key> {
     let keys = band_traders(s, clock, format).await;
+    align_to_a_seal(s, clock, feed).await;
+    keys
+}
+
+async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed) {
+    archived_to_the_head(s, clock).await;
     let admin = connect(&s.parts.journal_admin).await;
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
     until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
-    keys
+}
+
+#[tokio::test]
+async fn aligning_the_clock_to_a_seal_leaves_no_record_unacknowledged_across_the_jump() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let every = micros_of(MINUTE_SEALS);
+    let now = clock.now_utc().get();
+    clock.advance(Duration::from_micros(every + 1_000_000 - now % every));
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    let arrived = s.parts.cut.arrived();
+    s.parts.cut.hold(true);
+    clock.advance(fbx_budget::SAMPLE_EVERY);
+    until("a clock sample waits for the archive", || async {
+        let head = journal_head(&s).await.seq();
+        (public_watermark(&s).await < Some(head)).then_some((200, Value::Null))
+    })
+    .await;
+    let before_jump = clock.now_utc().get();
+    let released = async {
+        until("the sample's upload waits at the cut", || async {
+            (s.parts.cut.arrived() > arrived).then_some((200, Value::Null))
+        })
+        .await;
+        let moved = clock.now_utc().get() - before_jump;
+        assert!(
+            moved < micros_of(MINUTE_SEALS) / 2,
+            "the clock jumped {moved} us while the archive lacked a record"
+        );
+        s.parts.cut.hold(false);
+    };
+    tokio::join!(align_to_a_seal(&s, &clock, &feed), released);
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
 }
 
 struct MarketClock {
