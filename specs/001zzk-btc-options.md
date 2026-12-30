@@ -946,3 +946,17 @@ inputs. The chain cannot prove the authenticity or completeness of outside captu
 Part (b) still implements and verifies economic replay, encoding-6 bytes, numerical
 conformance and the writer capacity gate. Format validation here uses PostgreSQL's JSON
 operators and the existing decimal wire representation. [PostgreSQL JSON reference](https://www.postgresql.org/docs/17/functions-json.html)
+
+### S1 writer and replay plan
+
+Use the V27 append function after the format-2 parent without changing the deployment
+floor or startup selection. Encoding 6 keeps an encoding-4 or encoding-5 spot projection
+and canonical JSON option state. Restore the spot projection, then transfer each option hold
+from projected available funds to its owner in the shared ledger. Independently replay expiry
+from the chain and compare the exact settlement group before moving the public cut.
+
+Run the two section 8 integration targets and the four-crate format suite on server 2 with
+disposable storage. Compare full replay and snapshot-plus-tail over the same journal, then
+re-run the journey with each section 8 wrong build. Use MPFR's rounding rules as the reference
+and the pinned puremp float primitives for the writer implementation.
+[MPFR reference](https://mpfr.org/mpfr-current/mpfr.html)
