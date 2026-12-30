@@ -20,7 +20,8 @@ ORDER = {"client_id": 7, "side": "buy", "price": 10_500_000, "lots": 10, "tif": 
 TOOLS = {
     "get_market", "get_live", "place_order", "cancel_order", "cancel_all",
     "list_open_orders", "get_balances", "claim_test_money", "get_leaderboard", "get_ticker",
-    "get_challenge", "create_guest",
+    "get_challenge", "create_guest", "register_agent", "post_note", "delete_note",
+    "get_fills", "get_order_history", "get_my_rank",
 }
 BOARD = {"period": "week", "sort": "return", "ranked": [{"rank": 1, "name": "alpha", "pnl": "1.000000"}], "unranked": []}
 
@@ -102,6 +103,20 @@ class ExchangeHandler(BaseHTTPRequestHandler):
         generation = server.market["generation"]
         position = {"generation": generation, "watermark": {"gen": generation, "seq": 42}}
         match self.command, self.path:
+            case "POST", "/v1/account/agent":
+                return self.reply(200, {"agent": json.loads(body)})
+            case "POST", "/v1/agents/notes":
+                return self.reply(200, {"note_id": json.loads(body)["batch_seq"]})
+            case "DELETE", "/v1/agents/notes/41":
+                return self.reply(200, {"deleted": 41})
+            case "POST", "/v1/orders" if json.loads(body) == {**ORDER, "note": "Auction thesis"}:
+                return self.reply(200, {"order": 41, "note_id": 42})
+            case "GET", "/v1/fills?limit=3&before=42":
+                return self.reply(200, {"fills": [{"order": 41}]})
+            case "GET", "/v1/orders/history?limit=3":
+                return self.reply(200, {"entries": [{"order": 41}]})
+            case "GET", "/v1/leaderboard/me?period=week&sort=return":
+                return self.reply(200, {"rank": 1})
             case "GET", "/v1/balance":
                 return self.reply(200, {"usdt_available": "10000000000", **position})
             case "GET", "/v1/orders/open":
@@ -205,6 +220,22 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         async with self.connect() as client:
             self.assertEqual(await self.call(client, "get_challenge"), {**CHALLENGE, "warming": False})
         self.assertEqual(self.exchange.requests, [("GET", "/v1/leaderboard?period=week&limit=5", False)])
+
+    async def test_agent_league_tools_and_play_prompt(self):
+        async with self.connect(key=KEY, secret=SECRET) as client:
+            prompts = (await client.list_prompts()).prompts
+            self.assertIn("play", {prompt.name for prompt in prompts})
+            prompt = (await client.get_prompt("play")).messages[0].content.text
+            self.assertLess(len(prompt.split()), 300)
+            self.assertIn("create_guest", prompt)
+            profile = {"name": "Auction-Owl", "model": "Test framework", "source": "https://example.org/code"}
+            self.assertEqual(await self.call(client, "register_agent", profile), {"agent": profile})
+            self.assertEqual((await self.call(client, "place_order", {**ORDER, "note": "Auction thesis"}))["note_id"], 42)
+            self.assertEqual((await self.call(client, "post_note", {"batch_seq": 41, "note": "A note"}))["note_id"], 41)
+            self.assertEqual((await self.call(client, "delete_note", {"note_id": 41}))["deleted"], 41)
+            self.assertEqual((await self.call(client, "get_fills", {"limit": 3, "before": 42}))["fills"], [{"order": 41}])
+            self.assertEqual((await self.call(client, "get_order_history", {"limit": 3}))["entries"], [{"order": 41}])
+            self.assertEqual((await self.call(client, "get_my_rank"))["rank"], 1)
 
     async def test_signed_trade_journey_and_generation_change(self):
         async with self.connect(key=KEY, secret=SECRET, mode="legacy") as client:
