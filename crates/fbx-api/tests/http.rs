@@ -23682,6 +23682,25 @@ async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed)
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
     until_outcomes(&admin, "an empty seal commits", before + 1, aligned).await;
+    s.app.beat_at_for_test(clock.monotonic()).await;
+}
+
+#[tokio::test]
+async fn aligning_the_clock_returns_only_after_the_loop_has_beaten_past_the_jump() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    s.parts.cut.hold(true);
+    let mut aligning = Box::pin(align_to_a_seal(&s, &clock, &feed));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut aligning).await;
+    assert!(
+        early.is_err(),
+        "it returned while the loop was still in the turn that took the jump"
+    );
+    s.parts.cut.hold(false);
+    aligning.await;
+    let (status, v) = s.call_unsigned("GET", "/v1/book?depth=1").await;
+    assert_eq!(status, 200, "{v}");
 }
 
 #[tokio::test]
