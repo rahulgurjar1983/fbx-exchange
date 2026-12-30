@@ -7925,21 +7925,23 @@ async fn faucet(
         Ok(client) => client,
         Err(e) => return st.error(e),
     };
-    claim_faucet(&st, account, client).await
+    match claim_faucet(&st, account, client).await {
+        Ok(answer) => answer,
+        Err(error) => st.error(error),
+    }
 }
 
-async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) -> Response {
-    let guest = match st.guest_trade(account).await {
-        Ok(guest) => guest,
-        Err(error) => return st.error(error),
-    };
-    if guest.is_some()
-        && let Err(error) = st.guest_claim_available(account).await
-    {
-        return st.error(error);
+async fn claim_faucet(
+    st: &Arc<AppState>,
+    account: AccountId,
+    client: IpAddr,
+) -> Result<Response, ApiError> {
+    let guest = st.guest_trade(account).await?;
+    if guest.is_some() {
+        st.guest_claim_available(account).await?;
     }
     if st.config.open_registration && !st.feedback.take_faucet(client) {
-        return st.error(ApiError::new(
+        return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "faucet_rate",
             "too many faucet claims from your network; try again tomorrow",
@@ -7949,23 +7951,20 @@ async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) ->
         .competition_pending
         .load(std::sync::atomic::Ordering::Acquire)
     {
-        return st.error(ApiError::unavailable(
+        return Err(ApiError::unavailable(
             "the identity service is loading the competition",
         ));
     }
-    let quota =
-        match st
-            .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
-            .await
-        {
-            Ok(Some(quota)) => Some(quota),
-            Ok(None) => return st.error(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "faucet_rate",
-                "too many faucet claims from your network or sign-in address; try again tomorrow",
-            )),
-            Err(e) => return st.error(e),
-        };
+    let quota = st
+        .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
+        .await?;
+    if quota.is_none() {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "faucet_rate",
+            "too many faucet claims from your network or sign-in address; try again tomorrow",
+        ));
+    }
     let day = st.config.daily.faucet_claims;
     match st
         .bounded(STORE, st.keys.take_daily(Count::Faucet, day))
@@ -7974,7 +7973,7 @@ async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) ->
         Ok(true) => (),
         Ok(false) => {
             return_faucet_quota_later(st, quota);
-            return st.error(ApiError::new(
+            return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "faucet_paused",
                 "the faucet has paid its limit for today; try again tomorrow",
@@ -7982,7 +7981,7 @@ async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) ->
         }
         Err(e) => {
             return_faucet_quota_later(st, quota);
-            return st.error(e);
+            return Err(e);
         }
     }
     if guest.is_some()
@@ -7990,7 +7989,7 @@ async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) ->
     {
         give_back_later(st, Count::Faucet);
         return_faucet_quota_later(st, quota);
-        return st.error(error);
+        return Err(error);
     }
     let answered = st
         .write_after_open(account, Request::Faucet(account, 0))
@@ -8007,10 +8006,7 @@ async fn claim_faucet(st: &Arc<AppState>, account: AccountId, client: IpAddr) ->
         give_back_later(st, Count::Faucet);
         return_faucet_quota_later(st, quota);
     }
-    match answered {
-        Ok(a) => st.answer(a),
-        Err(r) => st.error(r.into()),
-    }
+    Ok(st.answer(answered?))
 }
 
 fn return_faucet_quota_later(st: &Arc<AppState>, quota: Option<crate::competition::FaucetQuota>) {

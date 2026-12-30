@@ -587,6 +587,21 @@ and object store environment. The review walks place, see, cancel, restart, reco
 wrong builds that reserve after fill, change the fixing window on restart, publish part of a cash
 settlement, or round the BTC conversion down.
 
+### S1 shared ledger plan
+
+Extract the account balances, faucet day, custody freeze and USDT fee account into one ledger
+owned by the writer's engine. Keep spot orders, client answers, seals and rotation in spot book
+state. Join the two when reading or writing the existing snapshot encodings. Spot still uses
+the same journal transactions, units and reserve and fee rules.
+
+Run `cargo +1.96.0 test --locked -p fbx-core --test engine spot_ledger_preserves_reserves_and_fees_through_restore`
+before and after the extraction. The test places a buy and a sell, seals, queues a cancel,
+restores, partially fills and reconciles both assets and the fee account. Run the existing
+`cargo +1.96.0 test --locked -p fbx-server --lib` and
+`cargo +1.96.0 test --locked -p fbx-server --test writer` in the disposable records
+environment to check the journal, snapshot bytes and restart. Compare the base and the
+extraction with `check/outcome_commit.sh 190` as the spot baseline for the writer-bound plan.
+
 ### Format slice plan
 
 Format 3 keeps the format-2 spot and custody shapes. Its `format_upgrade` names a format-2

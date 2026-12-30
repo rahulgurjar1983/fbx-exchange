@@ -705,6 +705,23 @@ def main_check():
     open_page()
 
 
+def guest_refusal(project, env):
+    budget = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    limit = re.findall(r"^pub const FAUCET_PER_UNIT: u32 = (\d+);$", budget, re.M)
+    if len(limit) != 1:
+        fail("crates/fbx-budget/src/lib.rs names FAUCET_PER_UNIT not once")
+    sql = (
+        "INSERT INTO competition_faucet (day, kind, subject, n) "
+        f"SELECT DISTINCT (now() AT TIME ZONE 'UTC')::date, kind, subject, {limit[0]} "
+        "FROM competition_faucet WHERE kind = 'network' "
+        "ON CONFLICT (day, kind, subject) DO UPDATE SET n = EXCLUDED.n"
+    )
+    compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1",
+            "-U", "postgres", "-d", "identity", "-c", sql)
+    return compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", "FBX_PAGE_ONLY=guest-refused",
+                   "page-test", check=False, capture=False).returncode
+
+
 def walk_check():
     tools()
     main_page(only="walk")
@@ -775,6 +792,8 @@ def main_stack(page_test, leaderboard=False):
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)
             rc = r.returncode
+            if rc == 0 and "FBX_PAGE_ONLY=walk" in page_test:
+                rc = guest_refusal(project, env)
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
                 print(logs[-4000:], file=sys.stderr)

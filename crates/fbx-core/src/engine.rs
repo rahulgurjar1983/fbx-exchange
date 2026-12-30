@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::error::ClearError;
+pub use crate::ledger::Funds;
+use crate::ledger::{Asset, Ledger, LedgerAccount};
 use crate::outcome::{Batch, Collar, Outcome, clear};
 use crate::rotation::Rotation;
 use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Seq, Side};
@@ -233,19 +235,6 @@ pub enum QueuedRequest {
     },
 }
 
-/// An account's balances, in micro-USDT and satoshis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct Funds {
-    /// Free USDT.
-    pub usdt_available: u128,
-    /// USDT held by open buys.
-    pub usdt_reserved: u128,
-    /// Free BTC, in satoshis.
-    pub btc_available: u128,
-    /// BTC held by open sells, in satoshis.
-    pub btc_reserved: u128,
-}
-
 /// An open order as its account sees it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenOrder {
@@ -362,7 +351,7 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// An account as the engine keeps it.
+/// The account entry in the existing spot snapshot state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     /// Its balances.
@@ -432,16 +421,20 @@ pub struct EngineState {
 /// remembered answer is equal, which is what a replay must reproduce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
+    ledger: Ledger,
+    spot: SpotBook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpotBook {
     config: EngineConfig,
-    accounts: BTreeMap<AccountId, Account>,
+    answers: BTreeMap<AccountId, BTreeMap<u64, Answer>>,
     live: BTreeMap<OrderId, Live>,
     gone: BTreeMap<OrderId, (AccountId, Gone, Option<BatchId>)>,
     rotation: Rotation,
     opened_this_batch: BTreeSet<AccountId>,
     sealed: Option<Sealed>,
     queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)>,
-    fee_account: u128,
-    frozen: BTreeSet<AccountId>,
 }
 
 impl Engine {
@@ -449,49 +442,93 @@ impl Engine {
     #[must_use]
     pub fn new(config: EngineConfig) -> Self {
         Self {
-            config,
-            accounts: BTreeMap::new(),
-            live: BTreeMap::new(),
-            gone: BTreeMap::new(),
-            rotation: Rotation::new(),
-            opened_this_batch: BTreeSet::new(),
-            sealed: None,
-            queued: Vec::new(),
-            fee_account: 0,
-            frozen: BTreeSet::new(),
+            ledger: Ledger::default(),
+            spot: SpotBook {
+                config,
+                answers: BTreeMap::new(),
+                live: BTreeMap::new(),
+                gone: BTreeMap::new(),
+                rotation: Rotation::new(),
+                opened_this_batch: BTreeSet::new(),
+                sealed: None,
+                queued: Vec::new(),
+            },
         }
     }
 
     /// The engine's state, field by field, without its configuration.
     #[must_use]
     pub fn state(&self) -> EngineState {
+        let mut answers = self.spot.answers.iter().peekable();
+        let accounts = self
+            .ledger
+            .accounts()
+            .map(|(id, a)| {
+                let answers = answers
+                    .next_if(|(owner, _)| *owner == id)
+                    .map(|(_, answers)| answers.clone())
+                    .unwrap_or_default();
+                (
+                    *id,
+                    Account {
+                        funds: a.funds,
+                        faucet_day: a.faucet_day,
+                        answers,
+                    },
+                )
+            })
+            .collect();
         EngineState {
-            accounts: self.accounts.clone(),
-            live: self.live.clone(),
-            gone: self.gone.clone(),
-            rotation: self.rotation.clone(),
-            opened_this_batch: self.opened_this_batch.clone(),
-            sealed: self.sealed.clone(),
-            queued: self.queued.clone(),
-            fee_account: self.fee_account,
+            accounts,
+            live: self.spot.live.clone(),
+            gone: self.spot.gone.clone(),
+            rotation: self.spot.rotation.clone(),
+            opened_this_batch: self.spot.opened_this_batch.clone(),
+            sealed: self.spot.sealed.clone(),
+            queued: self.spot.queued.clone(),
+            fee_account: self.ledger.fee_account(),
         }
     }
 
     /// An engine in `state` under `config`: the inverse of [`Engine::state`].
     #[must_use]
     pub fn from_state(config: EngineConfig, state: EngineState) -> Self {
+        let mut answers = BTreeMap::new();
+        let accounts = state
+            .accounts
+            .into_iter()
+            .map(|(id, a)| {
+                if !a.answers.is_empty() {
+                    answers.insert(id, a.answers);
+                }
+                (
+                    id,
+                    LedgerAccount {
+                        funds: a.funds,
+                        faucet_day: a.faucet_day,
+                    },
+                )
+            })
+            .collect();
         Self {
-            config,
-            accounts: state.accounts,
-            live: state.live,
-            gone: state.gone,
-            rotation: state.rotation,
-            opened_this_batch: state.opened_this_batch,
-            sealed: state.sealed,
-            queued: state.queued,
-            fee_account: state.fee_account,
-            frozen: BTreeSet::new(),
+            ledger: Ledger::from_accounts(accounts, state.fee_account),
+            spot: SpotBook {
+                config,
+                answers,
+                live: state.live,
+                gone: state.gone,
+                rotation: state.rotation,
+                opened_this_batch: state.opened_this_batch,
+                sealed: state.sealed,
+                queued: state.queued,
+            },
         }
+    }
+
+    /// The common account balances and fee account used by the writer.
+    #[must_use]
+    pub const fn ledger(&self) -> &Ledger {
+        &self.ledger
     }
 
     /// Opens an account. Its rotation number becomes the id of the batch it opened in, set
@@ -501,18 +538,8 @@ impl Engine {
     ///
     /// Fails with [`Reject::AccountExists`] if the account is already open.
     pub fn open_account(&mut self, account: AccountId, _at: Seq) -> Result<(), Reject> {
-        if self.accounts.contains_key(&account) {
-            return Err(Reject::AccountExists);
-        }
-        self.accounts.insert(
-            account,
-            Account {
-                funds: Funds::default(),
-                faucet_day: None,
-                answers: BTreeMap::new(),
-            },
-        );
-        self.opened_this_batch.insert(account);
+        self.ledger.open_account(account)?;
+        self.spot.opened_this_batch.insert(account);
         Ok(())
     }
 
@@ -543,27 +570,7 @@ impl Engine {
         if self.draining() {
             return Err(Reject::OutcomePending);
         }
-        let a = self
-            .accounts
-            .get_mut(&account)
-            .ok_or(Reject::UnknownAccount)?;
-        if a.faucet_day.is_some_and(|d| d >= day) {
-            return Err(Reject::FaucetUsed);
-        }
-        let usdt = a
-            .funds
-            .usdt_available
-            .checked_add(usdt)
-            .ok_or(Reject::Funds)?;
-        let btc = a
-            .funds
-            .btc_available
-            .checked_add(u128::from(btc))
-            .ok_or(Reject::Funds)?;
-        a.funds.usdt_available = usdt;
-        a.funds.btc_available = btc;
-        a.faucet_day = Some(day);
-        Ok(())
+        self.ledger.faucet_paying(account, day, btc, usdt)
     }
 
     /// Credits a deposit's satoshis to the account's free BTC, in any count: record format 2's
@@ -577,16 +584,7 @@ impl Engine {
         if self.draining() {
             return Err(Reject::OutcomePending);
         }
-        let a = self
-            .accounts
-            .get_mut(&account)
-            .ok_or(Reject::UnknownAccount)?;
-        a.funds.btc_available = a
-            .funds
-            .btc_available
-            .checked_add(sats)
-            .ok_or(Reject::Funds)?;
-        Ok(())
+        self.ledger.credit(account, Asset::Btc, sats)
     }
 
     /// Takes up to `sats` from the account's free BTC and returns what it took: a deposit that
@@ -597,13 +595,7 @@ impl Engine {
     ///
     /// `UnknownAccount` for an account that was never opened.
     pub fn take_btc(&mut self, account: AccountId, sats: u128) -> Result<u128, Reject> {
-        let a = self
-            .accounts
-            .get_mut(&account)
-            .ok_or(Reject::UnknownAccount)?;
-        let taken = sats.min(a.funds.btc_available);
-        a.funds.btc_available = a.funds.btc_available.saturating_sub(taken);
-        Ok(taken)
+        self.ledger.take(account, Asset::Btc, sats)
     }
 
     /// Takes up to `micros` from the account's free USDT and returns what it took.
@@ -612,24 +604,14 @@ impl Engine {
     ///
     /// `UnknownAccount` for an account that was never opened.
     pub fn take_usdt(&mut self, account: AccountId, micros: u128) -> Result<u128, Reject> {
-        let a = self
-            .accounts
-            .get_mut(&account)
-            .ok_or(Reject::UnknownAccount)?;
-        let taken = micros.min(a.funds.usdt_available);
-        a.funds.usdt_available = a.funds.usdt_available.saturating_sub(taken);
-        Ok(taken)
+        self.ledger.take(account, Asset::Usdt, micros)
     }
 
     /// Freezes or thaws an account. While it owes a debt, a place and a modify that changes the
     /// price or raises the size are rejected `frozen`; a cut and a cancel pass (record format 2,
     /// section 4, "The freeze").
     pub fn set_frozen(&mut self, account: AccountId, frozen: bool) {
-        if frozen {
-            self.frozen.insert(account);
-        } else {
-            self.frozen.remove(&account);
-        }
+        self.ledger.set_frozen(account, frozen);
     }
 
     /// Credits a deposit's micro-USDT to the account's free USDT.
@@ -641,26 +623,17 @@ impl Engine {
         if self.draining() {
             return Err(Reject::OutcomePending);
         }
-        let a = self
-            .accounts
-            .get_mut(&account)
-            .ok_or(Reject::UnknownAccount)?;
-        a.funds.usdt_available = a
-            .funds
-            .usdt_available
-            .checked_add(micros)
-            .ok_or(Reject::Funds)?;
-        Ok(())
+        self.ledger.credit(account, Asset::Usdt, micros)
     }
 
     /// Places a new order in the open batch, at journal position `at`, checked against
     /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer and
     /// changes nothing.
     pub fn place(&mut self, place: Place, at: Seq, reference: Option<Price>) -> Answer {
-        let Some(account) = self.accounts.get(&place.account) else {
+        if !self.ledger.has_account(place.account) {
             return answer(Reply::Rejected(Reject::UnknownAccount), None);
-        };
-        if let Some(first) = account.answers.get(&place.client_id) {
+        }
+        if let Some(first) = self.remembered(place.account, place.client_id) {
             return first.clone();
         }
         let reply = if self.draining() {
@@ -672,16 +645,18 @@ impl Engine {
             }
         };
         let a = answer(reply, None);
-        if let Some(acc) = self.accounts.get_mut(&place.account) {
-            acc.answers.insert(place.client_id, a.clone());
-        }
+        self.spot
+            .answers
+            .entry(place.account)
+            .or_default()
+            .insert(place.client_id, a.clone());
         a
     }
 
     /// The answer already given to an account's client order id, if any.
     #[must_use]
     pub fn remembered(&self, account: AccountId, client_id: u64) -> Option<&Answer> {
-        self.accounts.get(&account)?.answers.get(&client_id)
+        self.spot.answers.get(&account)?.get(&client_id)
     }
 
     /// The reason a new order would be refused, changing nothing: the checks of `check_and_open`
@@ -699,31 +674,36 @@ impl Engine {
         reference: Option<Price>,
         replacing: bool,
     ) -> Option<Reject> {
-        if self.frozen.contains(&place.account) {
+        if self.ledger.is_frozen(place.account) {
             return Some(Reject::Frozen);
         }
         if place.lots.get() == 0 {
             return Some(Reject::ZeroSize);
         }
-        if place.lots > self.config.max_lots {
+        if place.lots > self.spot.config.max_lots {
             return Some(Reject::TooLarge);
         }
-        if place.price < self.config.min_price || place.price > self.config.max_price {
+        if place.price < self.spot.config.min_price || place.price > self.spot.config.max_price {
             return Some(Reject::PriceRange);
         }
-        if cost(place.price, place.lots).is_none_or(|v| v > self.config.max_value) {
+        if cost(place.price, place.lots).is_none_or(|v| v > self.spot.config.max_value) {
             return Some(Reject::ValueTooLarge);
         }
         let Some(reference) = reference else {
             return Some(Reject::NoReference);
         };
-        match outside_collar(place.side, place.price, reference, self.config.collar) {
+        match outside_collar(place.side, place.price, reference, self.spot.config.collar) {
             Ok(false) => {}
             Ok(true) => return Some(Reject::Collar),
             Err(reject) => return Some(reject),
         }
         let mut open = 0usize;
-        for l in self.live.values().filter(|l| l.account == place.account) {
+        for l in self
+            .spot
+            .live
+            .values()
+            .filter(|l| l.account == place.account)
+        {
             open = open.saturating_add(1);
             let crosses = match place.side {
                 Side::Buy => l.open.side == Side::Sell && place.price >= l.open.price,
@@ -733,31 +713,20 @@ impl Engine {
                 return Some(Reject::SelfTrade);
             }
         }
-        if !replacing && open >= self.config.max_open_per_account {
+        if !replacing && open >= self.spot.config.max_open_per_account {
             return Some(Reject::TooManyOpen);
         }
-        let fee = match place.side {
-            Side::Buy => self.config.taker_fee,
-            Side::Sell => 0,
+        let (asset, amount) = match place.side {
+            Side::Buy => (
+                Asset::Usdt,
+                cost(place.price, place.lots)
+                    .and_then(|c| c.checked_add(self.spot.config.taker_fee)),
+            ),
+            Side::Sell => (Asset::Btc, sats(place.lots).map(u128::from)),
         };
-        let Some(account) = self.accounts.get(&place.account) else {
-            return Some(Reject::UnknownAccount);
-        };
-        let funds = &account.funds;
-        let affordable = match place.side {
-            Side::Buy => cost(place.price, place.lots)
-                .and_then(|c| c.checked_add(fee))
-                .is_some_and(|total| {
-                    funds.usdt_available.checked_sub(total).is_some()
-                        && funds.usdt_reserved.checked_add(total).is_some()
-                }),
-            Side::Sell => sats(place.lots).is_some_and(|s| {
-                let s = u128::from(s);
-                funds.btc_available.checked_sub(s).is_some()
-                    && funds.btc_reserved.checked_add(s).is_some()
-            }),
-        };
-        (!affordable).then_some(Reject::Funds)
+        self.ledger
+            .check_reserve(place.account, asset, amount)
+            .err()
     }
 
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
@@ -766,10 +735,11 @@ impl Engine {
             return answer(Reply::Rejected(Reject::OutcomePending), None);
         }
         let waits = self.waits(order);
-        match self.live.get(&order) {
+        match self.spot.live.get(&order) {
             Some(l) if l.account == account && waits => {
                 let batch = l.open.batch;
-                self.queued
+                self.spot
+                    .queued
                     .push((at, account, order, QueuedRequest::Cancel));
                 answer(Reply::Queued { order }, batch)
             }
@@ -803,10 +773,10 @@ impl Engine {
             return answer(Reply::Rejected(Reject::OutcomePending), None);
         }
         let waits = self.waits(order);
-        match self.live.get(&order) {
+        match self.spot.live.get(&order) {
             Some(l) if l.account == account && waits => {
                 let batch = l.open.batch;
-                self.queued.push((
+                self.spot.queued.push((
                     at,
                     account,
                     order,
@@ -836,6 +806,7 @@ impl Engine {
             return answer(Reply::Rejected(Reject::OutcomePending), None);
         }
         let mine: Vec<(OrderId, bool)> = self
+            .spot
             .live
             .iter()
             .filter(|(_, l)| l.account == account)
@@ -845,7 +816,9 @@ impl Engine {
         let mut queued = Vec::new();
         for (id, sealed) in mine {
             if sealed {
-                self.queued.push((at, account, id, QueuedRequest::Cancel));
+                self.spot
+                    .queued
+                    .push((at, account, id, QueuedRequest::Cancel));
                 queued.push(id);
             } else {
                 self.cancel_now(id);
@@ -862,21 +835,21 @@ impl Engine {
     /// Fails if the last sealed batch has no outcome yet, or its queued requests have not all
     /// been applied.
     pub fn seal(&mut self, batch: BatchId, reference: Option<Price>) -> Result<(), EngineError> {
-        if self.sealed.is_some() {
+        if self.spot.sealed.is_some() {
             return Err(EngineError {
                 kind: Kind::SealPending,
             });
         }
-        if !self.queued.is_empty() {
+        if !self.spot.queued.is_empty() {
             return Err(EngineError {
                 kind: Kind::QueuePending,
             });
         }
-        for account in std::mem::take(&mut self.opened_this_batch) {
-            self.rotation.open(account, batch);
+        for account in std::mem::take(&mut self.spot.opened_this_batch) {
+            self.spot.rotation.open(account, batch);
         }
-        let mut orders = Vec::with_capacity(self.live.len());
-        for (id, l) in &mut self.live {
+        let mut orders = Vec::with_capacity(self.spot.live.len());
+        for (id, l) in &mut self.spot.live {
             let b = *l.open.batch.get_or_insert(batch);
             l.open.sealed = true;
             orders.push(Order {
@@ -889,7 +862,7 @@ impl Engine {
                 seq: l.open.seq,
             });
         }
-        self.sealed = Some(Sealed {
+        self.spot.sealed = Some(Sealed {
             batch,
             reference,
             orders,
@@ -900,13 +873,14 @@ impl Engine {
     /// Whether a batch is sealed and awaiting its outcome.
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
-        self.sealed.is_some()
+        self.spot.sealed.is_some()
     }
 
     /// The orders sealed into the batch awaiting its outcome, as the core clears them.
     #[must_use]
     pub fn sealed_orders(&self) -> Vec<Order> {
-        self.sealed
+        self.spot
+            .sealed
             .as_ref()
             .map(|s| s.orders.clone())
             .unwrap_or_default()
@@ -915,12 +889,12 @@ impl Engine {
     /// The batch awaiting its outcome, if any (spec 001zz section 5, S2).
     #[must_use]
     pub fn sealed_batch(&self) -> Option<BatchId> {
-        self.sealed.as_ref().map(|s| s.batch)
+        self.spot.sealed.as_ref().map(|s| s.batch)
     }
 
     /// Each live order's priority batch, the batches K keeps (spec 001zz section 5, S2).
     pub fn live_batches(&self) -> impl Iterator<Item = Option<BatchId>> + '_ {
-        self.live.values().map(|l| l.open.batch)
+        self.spot.live.values().map(|l| l.open.batch)
     }
 
     /// Clears the sealed batch and applies its outcome: fills, released and refunded
@@ -956,15 +930,15 @@ impl Engine {
     ///
     /// Fails if no batch is sealed, or if clearing fails.
     pub fn compute_outcome(&self) -> Result<(BatchId, Outcome), EngineError> {
-        let sealed = self.sealed.as_ref().ok_or(EngineError {
+        let sealed = self.spot.sealed.as_ref().ok_or(EngineError {
             kind: Kind::NothingSealed,
         })?;
         let outcome = clear(&Batch {
             orders: &sealed.orders,
             current: sealed.batch,
             reference: sealed.reference,
-            rotation: &self.rotation,
-            collar: self.config.collar,
+            rotation: &self.spot.rotation,
+            collar: self.spot.config.collar,
         })
         .map_err(|e| EngineError {
             kind: Kind::Clear(e),
@@ -982,7 +956,7 @@ impl Engine {
     ///
     /// Fails if no batch is sealed, or if a fill names no open order or overflows.
     pub fn apply_outcome(&mut self, fills: Option<&Fills>) -> Result<Effects, EngineError> {
-        let sealed = self.sealed.take().ok_or(EngineError {
+        let sealed = self.spot.sealed.take().ok_or(EngineError {
             kind: Kind::NothingSealed,
         })?;
         let overflow = || EngineError {
@@ -992,6 +966,7 @@ impl Engine {
         if let Some(f) = fills {
             for (id, filled) in &f.lots {
                 let (account, side, reserved, aggressive) = self
+                    .spot
                     .live
                     .get(id)
                     .map(|l| {
@@ -1008,12 +983,15 @@ impl Engine {
                     let fee = match side {
                         Side::Buy => reserved,
                         Side::Sell => self
+                            .spot
                             .config
                             .taker_fee
                             .min(cost(f.price, *filled).ok_or_else(overflow)?),
                     };
-                    self.pay_fee(account, side, fee).ok_or_else(overflow)?;
-                    if let Some(l) = self.live.get_mut(id) {
+                    self.ledger
+                        .pay_fee(account, side, fee)
+                        .ok_or_else(overflow)?;
+                    if let Some(l) = self.spot.live.get_mut(id) {
                         l.open.fee_reserved = 0;
                     }
                     fee
@@ -1022,7 +1000,9 @@ impl Engine {
                 };
                 fees.insert(*id, fee);
             }
-            self.rotation.record_winners(&f.tie_winners, sealed.batch);
+            self.spot
+                .rotation
+                .record_winners(&f.tie_winners, sealed.batch);
         }
         let mut released = BTreeMap::new();
         for o in &sealed.orders {
@@ -1034,6 +1014,7 @@ impl Engine {
         let mut expired = Vec::new();
         for o in &sealed.orders {
             let ioc = self
+                .spot
                 .live
                 .get(&o.id)
                 .is_some_and(|l| l.open.tif == TimeInForce::ImmediateOrCancel);
@@ -1043,7 +1024,7 @@ impl Engine {
                 expired.push(o.id);
             }
         }
-        for l in self.live.values_mut() {
+        for l in self.spot.live.values_mut() {
             l.open.sealed = false;
         }
         Ok(Effects {
@@ -1056,33 +1037,21 @@ impl Engine {
     /// The exchange's fee account: every fee paid, in micro-USDT (rule 7).
     #[must_use]
     pub const fn fee_account(&self) -> u128 {
-        self.fee_account
-    }
-
-    fn pay_fee(&mut self, account: AccountId, side: Side, fee: u128) -> Option<()> {
-        let funds = &mut self.accounts.get_mut(&account)?.funds;
-        match side {
-            Side::Buy => funds.usdt_reserved = funds.usdt_reserved.checked_sub(fee)?,
-            Side::Sell => funds.usdt_available = funds.usdt_available.checked_sub(fee)?,
-        }
-        self.fee_account = self.fee_account.checked_add(fee)?;
-        Some(())
+        self.ledger.fee_account()
     }
 
     /// Gives an order's unspent fee reserve back to its account and returns how much; `None` if
     /// the account's funds cannot take it, which is an error, never skipped.
     fn release_fee(&mut self, order: OrderId) -> Option<u128> {
-        let Some(l) = self.live.get_mut(&order) else {
+        let Some(l) = self.spot.live.get_mut(&order) else {
             return Some(0);
         };
         let fee = std::mem::take(&mut l.open.fee_reserved);
         if fee == 0 {
             return Some(0);
         }
-        let account = l.account;
-        let a = self.accounts.get_mut(&account)?;
-        a.funds.usdt_reserved = a.funds.usdt_reserved.checked_sub(fee)?;
-        a.funds.usdt_available = a.funds.usdt_available.checked_add(fee)?;
+        self.ledger
+            .spend_reserved(l.account, Asset::Usdt, fee, fee)?;
         Some(fee)
     }
 
@@ -1090,13 +1059,13 @@ impl Engine {
     /// its order (after any replacement) and the request.
     #[must_use]
     pub fn next_queued(&self) -> Option<(Seq, AccountId, OrderId, QueuedRequest)> {
-        self.queued.first().copied()
+        self.spot.queued.first().copied()
     }
 
     /// The number of requests queued against the last sealed batch and not yet applied.
     #[must_use]
     pub fn queued_len(&self) -> usize {
-        self.queued.len()
+        self.spot.queued.len()
     }
 
     /// Applies the oldest queued request, after its batch's outcome, at journal position `at`
@@ -1104,11 +1073,12 @@ impl Engine {
     /// the position the request was made at and its final answer, or `None` if nothing is
     /// queued or the batch has no outcome yet.
     pub fn apply_queued(&mut self, at: Seq, reference: Option<Price>) -> Option<(Seq, Answer)> {
-        if self.sealed.is_some() || self.queued.is_empty() {
+        if self.spot.sealed.is_some() || self.spot.queued.is_empty() {
             return None;
         }
-        let (made, account, order, request) = self.queued.remove(0);
+        let (made, account, order, request) = self.spot.queued.remove(0);
         let target = self
+            .spot
             .live
             .get(&order)
             .filter(|l| l.account == account)
@@ -1125,7 +1095,7 @@ impl Engine {
             } => self.modify_now(order, price, lots, expected, at, reference),
         };
         if let Reply::Replaced { old, new } = reply {
-            for q in &mut self.queued {
+            for q in &mut self.spot.queued {
                 if q.2 == old {
                     q.2 = new;
                 }
@@ -1137,13 +1107,17 @@ impl Engine {
     /// The open orders of every account, sealed or not.
     #[must_use]
     pub fn open_count(&self) -> usize {
-        self.live.len()
+        self.spot.live.len()
     }
 
     /// The open orders of one account, sealed or not.
     #[must_use]
     pub fn open_count_of(&self, account: AccountId) -> usize {
-        self.live.values().filter(|l| l.account == account).count()
+        self.spot
+            .live
+            .values()
+            .filter(|l| l.account == account)
+            .count()
     }
 
     /// Whether a new order of the account would reach the engine's checks of the order itself:
@@ -1151,27 +1125,24 @@ impl Engine {
     /// applied. Otherwise [`Engine::place`] rejects it for that.
     #[must_use]
     pub fn takes_orders_from(&self, account: AccountId) -> bool {
-        self.has_account(account) && !self.draining() && !self.frozen.contains(&account)
+        self.has_account(account) && !self.draining() && !self.ledger.is_frozen(account)
     }
 
     /// Whether the account is open.
     #[must_use]
     pub fn has_account(&self, account: AccountId) -> bool {
-        self.accounts.contains_key(&account)
+        self.ledger.has_account(account)
     }
 
     /// Every open order with its account, by order id.
     pub fn live_orders(&self) -> impl Iterator<Item = &Live> {
-        self.live.values()
+        self.spot.live.values()
     }
 
     /// An account's balances; zero for an unknown account.
     #[must_use]
     pub fn funds(&self, account: AccountId) -> Funds {
-        self.accounts
-            .get(&account)
-            .map(|a| a.funds)
-            .unwrap_or_default()
+        self.ledger.funds(account)
     }
 
     /// An account's open orders, by the position they were accepted at, with the funds each
@@ -1179,12 +1150,14 @@ impl Engine {
     #[must_use]
     pub fn open_orders(&self, account: AccountId) -> Vec<OpenOrder> {
         let mut out: Vec<OpenOrder> = self
+            .spot
             .live
             .iter()
             .filter(|(_, l)| l.account == account)
             .map(|(id, l)| {
                 let mut open = l.open.clone();
                 open.queued = self
+                    .spot
                     .queued
                     .iter()
                     .filter(|(_, _, o, _)| o == id)
@@ -1199,35 +1172,35 @@ impl Engine {
 
     /// Whether a new request on this order must queue: it is sealed.
     fn waits(&self, order: OrderId) -> bool {
-        self.live.get(&order).is_some_and(|l| l.open.sealed)
+        self.spot.live.get(&order).is_some_and(|l| l.open.sealed)
     }
 
     /// Whether the last outcome's queued requests are still being applied.
     fn draining(&self) -> bool {
-        self.sealed.is_none() && !self.queued.is_empty()
+        self.spot.sealed.is_none() && !self.spot.queued.is_empty()
     }
 
     /// The settings in force.
     #[must_use]
     pub const fn config(&self) -> EngineConfig {
-        self.config
+        self.spot.config
     }
 
     /// Puts `config` in force for every later request; open orders stay as they are (record
     /// format 2, section 9: a batch opened under new market limits checks its orders against
     /// them).
     pub const fn set_config(&mut self, config: EngineConfig) {
-        self.config = config;
+        self.spot.config = config;
     }
 
     /// The rotation state (rule 11).
     #[must_use]
     pub const fn rotation(&self) -> &Rotation {
-        &self.rotation
+        &self.spot.rotation
     }
 
     fn not_live(&self, account: AccountId, order: OrderId) -> Answer {
-        match self.gone.get(&order) {
+        match self.spot.gone.get(&order) {
             Some((owner, why, batch)) if *owner == account => answer(
                 Reply::Rejected(match why {
                     Gone::Filled => Reject::AlreadyFilled,
@@ -1251,47 +1224,25 @@ impl Engine {
             return Err(reject);
         }
         let fee = match place.side {
-            Side::Buy => self.config.taker_fee,
+            Side::Buy => self.spot.config.taker_fee,
             Side::Sell => 0,
         };
-        let funds = &mut self
-            .accounts
-            .get_mut(&place.account)
-            .ok_or(Reject::UnknownAccount)?
-            .funds;
         let held = match place.side {
             Side::Buy => {
                 let c = cost(place.price, place.lots).ok_or(Reject::Funds)?;
                 let total = c.checked_add(fee).ok_or(Reject::Funds)?;
-                let left = funds
-                    .usdt_available
-                    .checked_sub(total)
-                    .ok_or(Reject::Funds)?;
-                let reserved = funds
-                    .usdt_reserved
-                    .checked_add(total)
-                    .ok_or(Reject::Funds)?;
-                funds.usdt_available = left;
-                funds.usdt_reserved = reserved;
+                self.ledger.reserve(place.account, Asset::Usdt, total)?;
                 Held::Usdt(c)
             }
             Side::Sell => {
                 let sats = sats(place.lots).ok_or(Reject::Funds)?;
-                let left = funds
-                    .btc_available
-                    .checked_sub(u128::from(sats))
-                    .ok_or(Reject::Funds)?;
-                let reserved = funds
-                    .btc_reserved
-                    .checked_add(u128::from(sats))
-                    .ok_or(Reject::Funds)?;
-                funds.btc_available = left;
-                funds.btc_reserved = reserved;
+                self.ledger
+                    .reserve(place.account, Asset::Btc, u128::from(sats))?;
                 Held::Btc(sats)
             }
         };
         let id = OrderId::new(u128::from(at.get()));
-        self.live.insert(
+        self.spot.live.insert(
             id,
             Live {
                 account: place.account,
@@ -1328,7 +1279,7 @@ impl Engine {
         at: Seq,
         reference: Option<Price>,
     ) -> Reply {
-        let Some(l) = self.live.get(&order).cloned() else {
+        let Some(l) = self.spot.live.get(&order).cloned() else {
             return Reply::Rejected(Reject::UnknownOrder);
         };
         if l.open.lots != expected {
@@ -1342,7 +1293,7 @@ impl Engine {
                 return Reply::Rejected(Reject::UnknownOrder);
             };
             self.release_lots(order, Lots::new(less));
-            if let Some(live) = self.live.get_mut(&order) {
+            if let Some(live) = self.spot.live.get_mut(&order) {
                 live.open.lots = lots;
                 live.open.held = held(live.open.side, live.open.price, lots);
             }
@@ -1350,7 +1301,7 @@ impl Engine {
         }
         let saved_funds = self.funds(l.account);
         self.release(order);
-        self.live.remove(&order);
+        self.spot.live.remove(&order);
         let place = Place {
             account: l.account,
             client_id: 0,
@@ -1361,42 +1312,43 @@ impl Engine {
         };
         match self.check_and_open(&place, at, reference, true) {
             Ok(new) => {
-                self.gone
+                self.spot
+                    .gone
                     .insert(order, (l.account, Gone::Cancelled, l.open.batch));
                 Reply::Replaced { old: order, new }
             }
             Err(reject) => {
-                if let Some(a) = self.accounts.get_mut(&l.account) {
-                    a.funds = saved_funds;
-                }
-                self.live.insert(order, l);
+                self.ledger.restore_funds(l.account, saved_funds);
+                self.spot.live.insert(order, l);
                 Reply::Rejected(reject)
             }
         }
     }
 
     fn fill(&mut self, order: OrderId, filled: Lots, price: Price) -> Option<()> {
-        let l = self.live.get(&order)?.clone();
-        let funds = &mut self.accounts.get_mut(&l.account)?.funds;
+        let l = self.spot.live.get(&order)?.clone();
+        let paid = cost(price, filled)?;
+        let btc = u128::from(sats(filled)?);
         match l.open.side {
             Side::Buy => {
                 let reserved = cost(l.open.price, filled)?;
-                let paid = cost(price, filled)?;
-                funds.usdt_reserved = funds.usdt_reserved.checked_sub(reserved)?;
-                funds.usdt_available = funds
-                    .usdt_available
-                    .checked_add(reserved.checked_sub(paid)?)?;
-                funds.btc_available = funds.btc_available.checked_add(u128::from(sats(filled)?))?;
+                self.ledger.exchange_reserved(
+                    l.account,
+                    Asset::Usdt,
+                    reserved,
+                    reserved.checked_sub(paid)?,
+                    btc,
+                )?;
             }
             Side::Sell => {
-                funds.btc_reserved = funds.btc_reserved.checked_sub(u128::from(sats(filled)?))?;
-                funds.usdt_available = funds.usdt_available.checked_add(cost(price, filled)?)?;
+                self.ledger
+                    .exchange_reserved(l.account, Asset::Btc, btc, 0, paid)?;
             }
         }
         let left = l.open.lots.get().checked_sub(filled.get())?;
         if left == 0 {
             self.remove(order, Gone::Filled);
-        } else if let Some(live) = self.live.get_mut(&order) {
+        } else if let Some(live) = self.spot.live.get_mut(&order) {
             live.open.lots = Lots::new(left);
             live.open.held = held(live.open.side, live.open.price, live.open.lots);
         }
@@ -1404,49 +1356,29 @@ impl Engine {
     }
 
     fn release(&mut self, order: OrderId) {
-        if let Some(lots) = self.live.get(&order).map(|l| l.open.lots) {
+        if let Some(lots) = self.spot.live.get(&order).map(|l| l.open.lots) {
             self.release_lots(order, lots);
         }
         self.release_fee(order);
     }
 
     fn release_lots(&mut self, order: OrderId, lots: Lots) {
-        let Some(l) = self.live.get(&order) else {
+        let Some(l) = self.spot.live.get(&order) else {
             return;
         };
         let (account, side, price) = (l.account, l.open.side, l.open.price);
-        let Some(a) = self.accounts.get_mut(&account) else {
-            return;
+        let (asset, amount) = match side {
+            Side::Buy => (Asset::Usdt, cost(price, lots)),
+            Side::Sell => (Asset::Btc, sats(lots).map(u128::from)),
         };
-        match side {
-            Side::Buy => {
-                if let Some(c) = cost(price, lots)
-                    && let (Some(reserved), Some(free)) = (
-                        a.funds.usdt_reserved.checked_sub(c),
-                        a.funds.usdt_available.checked_add(c),
-                    )
-                {
-                    a.funds.usdt_reserved = reserved;
-                    a.funds.usdt_available = free;
-                }
-            }
-            Side::Sell => {
-                if let Some(back) = sats(lots)
-                    && let (Some(reserved), Some(free)) = (
-                        a.funds.btc_reserved.checked_sub(u128::from(back)),
-                        a.funds.btc_available.checked_add(u128::from(back)),
-                    )
-                {
-                    a.funds.btc_reserved = reserved;
-                    a.funds.btc_available = free;
-                }
-            }
+        if let Some(amount) = amount {
+            self.ledger.spend_reserved(account, asset, amount, amount);
         }
     }
 
     fn remove(&mut self, order: OrderId, why: Gone) {
-        if let Some(l) = self.live.remove(&order) {
-            self.gone.insert(order, (l.account, why, l.open.batch));
+        if let Some(l) = self.spot.live.remove(&order) {
+            self.spot.gone.insert(order, (l.account, why, l.open.batch));
         }
     }
 }
