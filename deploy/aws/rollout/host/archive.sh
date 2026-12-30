@@ -1,4 +1,5 @@
-set -uo pipefail
+set -euo pipefail
+set +e
 id="${1:-}"
 days="${2:-}"
 max="${3:-}"

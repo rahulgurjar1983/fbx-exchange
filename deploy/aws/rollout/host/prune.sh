@@ -1,4 +1,5 @@
-set -uo pipefail
+set -euo pipefail
+set +e
 envfile="${FBX_HOST_ENV:-/opt/fbx/host.env}"
 day_s=86400
 keep=" "
