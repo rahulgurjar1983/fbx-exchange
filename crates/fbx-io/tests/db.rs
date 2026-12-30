@@ -4828,7 +4828,7 @@ async fn format_3_migration_allows_rollback_while_format_2_is_active() {
     let schema = fbx_io::schema_against(&admin, &previous)
         .await
         .expect("the previous release can use the upgraded schema");
-    assert_eq!(schema.database, Some(25));
+    assert_eq!(schema.database, Some(26));
     assert_eq!(schema.release, 24);
     let mut writer = writer(&db, "a", MAX_LEASE).await;
     let records: Vec<_> = format_3_lines()[..2]
@@ -4908,4 +4908,105 @@ async fn format_3_append_checks_the_floor_scope_and_tail() {
     let read = writer.records_page(0, lines.len()).await.expect("read");
     assert_eq!(read.len(), lines.len());
     assert_eq!(journal_lines(&admin).await, lines);
+}
+
+#[tokio::test]
+async fn decimal_format_3_append_requires_its_grant_floor_and_canonical_amounts() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let raw = connect(&db.writer_url).await;
+    let mut writer = writer(&db, "a", MAX_LEASE).await;
+    let lines = format_3_lines();
+    let records: Vec<_> = lines[..2]
+        .iter()
+        .map(|line| Record::parse_line(line).expect("format-2 fixture"))
+        .collect();
+    writer.append(&records).await.expect("format-2 launch");
+    let append = "SELECT public.fbx_append_format_3_decimal($1, $2)";
+    let epoch = writer.epoch();
+    let refused = raw
+        .execute(append, &[&epoch, &&lines[2..3]])
+        .await
+        .expect_err("decimal append is private");
+    assert_eq!(append_error(&refused).0, "42501");
+    admin
+        .batch_execute(&format!(
+            "GRANT EXECUTE ON FUNCTION public.fbx_append_format_3_decimal(bigint,text[]) TO {};
+             CREATE TABLE public.schema_floor (release integer PRIMARY KEY);
+             INSERT INTO public.schema_floor (release) VALUES (26)",
+            db.role,
+        ))
+        .await
+        .expect("disposable grant and old format-3 reader floor");
+    let refused = raw
+        .execute(append, &[&epoch, &&lines[2..3]])
+        .await
+        .expect_err("the old reader floor is insufficient");
+    assert_eq!(append_error(&refused).0, "FB003");
+    assert_eq!(journal_lines(&admin).await, lines[..2]);
+    admin
+        .execute("INSERT INTO public.schema_floor (release) VALUES (27)", &[])
+        .await
+        .expect("raise only the fixture reader floor");
+    let runner = prior_journal_migrations::migrations::runner();
+    let previous: Vec<_> = runner
+        .get_migrations()
+        .iter()
+        .filter(|migration| migration.version() <= 25)
+        .cloned()
+        .collect();
+    let refused = fbx_io::schema_against(&admin, &previous)
+        .await
+        .expect_err("the old format-3 reader must stop at the floor");
+    assert!(refused.contains("schema floor is V27"), "{refused}");
+
+    for (at, before, after) in [
+        (
+            3,
+            r#""index_cents":"10000000""#,
+            r#""index_cents":10000000"#,
+        ),
+        (4, r#""bid_size_sats":"10""#, r#""bid_size_sats":"010""#),
+        (
+            5,
+            r#""band_ticks":["225","375"]"#,
+            r#""band_ticks":[225,"375"]"#,
+        ),
+        (6, r#""lots":"1""#, r#""lots":"+1""#),
+        (9, r#""reference_ticks":null"#, r#""reference_ticks":300"#),
+        (
+            22,
+            r#""available":"71428""#,
+            r#""available":"340282366920938463463374607431768211456""#,
+        ),
+    ] {
+        let mut broken = lines[2..at].to_vec();
+        let bad = lines[at].replacen(before, after, 1);
+        assert_ne!(bad, lines[at]);
+        broken.push(bad);
+        let refused = raw
+            .execute(append, &[&epoch, &broken])
+            .await
+            .expect_err("a noncanonical option amount");
+        assert_eq!(append_error(&refused).0, "FB003");
+        assert_eq!(journal_lines(&admin).await, lines[..2]);
+    }
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format3.json"
+    ))
+    .expect("format-3 fixture");
+    let wide: Vec<_> = fixture["wide_amounts"]
+        .as_array()
+        .expect("wide amount rows")
+        .iter()
+        .map(|row| row["line"].as_str().expect("line").to_owned())
+        .collect();
+    let expected = [&lines[..18], &wide].concat();
+    raw.execute(append, &[&epoch, &&expected[2..]])
+        .await
+        .expect("append wide amounts through the leased writer grant");
+    assert_eq!(journal_lines(&admin).await, expected);
+    let read = writer.records_page(0, expected.len()).await.expect("read");
+    assert_eq!(raw_append_lines(&read), expected);
 }

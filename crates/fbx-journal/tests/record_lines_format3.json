@@ -13,97 +13,115 @@
       "hash": "30f89268807d2ca7ae731f9de4502e2e7caa124f6b4bfa828b2b96a03e8a6a4a"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"cutoff\":\"2027-01-08T07:30:00.000000Z\",\"expiry\":\"2027-01-08T08:00:00.000000Z\",\"index_cents\":10000000,\"phase\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_listed\",\"prev\":\"30f89268807d2ca7ae731f9de4502e2e7caa124f6b4bfa828b2b96a03e8a6a4a\",\"seq\":4,\"time\":\"2027-01-07T08:00:00.000000Z\"}",
-      "hash": "d192c906d47e87f65920c8ef34d8d86e89f9ee885477f9933d4c6d24b092bfbd"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"cutoff\":\"2027-01-08T07:30:00.000000Z\",\"expiry\":\"2027-01-08T08:00:00.000000Z\",\"index_cents\":\"10000000\",\"phase\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_listed\",\"prev\":\"30f89268807d2ca7ae731f9de4502e2e7caa124f6b4bfa828b2b96a03e8a6a4a\",\"seq\":4,\"time\":\"2027-01-07T08:00:00.000000Z\"}",
+      "hash": "a8517b94d9728901a3f2d000558b8f96d8c77346ee37c6447c9926ed1fb22983"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"slot\":\"2027-01-08T07:29:30.000000Z\",\"sources\":[{\"ask\":\"140000.001\",\"ask_size_sats\":20,\"bid\":\"139999.999\",\"bid_size_sats\":10,\"provider_time\":\"2027-01-08T07:29:29.000000Z\",\"received_time\":\"2027-01-08T07:29:29.000000Z\",\"sequence\":5,\"status\":\"quote\"},{\"status\":\"stale\"},{\"status\":\"missing\"},{\"status\":\"diverged\"}]},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_sample\",\"prev\":\"d192c906d47e87f65920c8ef34d8d86e89f9ee885477f9933d4c6d24b092bfbd\",\"seq\":5,\"time\":\"2027-01-08T07:29:30.000000Z\"}",
-      "hash": "3f4bcb9efe83a9cb6a3de6948dd42f68ed4c757e585cf0a7ea889293318df999"
+      "line": "{\"account\":null,\"body\":{\"slot\":\"2027-01-08T07:29:30.000000Z\",\"sources\":[{\"ask\":\"140000.001\",\"ask_size_sats\":\"20\",\"bid\":\"139999.999\",\"bid_size_sats\":\"10\",\"provider_time\":\"2027-01-08T07:29:29.000000Z\",\"received_time\":\"2027-01-08T07:29:29.000000Z\",\"sequence\":5,\"status\":\"quote\"},{\"status\":\"stale\"},{\"status\":\"missing\"},{\"status\":\"diverged\"}]},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_sample\",\"prev\":\"a8517b94d9728901a3f2d000558b8f96d8c77346ee37c6447c9926ed1fb22983\",\"seq\":5,\"time\":\"2027-01-08T07:29:30.000000Z\"}",
+      "hash": "53a1925816a8dca21f463da361ab2bbfb9030d44e762d21cc2b07bcab3442b38"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"band_ticks\":[225,375],\"book\":\"btc-20270108-0800-100000-c\",\"index_cents\":14000000,\"mark_ticks\":300,\"model_version\":1,\"sample\":5,\"volatility_ppm\":700000},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_mark\",\"prev\":\"3f4bcb9efe83a9cb6a3de6948dd42f68ed4c757e585cf0a7ea889293318df999\",\"seq\":6,\"time\":\"2027-01-08T07:29:30.000000Z\"}",
-      "hash": "34321112bb0f041f8e60f603c3d532d1f520b6729ba9b3bd3d27ce375a48ad91"
+      "line": "{\"account\":null,\"body\":{\"band_ticks\":[\"225\",\"375\"],\"book\":\"btc-20270108-0800-100000-c\",\"index_cents\":\"14000000\",\"mark_ticks\":\"300\",\"model_version\":1,\"sample\":5,\"volatility_ppm\":700000},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_mark\",\"prev\":\"53a1925816a8dca21f463da361ab2bbfb9030d44e762d21cc2b07bcab3442b38\",\"seq\":6,\"time\":\"2027-01-08T07:29:30.000000Z\"}",
+      "hash": "4213c15682170044ba2640552a21b088fa49807ffd0a02f0431df09c17ab73b4"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"client_id\":13,\"cover\":{\"kind\":\"btc\"},\"effect\":\"open_short\",\"limit_ticks\":300,\"lots\":1,\"mark_seq\":6,\"tif\":\"gtc\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order\",\"prev\":\"34321112bb0f041f8e60f603c3d532d1f520b6729ba9b3bd3d27ce375a48ad91\",\"seq\":7,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "cd4060dac3e5e8205ea4109b786e4935981c52a90cb6236e18d8fc352d7a6b67"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"client_id\":13,\"cover\":{\"kind\":\"btc\"},\"effect\":\"open_short\",\"limit_ticks\":\"300\",\"lots\":\"1\",\"mark_seq\":6,\"tif\":\"gtc\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order\",\"prev\":\"4213c15682170044ba2640552a21b088fa49807ffd0a02f0431df09c17ab73b4\",\"seq\":7,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "a452c067bccfe8f33af61a77f2f1c5f662bb3a877762a0ddef4c9de2e7095e1a"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"btc_sats\":100000,\"long_lots\":0,\"order\":7,\"short_lots\":0,\"usdt_micros\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_reserve\",\"prev\":\"cd4060dac3e5e8205ea4109b786e4935981c52a90cb6236e18d8fc352d7a6b67\",\"seq\":8,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "52d182e49465f8fb8ee7a4808bedff62e4de7e5d92b2681f1d046efdbb316191"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"btc_sats\":\"100000\",\"long_lots\":\"0\",\"order\":7,\"short_lots\":\"0\",\"usdt_micros\":\"0\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_reserve\",\"prev\":\"a452c067bccfe8f33af61a77f2f1c5f662bb3a877762a0ddef4c9de2e7095e1a\",\"seq\":8,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "cccc9f661965832dbd1895d52924a4ce7d5479b67b990a8ad5142ac9a0437542"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"first\":\"2027-01-08T07:29:40.000000Z\",\"last\":\"2027-01-08T07:29:40.000000Z\",\"reason\":\"restart\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_skip_range\",\"prev\":\"52d182e49465f8fb8ee7a4808bedff62e4de7e5d92b2681f1d046efdbb316191\",\"seq\":9,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "8b649622ee7bb9c6fd693c485ab983efe99473070f0e82dad329317837e61afd"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"first\":\"2027-01-08T07:29:40.000000Z\",\"last\":\"2027-01-08T07:29:40.000000Z\",\"reason\":\"restart\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_skip_range\",\"prev\":\"cccc9f661965832dbd1895d52924a4ce7d5479b67b990a8ad5142ac9a0437542\",\"seq\":9,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "315e863fe07580efd22721d116964f7c7dbeee5b89019690202f45878090c016"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"commitment\":\"97781ddb586ba698d918c5dcb7a885420f1831cbf81066a570ff91550cfe581c\",\"mark_seq\":6,\"model_version\":1,\"reference_ticks\":null,\"scheduled\":\"2027-01-08T07:29:50.000000Z\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_seal\",\"prev\":\"8b649622ee7bb9c6fd693c485ab983efe99473070f0e82dad329317837e61afd\",\"seq\":10,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "b45dfe6ebaf816a6a97b380f5d6915984cf1a0564f8882c3793af254c649fbd2"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"commitment\":\"97781ddb586ba698d918c5dcb7a885420f1831cbf81066a570ff91550cfe581c\",\"mark_seq\":6,\"model_version\":1,\"reference_ticks\":null,\"scheduled\":\"2027-01-08T07:29:50.000000Z\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_seal\",\"prev\":\"315e863fe07580efd22721d116964f7c7dbeee5b89019690202f45878090c016\",\"seq\":10,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "79fd56e234e0eca65df51944ac65fd4fdad09a6a6a2dd28253423896330563ec"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"hold\":null,\"lots\":1,\"price_ticks\":300},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_outcome\",\"prev\":\"b45dfe6ebaf816a6a97b380f5d6915984cf1a0564f8882c3793af254c649fbd2\",\"seq\":11,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "64d41b61ef0398e6279f6297e25948294aa60970af377e7121f8b99de7a71ece"
+      "line": "{\"account\":null,\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"hold\":null,\"lots\":\"1\",\"price_ticks\":\"300\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_outcome\",\"prev\":\"79fd56e234e0eca65df51944ac65fd4fdad09a6a6a2dd28253423896330563ec\",\"seq\":11,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "f1ead13ac3469582e499c64fe24a7a3981c6bf5eae459abd2ac76ffb4d2fc407"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"fee_micros\":4000,\"lots\":1,\"order\":7,\"price_ticks\":300},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_fill\",\"prev\":\"64d41b61ef0398e6279f6297e25948294aa60970af377e7121f8b99de7a71ece\",\"seq\":12,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "efaa7d504467feee64204a3f7e247b22ead68126dd548398f8251b07d85b43ec"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"fee_micros\":\"4000\",\"lots\":\"1\",\"order\":7,\"price_ticks\":\"300\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_fill\",\"prev\":\"f1ead13ac3469582e499c64fe24a7a3981c6bf5eae459abd2ac76ffb4d2fc407\",\"seq\":12,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "05883ba7dc8287c246e5e627edd31e90a8267e3ffc165f1354d88ac061575767"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"change\":{\"kind\":\"expire\"},\"order\":7,\"queued\":false,\"queued_at\":null},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order_change\",\"prev\":\"efaa7d504467feee64204a3f7e247b22ead68126dd548398f8251b07d85b43ec\",\"seq\":13,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "0c7ff60b29af4d6f173aa827fe49d5994f3a217b34bfd39bc39c0e760fd2e7b2"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"change\":{\"kind\":\"expire\"},\"order\":7,\"queued\":false,\"queued_at\":null},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order_change\",\"prev\":\"05883ba7dc8287c246e5e627edd31e90a8267e3ffc165f1354d88ac061575767\",\"seq\":13,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "d2a9742c30b7922aaf3f1f4aa88adb80219b5ad214ce719ec78ab5f6f1c35785"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"rotation\":1},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_rotation\",\"prev\":\"0c7ff60b29af4d6f173aa827fe49d5994f3a217b34bfd39bc39c0e760fd2e7b2\",\"seq\":14,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "fb9303a9e2546de14538f693fbc332db3309f3546a19aabec836771671883f35"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"batch\":10,\"book\":\"btc-20270108-0800-100000-c\",\"rotation\":1},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_rotation\",\"prev\":\"d2a9742c30b7922aaf3f1f4aa88adb80219b5ad214ce719ec78ab5f6f1c35785\",\"seq\":14,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "549110b17a6ae81c4f9fa5935781a1f281a27ba767413241245a062e54ab1cfc"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"open\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":1,\"lot\":12,\"side\":\"short\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_position\",\"prev\":\"fb9303a9e2546de14538f693fbc332db3309f3546a19aabec836771671883f35\",\"seq\":15,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "c693ece1ef99f80e8f832775a2b12a5c60d294e0de39110f09fd2e6ac545f313"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"open\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"lot\":12,\"side\":\"short\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_position\",\"prev\":\"549110b17a6ae81c4f9fa5935781a1f281a27ba767413241245a062e54ab1cfc\",\"seq\":15,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "0e146731ddbccf3ce14612634b5f85d6d6f561312c729f80489e9ec9ec8cf4d7"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"open\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":1,\"cover_book\":\"btc-20270108-0800-110000-c\",\"long_lot\":10,\"short_lot\":12},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_pledge\",\"prev\":\"c693ece1ef99f80e8f832775a2b12a5c60d294e0de39110f09fd2e6ac545f313\",\"seq\":16,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "126c95558f9cb04f76a8182f592e02ed35fda4f90ed325cabf977490dc4039a2"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"open\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"cover_book\":\"btc-20270108-0800-110000-c\",\"long_lot\":10,\"short_lot\":12},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_pledge\",\"prev\":\"0e146731ddbccf3ce14612634b5f85d6d6f561312c729f80489e9ec9ec8cf4d7\",\"seq\":16,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "0a85694c494e027e5c3e28379c86e36ebdb76da0913c8f65b6ba4559b50708c5"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"close\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":1,\"long_lot\":10,\"other_book\":\"btc-20270108-0800-110000-c\",\"short_lot\":12},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_pair\",\"prev\":\"126c95558f9cb04f76a8182f592e02ed35fda4f90ed325cabf977490dc4039a2\",\"seq\":17,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
-      "hash": "928d5aa8029aaeea03bf9798fac9a0544f73c094a66119ccb6301a25ff136aae"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"action\":\"close\",\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"long_lot\":10,\"other_book\":\"btc-20270108-0800-110000-c\",\"short_lot\":12},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_pair\",\"prev\":\"0a85694c494e027e5c3e28379c86e36ebdb76da0913c8f65b6ba4559b50708c5\",\"seq\":17,\"time\":\"2027-01-08T07:29:31.000000Z\"}",
+      "hash": "36d8b2ecbe3eb45b00a0a3e25b99572cb712a9d37ff05e04685eb5914aa57684"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"cutoff\":\"2027-01-08T07:30:00.000000Z\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_cutoff\",\"prev\":\"928d5aa8029aaeea03bf9798fac9a0544f73c094a66119ccb6301a25ff136aae\",\"seq\":18,\"time\":\"2027-01-08T07:30:00.000000Z\"}",
-      "hash": "d81ae236fea49a0f445f4292c319cf289672664706397128d890a91f246abfc8"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"cutoff\":\"2027-01-08T07:30:00.000000Z\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_cutoff\",\"prev\":\"36d8b2ecbe3eb45b00a0a3e25b99572cb712a9d37ff05e04685eb5914aa57684\",\"seq\":18,\"time\":\"2027-01-08T07:30:00.000000Z\"}",
+      "hash": "f7ec8b1d4d3509f28100161c1cfcd61357fed0a06a41d845de82ee317dba3dd3"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"earlier_failures\":[\"coverage\",\"coverage\",\"coverage\"],\"evidence\":[5],\"expiry\":\"2027-01-08T08:00:00.000000Z\",\"price_cents\":14000000,\"step\":4,\"valid_slots\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_fixing\",\"prev\":\"d81ae236fea49a0f445f4292c319cf289672664706397128d890a91f246abfc8\",\"seq\":19,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "15b01729bb05ff2c8ed6fab5bb8c01c1b2ff13c4939e43a9250b4b028dc717c0"
+      "line": "{\"account\":null,\"body\":{\"earlier_failures\":[\"coverage\",\"coverage\",\"coverage\"],\"evidence\":[5],\"expiry\":\"2027-01-08T08:00:00.000000Z\",\"price_cents\":\"14000000\",\"step\":4,\"valid_slots\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_fixing\",\"prev\":\"f7ec8b1d4d3509f28100161c1cfcd61357fed0a06a41d845de82ee317dba3dd3\",\"seq\":19,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "89511a5099ae6f39f9473a3810ee584e95e06912e8f0ce7e7e59c6064493d434"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":1,\"fixing\":19,\"payout_micros\":40000000},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_settlement\",\"prev\":\"15b01729bb05ff2c8ed6fab5bb8c01c1b2ff13c4939e43a9250b4b028dc717c0\",\"seq\":20,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "f64a68a59c6724ba6f777062cd61981cff3c77044bba4d656c3f1e8f12897d46"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"fixing\":19,\"payout_micros\":\"40000000\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_settlement\",\"prev\":\"89511a5099ae6f39f9473a3810ee584e95e06912e8f0ce7e7e59c6064493d434\",\"seq\":20,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "8b75227a7c447a2b31c20f80492380d8d63afad51b5b9c8052d837d7bf16b2af"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":1,\"lot\":12,\"payout_micros\":40000000,\"side\":\"short\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_exercise\",\"prev\":\"f64a68a59c6724ba6f777062cd61981cff3c77044bba4d656c3f1e8f12897d46\",\"seq\":21,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "c698c94a8ee24a8bd99e5be5ef44dc57c122663cc030232b79b715c6a085aef1"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"lot\":12,\"payout_micros\":\"40000000\",\"side\":\"short\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_exercise\",\"prev\":\"8b75227a7c447a2b31c20f80492380d8d63afad51b5b9c8052d837d7bf16b2af\",\"seq\":21,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "89c25642b828f5fd0e0315c0308dfd1c3043ac084dedf9f69d39c4d3a2ac48e9"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"in_kind_sats\":0,\"lot\":12,\"sats\":28572,\"usdt_micros\":40000000},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_conversion\",\"prev\":\"c698c94a8ee24a8bd99e5be5ef44dc57c122663cc030232b79b715c6a085aef1\",\"seq\":22,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "4876ba6ba4baf96fe7512c2600c27932a6a1a03ba407e132c06a8a7932fd27bb"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"in_kind_sats\":\"0\",\"lot\":12,\"sats\":\"28572\",\"usdt_micros\":\"40000000\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_conversion\",\"prev\":\"89c25642b828f5fd0e0315c0308dfd1c3043ac084dedf9f69d39c4d3a2ac48e9\",\"seq\":22,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "d9a21d591477ee05d182b7389334f02c16626ea58821cf502c9eef6be0fd7bb9"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"BTC\",\"available\":71428,\"book\":\"btc-20270108-0800-100000-c\",\"order_reserved\":0,\"position_reserved\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_balance\",\"prev\":\"4876ba6ba4baf96fe7512c2600c27932a6a1a03ba407e132c06a8a7932fd27bb\",\"seq\":23,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "1adc273aa7e87b7fbc31569a0323a90e6cb2f9836734469bc7e589d9dd566bdf"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"BTC\",\"available\":\"71428\",\"book\":\"btc-20270108-0800-100000-c\",\"order_reserved\":\"0\",\"position_reserved\":\"0\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_balance\",\"prev\":\"d9a21d591477ee05d182b7389334f02c16626ea58821cf502c9eef6be0fd7bb9\",\"seq\":23,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "78d8ca78623b87310950692d26224139dae2669ca643b5f65ba89c9f9613a2fd"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"settlement\":20},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_archived\",\"prev\":\"1adc273aa7e87b7fbc31569a0323a90e6cb2f9836734469bc7e589d9dd566bdf\",\"seq\":24,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "fc25443da02ed5423feabcd5243e49c4cc20e242477f8d1d2a4e54c4aea842a0"
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"settlement\":20},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_archived\",\"prev\":\"78d8ca78623b87310950692d26224139dae2669ca643b5f65ba89c9f9613a2fd\",\"seq\":24,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "55e7cb729837c1793511421ee592fc5d80cd553910304b891607faac9a78cd81"
     },
     {
-      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"client_id\":70,\"cover\":null,\"effect\":\"open_long\",\"limit_ticks\":300,\"lots\":1,\"mark_seq\":null,\"reason\":\"cutoff\",\"tif\":\"gtc\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order_rejected\",\"prev\":\"fc25443da02ed5423feabcd5243e49c4cc20e242477f8d1d2a4e54c4aea842a0\",\"seq\":25,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "3c9e61b10155c6f388018309c2f5e7a302fefada6d9f5d113b75f0ac4340a661"
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"client_id\":70,\"cover\":null,\"effect\":\"open_long\",\"limit_ticks\":\"300\",\"lots\":\"1\",\"mark_seq\":null,\"reason\":\"cutoff\",\"tif\":\"gtc\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_order_rejected\",\"prev\":\"55e7cb729837c1793511421ee592fc5d80cd553910304b891607faac9a78cd81\",\"seq\":25,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "9dc19406c71084f0d632822f5f39c59a1c19fea9dfbbcc97208077832483df1c"
     },
     {
-      "line": "{\"account\":null,\"body\":{\"covers_gen\":\"00000000000000000000000000000003\",\"covers_seq\":25,\"digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"format\":6},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"snapshot\",\"prev\":\"3c9e61b10155c6f388018309c2f5e7a302fefada6d9f5d113b75f0ac4340a661\",\"seq\":26,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
-      "hash": "16c3a6e293fa42548b3390b2f6a8f23171e06d064e65433ed52ccac0f4aa15a7"
+      "line": "{\"account\":null,\"body\":{\"covers_gen\":\"00000000000000000000000000000003\",\"covers_seq\":25,\"digest\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"format\":6},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"snapshot\",\"prev\":\"9dc19406c71084f0d632822f5f39c59a1c19fea9dfbbcc97208077832483df1c\",\"seq\":26,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "4c3281dfefef6d2916774c8bb7e8e583eec2be8b56a8e8565879d1a920ff16b8"
     }
   ],
-  "seal_preimage": "6662782d7365616c2d76336274632d32303237303130382d303830302d3130303030302d63000000000000000000000000000000000000000000000000000000000003000000000000000a00066489ebd27780000000010000000000000000000000000000000000"
+  "seal_preimage": "6662782d7365616c2d76336274632d32303237303130382d303830302d3130303030302d63000000000000000000000000000000000000000000000000000000000003000000000000000a00066489ebd27780000000010000000000000000000000000000000000",
+  "wide_amounts": [
+    {
+      "line": "{\"account\":null,\"body\":{\"earlier_failures\":[\"coverage\",\"coverage\",\"coverage\"],\"evidence\":[5],\"expiry\":\"2027-01-08T08:00:00.000000Z\",\"price_cents\":\"900719935474100\",\"step\":4,\"valid_slots\":0},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_fixing\",\"prev\":\"f7ec8b1d4d3509f28100161c1cfcd61357fed0a06a41d845de82ee317dba3dd3\",\"seq\":19,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "f7a2d078f9a60b04883bb58b18944d9da1aef520f668b888cfbb1cf8a659bd0f"
+    },
+    {
+      "line": "{\"account\":null,\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"fixing\":19,\"payout_micros\":\"9007199254741000\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_settlement\",\"prev\":\"f7a2d078f9a60b04883bb58b18944d9da1aef520f668b888cfbb1cf8a659bd0f\",\"seq\":20,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "2aa38622eee883a3e97b8b3ab69434e265036dbf1d8f37c1a1dc81b1648885e8"
+    },
+    {
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"btc-20270108-0800-100000-c\",\"contracts\":\"1\",\"lot\":12,\"payout_micros\":\"9007199254741000\",\"side\":\"short\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_exercise\",\"prev\":\"2aa38622eee883a3e97b8b3ab69434e265036dbf1d8f37c1a1dc81b1648885e8\",\"seq\":21,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "e64084565f96f374124b296ed1236d1446de7dd5323a79ef2d12874d83269c22"
+    },
+    {
+      "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"USDT\",\"available\":\"9007199291726000\",\"book\":\"btc-20270108-0800-100000-c\",\"order_reserved\":\"0\",\"position_reserved\":\"0\"},\"fmt\":3,\"gen\":\"00000000000000000000000000000003\",\"kind\":\"option_balance\",\"prev\":\"e64084565f96f374124b296ed1236d1446de7dd5323a79ef2d12874d83269c22\",\"seq\":22,\"time\":\"2027-01-08T08:00:00.000000Z\"}",
+      "hash": "45534d411dca1d62184b1a19cfd2feefe4845df4219ced387665fea1150297a7"
+    }
+  ]
 }

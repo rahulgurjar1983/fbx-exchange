@@ -3558,6 +3558,28 @@ async fn check_feed_reports_a_book_that_gives_no_quote() {
     assert!(stderr(&out).contains("gives no quote"), "{}", stderr(&out));
 }
 
+const UNDO_JOURNAL_MIGRATIONS_AFTER_V12: &str = "DELETE FROM public.record_kind \
+     WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked', \
+     'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
+     'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
+     'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+     DROP FUNCTION IF EXISTS public.fbx_append_format_3_decimal(bigint, text[]); \
+     DROP FUNCTION public.fbx_append_format_3(bigint, text[]); \
+     DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
+     DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
+     DROP FUNCTION IF EXISTS public.fbx_note_definition_attempt(bigint, bigint, bigint); \
+     DROP TABLE IF EXISTS public.definition_attempt; \
+     DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
+     DROP TABLE public.archive_walk; \
+     ALTER TABLE public.segment DROP COLUMN defined_at; \
+     DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
+     DROP TABLE public.custody_lease; \
+     DROP INDEX public.segment_last_idx; \
+     DROP FUNCTION public.fbx_generation_end(bigint, bigint); \
+     DROP FUNCTION public.fbx_release(bigint); \
+     DROP FUNCTION public.fbx_now(); \
+     DELETE FROM refinery_schema_history WHERE version >= 13";
+
 #[tokio::test]
 async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration() {
     let tag: u64 = rand::rng().random();
@@ -3570,28 +3592,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     assert!(out.status.success(), "{}", stderr(&out));
     let admin = connect(&admin_url).await;
     admin
-        .batch_execute(
-            "DELETE FROM public.record_kind \
-             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked', \
-             'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
-             'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
-             'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
-             DROP FUNCTION public.fbx_append_format_3(bigint, text[]); \
-             DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
-             DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
-             DROP FUNCTION IF EXISTS public.fbx_note_definition_attempt(bigint, bigint, bigint); \
-             DROP TABLE IF EXISTS public.definition_attempt; \
-             DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
-             DROP TABLE public.archive_walk; \
-             ALTER TABLE public.segment DROP COLUMN defined_at; \
-             DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
-             DROP TABLE public.custody_lease; \
-             DROP INDEX public.segment_last_idx; \
-             DROP FUNCTION public.fbx_generation_end(bigint, bigint); \
-             DROP FUNCTION public.fbx_release(bigint); \
-             DROP FUNCTION public.fbx_now(); \
-             DELETE FROM refinery_schema_history WHERE version >= 13",
-        )
+        .batch_execute(UNDO_JOURNAL_MIGRATIONS_AFTER_V12)
         .await
         .expect("the newest migrations undone, as on a shard installed before them");
     let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
@@ -3646,6 +3647,18 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         row_loop
             .contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
         "the second install brought back the newest migration's rails rule"
+    );
+    let decimal_append: bool = admin
+        .query_one(
+            "SELECT to_regprocedure('public.fbx_append_format_3_decimal(bigint,text[])') IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        decimal_append,
+        "the second install restored decimal option append"
     );
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;

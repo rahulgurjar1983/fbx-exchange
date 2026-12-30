@@ -2,7 +2,8 @@
 
 use fbx_core::Rotation;
 use fbx_journal::{
-    Checkpoint, Generation, Position, Record, SealedState, Segment, Stop, UtcMicros, walk,
+    Checkpoint, Generation, MAX_JSON_INT, Position, Record, SealedState, Segment, Stop, UtcMicros,
+    walk,
 };
 use serde_json::Value;
 
@@ -34,6 +35,76 @@ fn format_3_lines_round_trip_through_the_active_chain() {
     assert_eq!(walked.stop, Stop::End);
     assert_eq!(walked.records, records);
     assert_eq!(walked.snapshot, Some(6));
+}
+
+#[test]
+fn format_3_amounts_cross_the_old_json_integer_boundary() {
+    let fixture = vectors();
+    let rows = fixture["wide_amounts"]
+        .as_array()
+        .expect("wide amount rows");
+    for row in rows {
+        let line = row["line"].as_str().expect("line");
+        let record = Record::parse_line(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        assert_eq!(record.to_line().expect("encoded line"), line);
+        assert_eq!(record.hash().expect("record hash").to_string(), row["hash"]);
+    }
+
+    let body = |at: usize| -> Value {
+        let line: Value =
+            serde_json::from_str(rows[at]["line"].as_str().expect("line")).expect("JSON line");
+        line["body"].clone()
+    };
+    let fixing = MAX_JSON_INT / 10 + 1 + 10_000_000;
+    let payout = 10 * (fixing - 10_000_000);
+    assert!(payout > MAX_JSON_INT && payout - 10 <= MAX_JSON_INT);
+    assert_eq!(body(0)["price_cents"], fixing.to_string());
+    assert_eq!(body(1)["payout_micros"], payout.to_string());
+    assert_eq!(body(2)["payout_micros"], payout.to_string());
+    assert_eq!(body(3)["available"], "9007199291726000");
+}
+
+#[test]
+fn option_amounts_require_canonical_unsigned_decimal_strings() {
+    let fixture = vectors();
+    let line = fixture["wide_amounts"][3]["line"]
+        .as_str()
+        .expect("balance");
+    let original = r#""9007199291726000""#;
+    let wide = line.replacen(original, &format!("\"{}\"", 1_u128 << 96), 1);
+    let record = Record::parse_line(&wide).expect("a balance above u64");
+    assert_eq!(record.to_line().expect("encode wide balance"), wide);
+    for bad in [
+        "0",
+        "null",
+        r#""""#,
+        r#""01""#,
+        r#""-0""#,
+        r#""+1""#,
+        r#""1.0""#,
+        r#""1e2""#,
+        r#""1 ""#,
+        r#""340282366920938463463374607431768211456""#,
+    ] {
+        Record::parse_line(&line.replacen(original, bad, 1)).expect_err(bad);
+    }
+}
+
+#[test]
+fn nested_option_order_changes_carry_decimal_amounts() {
+    let fixture = vectors();
+    let line = fixture["lines"][12]["line"].as_str().expect("order change");
+    for change in [
+        r#"{"kind":"reduce","lots":"1"}"#,
+        r#"{"kind":"replace","limit_ticks":"18446744073709551616","lots":"1","mark_seq":6}"#,
+    ] {
+        let amended = line.replacen(r#"{"kind":"expire"}"#, change, 1);
+        assert_ne!(amended, line);
+        let record = Record::parse_line(&amended).expect("a change with decimal amounts");
+        assert_eq!(record.to_line().expect("encoded order change"), amended);
+        let numeric_lots = amended.replacen(r#""lots":"1""#, r#""lots":1"#, 1);
+        Record::parse_line(&numeric_lots).expect_err("numeric lots in a nested change");
+    }
 }
 
 #[test]

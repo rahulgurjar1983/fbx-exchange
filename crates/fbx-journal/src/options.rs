@@ -146,6 +146,78 @@ mod utc {
     }
 }
 
+mod amount {
+    use super::{Deserialize, Deserializer, Serialize, Serializer, Value, de, fmt};
+    use crate::kinds::decimal;
+
+    struct Decimal(u128);
+
+    impl Serialize for Decimal {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_str(&self.0)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Decimal {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            decimal(&Value::String(String::deserialize(deserializer)?))
+                .map(Self)
+                .map_err(de::Error::custom)
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &impl fmt::Display,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<u128, D::Error> {
+        Decimal::deserialize(deserializer).map(|value| value.0)
+    }
+
+    pub(super) mod optional {
+        use super::{Decimal, Deserialize, Deserializer, Serialize, Serializer};
+
+        #[expect(
+            clippy::ref_option,
+            reason = "Serde's field serializer takes the field by reference"
+        )]
+        pub(in crate::options) fn serialize<S: Serializer>(
+            value: &Option<u128>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            value.map(Decimal).serialize(serializer)
+        }
+
+        pub(in crate::options) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<u128>, D::Error> {
+            Option::<Decimal>::deserialize(deserializer).map(|value| value.map(|amount| amount.0))
+        }
+    }
+
+    pub(super) mod band {
+        use super::{Decimal, Deserialize, Deserializer, Serialize, Serializer};
+
+        pub(in crate::options) fn serialize<S: Serializer>(
+            value: &[u128; 2],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            value.map(Decimal).serialize(serializer)
+        }
+
+        pub(in crate::options) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<[u128; 2], D::Error> {
+            <[Decimal; 2]>::deserialize(deserializer).map(|value| value.map(|amount| amount.0))
+        }
+    }
+}
+
 /// An observation or a typed gap. The four positions are Coinbase, OKX, Kraken and Bitstamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status", deny_unknown_fields)]
@@ -157,9 +229,11 @@ pub enum OptionSource {
         /// Best ask as an exact decimal in USDT per BTC.
         ask: String,
         /// Bid size in satoshis.
-        bid_size_sats: u64,
+        #[serde(with = "amount")]
+        bid_size_sats: u128,
         /// Ask size in satoshis.
-        ask_size_sats: u64,
+        #[serde(with = "amount")]
+        ask_size_sats: u128,
         /// Time on the source.
         #[serde(with = "utc")]
         provider_time: UtcMicros,
@@ -205,14 +279,17 @@ pub enum OptionOrderChange {
     /// Lower its remaining size.
     Reduce {
         /// The new number of contracts.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
     },
     /// Replace its price and size.
     Replace {
         /// The new number of contracts.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
         /// The new premium in ticks.
-        limit_ticks: u64,
+        #[serde(with = "amount")]
+        limit_ticks: u128,
         /// The observation used to admit the replacement.
         mark_seq: u64,
     },
@@ -365,7 +442,8 @@ pub enum OptionEvent {
         /// Phase on the shared seal grid.
         phase: u8,
         /// The listing index in cents per BTC.
-        index_cents: u64,
+        #[serde(with = "amount")]
+        index_cents: u128,
     },
     /// Close admission for a series.
     #[serde(rename = "option_cutoff")]
@@ -403,13 +481,16 @@ pub enum OptionEvent {
         /// The model version.
         model_version: u32,
         /// The dual index in cents per BTC.
-        index_cents: u64,
+        #[serde(with = "amount")]
+        index_cents: u128,
         /// The volatility input in parts per million.
         volatility_ppm: u32,
         /// The rounded premium in ticks.
-        mark_ticks: u64,
+        #[serde(with = "amount")]
+        mark_ticks: u128,
         /// The low and high auction band limits in ticks.
-        band_ticks: [u64; 2],
+        #[serde(with = "amount::band")]
+        band_ticks: [u128; 2],
     },
     /// Consecutive missed slots of one cause.
     #[serde(rename = "option_skip_range")]
@@ -437,9 +518,11 @@ pub enum OptionEvent {
         /// Cover named by an opening short.
         cover: Option<OptionCover>,
         /// Number of contracts.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
         /// Limit premium ticks.
-        limit_ticks: u64,
+        #[serde(with = "amount")]
+        limit_ticks: u128,
         /// Order lifetime.
         tif: OptionTimeInForce,
         /// Reference evidence sequence number.
@@ -457,9 +540,11 @@ pub enum OptionEvent {
         /// The attempted cover.
         cover: Option<OptionCover>,
         /// The requested number of contracts.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
         /// The requested limit premium ticks.
-        limit_ticks: u64,
+        #[serde(with = "amount")]
+        limit_ticks: u128,
         /// The requested order lifetime.
         tif: OptionTimeInForce,
         /// The mark used to check admission when one was available.
@@ -489,13 +574,17 @@ pub enum OptionEvent {
         /// Accepted order's sequence number.
         order: u64,
         /// Long contracts locked.
-        long_lots: u64,
+        #[serde(with = "amount")]
+        long_lots: u128,
         /// Short contracts locked.
-        short_lots: u64,
+        #[serde(with = "amount")]
+        short_lots: u128,
         /// Satoshis reserved.
-        btc_sats: u64,
+        #[serde(with = "amount")]
+        btc_sats: u128,
         /// Micro-USDT reserved.
-        usdt_micros: u64,
+        #[serde(with = "amount")]
+        usdt_micros: u128,
     },
     /// Seal the orders of one series.
     #[serde(rename = "option_seal")]
@@ -510,7 +599,8 @@ pub enum OptionEvent {
         /// Sequence of frozen reference evidence.
         mark_seq: Option<u64>,
         /// Frozen rounded reference premium.
-        reference_ticks: Option<u64>,
+        #[serde(with = "amount::optional")]
+        reference_ticks: Option<u128>,
         /// Lowercase hex commitment to the sealed book.
         commitment: String,
     },
@@ -522,9 +612,11 @@ pub enum OptionEvent {
         /// Seal sequence number.
         batch: u64,
         /// Single price if cleared.
-        price_ticks: Option<u64>,
+        #[serde(with = "amount::optional")]
+        price_ticks: Option<u128>,
         /// Number of contracts cleared.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
         /// The reason for a hold, or null after a clear or no trade.
         hold: Option<OptionHold>,
     },
@@ -538,11 +630,14 @@ pub enum OptionEvent {
         /// Filled order sequence number.
         order: u64,
         /// Number of contracts filled.
-        lots: u64,
+        #[serde(with = "amount")]
+        lots: u128,
         /// Premium per contract.
-        price_ticks: u64,
+        #[serde(with = "amount")]
+        price_ticks: u128,
         /// Fee paid in micro-USDT.
-        fee_micros: u64,
+        #[serde(with = "amount")]
+        fee_micros: u128,
     },
     /// Update an account's tie rotation in a series.
     #[serde(rename = "option_rotation")]
@@ -564,7 +659,8 @@ pub enum OptionEvent {
         /// Long or short.
         side: OptionSide,
         /// Number of contracts changed.
-        contracts: u64,
+        #[serde(with = "amount")]
+        contracts: u128,
         /// Direction of the change.
         action: OptionLotAction,
     },
@@ -580,7 +676,8 @@ pub enum OptionEvent {
         /// The short lot's sequence number.
         short_lot: u64,
         /// Number of pledged contracts.
-        contracts: u64,
+        #[serde(with = "amount")]
+        contracts: u128,
         /// Direction of the change.
         action: OptionLotAction,
     },
@@ -596,7 +693,8 @@ pub enum OptionEvent {
         /// Short lot's sequence number.
         short_lot: u64,
         /// Number of paired contracts.
-        contracts: u64,
+        #[serde(with = "amount")]
+        contracts: u128,
         /// Direction of the change.
         action: OptionLotAction,
     },
@@ -608,11 +706,14 @@ pub enum OptionEvent {
         /// Balance asset.
         asset: OptionAsset,
         /// Available units of the asset.
-        available: u64,
+        #[serde(with = "amount")]
+        available: u128,
         /// Units reserved in orders for this series.
-        order_reserved: u64,
+        #[serde(with = "amount")]
+        order_reserved: u128,
         /// Units reserved in positions for this series.
-        position_reserved: u64,
+        #[serde(with = "amount")]
+        position_reserved: u128,
     },
     /// Fix a price for all the series of an expiry.
     #[serde(rename = "option_fixing")]
@@ -621,7 +722,8 @@ pub enum OptionEvent {
         #[serde(with = "utc")]
         expiry: UtcMicros,
         /// Fix in cents per BTC.
-        price_cents: u64,
+        #[serde(with = "amount")]
+        price_cents: u128,
         /// Successful ladder step.
         step: u8,
         /// Ordered evidence record numbers.
@@ -639,9 +741,11 @@ pub enum OptionEvent {
         /// Fixing record number.
         fixing: u64,
         /// Micro-USDT per contract.
-        payout_micros: u64,
+        #[serde(with = "amount")]
+        payout_micros: u128,
         /// Total contracts on each side.
-        contracts: u64,
+        #[serde(with = "amount")]
+        contracts: u128,
     },
     /// An exercise, assignment or worthless expiration.
     #[serde(rename = "option_exercise")]
@@ -653,9 +757,11 @@ pub enum OptionEvent {
         /// Long exercise or short assignment.
         side: OptionSide,
         /// Contracts closed.
-        contracts: u64,
+        #[serde(with = "amount")]
+        contracts: u128,
         /// Total value in micro-USDT.
-        payout_micros: u64,
+        #[serde(with = "amount")]
+        payout_micros: u128,
     },
     /// A BTC cover transfer and its cash and in-kind legs.
     #[serde(rename = "option_conversion")]
@@ -665,11 +771,14 @@ pub enum OptionEvent {
         /// Covered short lot's sequence number.
         lot: u64,
         /// Satoshis transferred to the house.
-        sats: u64,
+        #[serde(with = "amount")]
+        sats: u128,
         /// Micro-USDT paid by the house.
-        usdt_micros: u64,
+        #[serde(with = "amount")]
+        usdt_micros: u128,
         /// Satoshis paid to the long.
-        in_kind_sats: u64,
+        #[serde(with = "amount")]
+        in_kind_sats: u128,
     },
 }
 
