@@ -1511,11 +1511,11 @@ def site_on_other_pages(run):
                 b.fail(f"shared header: {path} at {size['width']} px has different header, wordmark or pill positions: {boxes} vs {reference}")
             use_inline = size == DESKTOP
             if use_inline:
-                nav = header.get_by_role("navigation", name="Site", exact=True)
+                nav = page.get_by_role("navigation", name="Site", exact=True)
             else:
                 site_nav_keyboard(page)
-                header.locator("details.sitemenu summary").click()
-                nav = header.get_by_role("navigation", name="Site menu", exact=True)
+                page.locator("details.sitemenu summary").click()
+                nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav).to_be_visible()
             links = nav.get_by_role("link")
             seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
