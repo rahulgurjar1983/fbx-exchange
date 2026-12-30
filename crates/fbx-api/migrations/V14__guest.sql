@@ -13,7 +13,7 @@ CREATE INDEX guest_sweep ON public.guest_account (activity_at, account)
 CREATE TABLE public.guest_quota (
     kind text NOT NULL,
     subject text NOT NULL,
-    window_start timestamp NOT NULL,
+    window_start timestamptz NOT NULL,
     n integer NOT NULL CHECK (n > 0),
     PRIMARY KEY (kind, subject, window_start)
 );

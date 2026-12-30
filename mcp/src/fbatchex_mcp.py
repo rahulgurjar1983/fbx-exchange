@@ -203,9 +203,9 @@ def main():
     async def create_guest() -> CallToolResult:
         async with exchange.signed_calls:
             result = await exchange.call("POST", "/v1/guest")
-            if result.isError:
+            if result.is_error:
                 return result
-            credentials = result.structuredContent or {}
+            credentials = result.structured_content or {}
             key, secret = credentials.get("id"), credentials.get("secret")
             if not isinstance(key, str) or not HEX_ID.fullmatch(key) or not isinstance(secret, str) or not HEX_SECRET.fullmatch(secret):
                 return tool_result({"code": "invalid_response", "message": "The exchange returned an invalid guest credential."}, error=True)

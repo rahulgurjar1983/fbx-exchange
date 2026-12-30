@@ -77,9 +77,10 @@ impl Keys {
         let mut db = self.store().lock().await;
         let tx = db.transaction().await?;
         tx.execute(
-            "DELETE FROM guest_quota WHERE window_start < date_trunc('day', now() AT TIME ZONE 'UTC')",
+            "DELETE FROM guest_quota WHERE window_start < date_trunc('day', now(), 'UTC')",
             &[],
-        ).await?;
+        )
+        .await?;
         let unit = address_unit(client).to_string();
         let wide = wide_unit(client).map(|ip| ip.to_string());
         let mut limits = vec![
@@ -107,7 +108,7 @@ impl Keys {
             let taken = tx
                 .execute(
                     "INSERT INTO guest_quota (kind, subject, window_start, n) \
-                 VALUES ($1, $2, date_trunc($3, now() AT TIME ZONE 'UTC'), 1) \
+                 VALUES ($1, $2, date_trunc($3, now(), 'UTC'), 1) \
                  ON CONFLICT (kind, subject, window_start) DO UPDATE SET n = guest_quota.n + 1 \
                  WHERE guest_quota.n < $4",
                     &[&kind, &subject, &window, &ceiling],
@@ -624,7 +625,7 @@ pub(super) async fn sweep(st: Arc<AppState>) {
                 for account in accounts {
                     let _guard = st.guest_lock(account).lock().await;
                     if let Err(error) = expire(&st, account).await {
-                        tracing::warn!(code = error.code, "guest expiry will retry");
+                        eprintln!("fbx-exchange: guest expiry will retry: {}", error.code);
                     }
                 }
             }
