@@ -1540,6 +1540,7 @@ PASSWORD_DONE = "your password is changed; your other signed-in sessions are sig
 SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
 SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
 MARKETS = re.compile(r".*/v1/markets$")
+PUBLIC_BOARD = re.compile(r".*/v1/leaderboard(\?[^/]*)?$")
 KEYS = re.compile(r".*/v1/keys$")
 SESSION_READ = re.compile(r".*/v1/session$")
 
@@ -1615,7 +1616,7 @@ def password_change(run):
     step = second_factor(other, secret, step)
     other_sent, other_reads = {}, []
     other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
-    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url and not MARKETS.match(r.url) else None)
+    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url and not MARKETS.match(r.url) and not PUBLIC_BOARD.match(r.url) else None)
     show(page, "Account")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
