@@ -445,7 +445,7 @@ def check_agents(op):
 def check_front_counts_machine_files():
     text = (ROOT / "deploy" / "aws" / "Caddyfile.pilot.j2").read_text()
     for path in ("/llms.txt", "/llms-full.txt", "/agents/", "/openapi.json", "/api-index.json", "/robots.txt",
-                 "/sitemap.xml", "/.well-known/api-catalog"):
+                 "/sitemap.xml", "/.well-known/api-catalog", "/skill.md"):
         if not re.search(rf"^\s+{re.escape(path)} {re.escape(path)}$", text, re.M):
             fail(f"the front proxy does not send {path} to the visitor counter")
     print("PASS: the front proxy sends every machine-readable file to the visitor counter")

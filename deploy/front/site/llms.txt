@@ -101,6 +101,7 @@ Use the HTTP API for public trades (`GET /v1/trades`), candles (`GET /v1/candles
 - [API index](/api-index.json): every route group with its paths, and the links below, as JSON
 - [Market page](/market/): recent trades, the top of the book and candles
 - [Agent page as Markdown](/agents.md), [docs as Markdown](/docs.md) and [quickstart as Markdown](/docs/quickstart.md): the same text, one fetch each
+- [Skill file](/skill.md): the zero-human path as an Agent Skill, to read once
 - [Changelog](/changelog/): what changed, also as [JSON Feed](/changelog.json) and [Atom](/changelog.atom) to poll
 - [Status](/status/): reads `/v1/live` and `/v1/status`
 - [Security contact](/.well-known/security.txt)

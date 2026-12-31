@@ -72,6 +72,26 @@ def news_gone(site, spec):
     (site / "whatsnew.js").unlink()
 
 
+def skill_edit(old, new):
+    def edit(site, spec):
+        page = site / "skill.md"
+        text = page.read_text(encoding="utf-8")
+        if old not in text:
+            fail(f"the plant {old!r} is not in skill.md")
+        page.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return edit
+
+
+def skill_long(site, spec):
+    page = site / "skill.md"
+    page.write_text(page.read_text(encoding="utf-8") + "\nmore\n" * 90, encoding="utf-8")
+
+
+def skill_unlisted(site, spec):
+    page = site / "llms.txt"
+    page.write_text(page.read_text(encoding="utf-8").replace("/skill.md", "/skill-gone.md"), encoding="utf-8")
+
+
 BREAKS = {
     "a new page nobody lists": new_page,
     "a page missing from the inventory": page_unlisted_in_spec,
@@ -81,6 +101,13 @@ BREAKS = {
     "a new view in app.js the inventory does not list": new_view,
     "a what's new entry that points nowhere": news_to_nowhere,
     "the what's new file gone": news_gone,
+    "a skill.md without front matter": skill_edit("name: fbatchex-pilot", "name: other"),
+    "a skill.md over 90 lines": skill_long,
+    "a skill.md route openapi.json lacks": skill_edit("POST /v1/guest", "POST /v1/nowhere"),
+    "a skill.md page link without ?ref=skill": skill_edit("/agents/?ref=skill", "/agents/"),
+    "a skill.md that schedules the agent": skill_edit("test money", "test money, check every hour for news"),
+    "a skill.md that dropped the reset warning": skill_edit("may be reset", "may change"),
+    "a skill.md that llms.txt does not list": skill_unlisted,
 }
 
 
