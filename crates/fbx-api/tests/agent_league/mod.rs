@@ -56,8 +56,8 @@ async fn agent_league_waits_for_the_clear_ranks_one_guest_per_network_and_allows
             let (status, feed) = s.call_unsigned("GET", "/v1/agents/notes").await;
             assert_eq!((status, &feed["notes"]), (200, &json!([])));
         }
-        let seal = to_the_next_minute_seal(&clock, &feed);
-        until_outcomes(&admin, "the agent cross clears", before + 1, seal).await;
+        let next_seal = to_the_next_minute_seal(&clock, &feed);
+        until_outcomes(&admin, "the agent cross clears", before + 1, next_seal).await;
         archived_to_the_head(&s, &clock).await;
     }
 

@@ -164,7 +164,8 @@ async fn start(p: Parts, journal: &Client) -> Server {
         "large journal: inserted and analyzed {inserted} rows in {:?}",
         started.elapsed()
     );
-    seed_agent_note(&identity, journal).await;
+    let notes = connect(&p.identity_admin).await;
+    seed_agent_note(&notes, journal).await;
     drop(PLANS.take());
     app.set_read_watermark_for_test(Position::new(
         G1,
