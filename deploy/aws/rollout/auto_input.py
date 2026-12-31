@@ -73,6 +73,9 @@ INVITES_OFF = re.compile(r"invites_enforced\s*[:=]\s*['\"]?false\b|invites_enfor
 INVITE_SETTINGS = {"host": "FBX_INVITES_DIR", "exch": "FBX_REGISTRATION_INVITES"}
 FORMAT_PATHS = ("crates/fbx-journal/src", "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src/lib.rs")
 FORMAT_LINE = r"^pub(\(crate\))? const \w*(FORMAT|RULE_VERSION)\w*\b"
+WRITER_FILE = "crates/fbx-server/src/writer.rs"
+FORMAT_TOKEN = r"\w*(FORMAT|RULE_VERSION)\w*"
+CONST_NAME = re.compile(r"\bconst (\w+)")
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
 REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
 
@@ -515,6 +518,26 @@ def format_lines(rev):
     return sorted(re.sub(r":\d+:", ":", ln.split(":", 1)[1], count=1) for ln in r.stdout.splitlines())
 
 
+def writer_format_lines(rev):
+    r = git("grep", "-n", "-E", FORMAT_TOKEN, rev, "--", WRITER_FILE)
+    if r.returncode not in (0, 1):
+        fail(f"git grep at {rev} failed: {r.stderr.strip()}")
+    return sorted(re.sub(r":\d+:", ":", ln.split(":", 1)[1], count=1) for ln in r.stdout.splitlines())
+
+
+def added_only(old, new, frm, to):
+    if Counter(old) - Counter(new):
+        return False
+    added = list((Counter(new) - Counter(old)).elements())
+    if not added or any(ln.startswith(f"{WRITER_FILE}:") for ln in added):
+        return False
+    known = {m.group(1) for ln in old for m in [CONST_NAME.search(ln)] if m}
+    names = [m.group(1) if m else None for m in map(CONST_NAME.search, added)]
+    if None in names or known & set(names) or len(set(names)) != len(names):
+        return False
+    return writer_format_lines(frm) == writer_format_lines(to)
+
+
 def snapshot_value(rev, service):
     text = show(rev, "deploy/compose.backup.yaml" if service == "postgres" else "deploy/compose.yaml") or ""
     pattern = r"^ *DEBIAN_SNAPSHOT: *\"?([^\" ]*)\"?" if service == "postgres" else r"^x-debian-snapshot:.*\"([^\"]*)\""
@@ -562,9 +585,13 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     stops = []
     settings_before, settings_after = standing(frm, to, stops)
     old, new = format_lines(frm), format_lines(to)
+    added_note = None
     if old != new:
         moved = sorted(set(old) ^ set(new))
-        stops.append(("record-format", f"a record format or rule version declaration changed: {', '.join(moved[:4])}"))
+        if added_only(old, new, frm, to):
+            added_note = ("record-format-added", f"the code learns a format or rule version it does not yet use; added: {', '.join(moved[:4])}")
+        else:
+            stops.append(("record-format", f"a record format or rule version declaration changed: {', '.join(moved[:4])}"))
     if changed(frm, to, *TERMS_PATHS):
         stops.append(("launch-terms", f"{', '.join(changed(frm, to, *TERMS_PATHS))} changed"))
     migrations = migrations_change(frm, to, stops)
@@ -627,6 +654,8 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     net = net_image(ROOT, to)
     if net and net != net_image(ROOT, frm):
         notes.append(("net-image", "the pinned net image changes; replacing net also restarts the exchange and front that share its network"))
+    if added_note:
+        notes.append(added_note)
     if settings_before["sign_up"] != settings_after["sign_up"]:
         notes.append(("sign-up", f"{SETTINGS} changes sign_up from {settings_before['sign_up']} to {settings_after['sign_up']}"))
     r = git("diff", "--name-status", "--no-renames", frm, to)
