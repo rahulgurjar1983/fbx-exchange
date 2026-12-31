@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -16,9 +16,9 @@ archive_prefix=host-backups
 
 known_command() {
   case "$#:${1-}" in
-    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:backup-list | 1:funnel | 1:errors | 1:visitors) ;;
+    1:who | 1:pause-sign-up | 1:resume-sign-up | 1:health | 1:backup-list | 1:funnel | 1:agents | 1:errors | 1:visitors) ;;
     2:stop | 2:start | 2:operator | 2:clear-link | 2:restore-link) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
-    2:funnel | 2:errors | 2:visitors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
+    2:funnel | 2:agents | 2:errors | 2:visitors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
     2:visitor-day) [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$2" +%s >/dev/null 2>&1 ;;
     *) return 1 ;;
   esac
@@ -363,6 +363,113 @@ for i in range(6):
 ' "$work" "$hours"
 }
 
+agents() {
+  local hours="$1" now end start
+  local -a options=()
+  [ -f "$deploy/pilot-visitors.py" ] || fail "$deploy/pilot-visitors.py is missing"
+  now="$(date +%s)"
+  end=$(((now / 3600 + 1) * 3600))
+  start=$((end - hours * 3600))
+  [ -z "${FBX_VISITOR_DATABASE:-}" ] || options=(--database "$FBX_VISITOR_DATABASE")
+  read_only identity "SELECT encode(g.account, 'hex'), g.state, EXISTS (SELECT 1 FROM api_key k WHERE k.account = g.account), coalesce(g.upgrade_identity, ''), a.identity FROM guest_account g JOIN account a ON a.account = g.account" > "$work/guests"
+  read_only identity "SELECT encode(account, 'hex') FROM leaderboard_profile WHERE operator" > "$work/operators"
+  read_only identity "SELECT identity, network::text FROM competition_network" > "$work/networks"
+  read_only kratos "SELECT DISTINCT identity_id FROM identity_verifiable_addresses WHERE value ~ '$smoke_address'" > "$work/smoke"
+  read_only journal "SELECT kind, line::jsonb ->> 'account', to_char(((line::jsonb ->> 'time')::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), count(*) FROM journal WHERE kind IN ('account_opened', 'order_accepted', 'fill') AND (line::jsonb ->> 'time')::timestamptz >= now() - interval '$hours hours' GROUP BY 1, 2, 3" > "$work/agents-journal"
+  docker logs --since "${hours}h" --timestamps "$exchange" > "$work/exchange" 2>&1
+  python3 -I "$deploy/pilot-visitors.py" machine "$start" "$end" "${options[@]}" > "$work/machine"
+  python3 -I -c '
+import collections, ipaddress, json, re, sys
+work, hours, ours_file = sys.argv[1:4]
+def rows(name, parts):
+    with open(f"{work}/{name}") as f:
+        return [line.rstrip("\n").split("|", parts - 1) for line in f if line.strip()]
+nets = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "::1/128")]
+try:
+    with open(ours_file) as f:
+        nets += [ipaddress.ip_network(line.strip()) for line in f if line.strip() and not line.startswith("#")]
+except FileNotFoundError:
+    pass
+def ours_net(text):
+    x = ipaddress.ip_network(text, strict=False)
+    return any(x.version == n.version and x.subnet_of(n) for n in nets)
+guests = {a: (state, key == "t", up, identity) for a, state, key, up, identity in rows("guests", 5)}
+operators = {r[0] for r in rows("operators", 1)}
+smoke = {r[0] for r in rows("smoke", 1)}
+seen = collections.defaultdict(list)
+for identity, network in rows("networks", 2):
+    seen[identity].append(network)
+opened, days, orders, fills = {}, collections.defaultdict(set), set(), set()
+for kind, account, day, n in rows("agents-journal", 4):
+    if account not in guests:
+        continue
+    days[account].add(day)
+    if kind == "account_opened":
+        opened[account] = min(day, opened.get(account, day))
+    elif kind == "order_accepted":
+        orders.add(account)
+    elif kind == "fill":
+        fills.add(account)
+def is_ours(account):
+    state, key, up, identity = guests[account]
+    nets_seen = seen.get(identity, [])
+    return account in operators or up in smoke and up != "" or (bool(nets_seen) and all(ours_net(x) for x in nets_seen))
+table = {"outside": collections.defaultdict(lambda: [0] * 6), "ours": collections.defaultdict(lambda: [0] * 6)}
+for account, day in opened.items():
+    state, key, up, identity = guests[account]
+    row = table["ours" if is_ours(account) else "outside"][day]
+    flags = [key, not key, account in orders, account in fills, len(days[account]) >= 2, state == "upgraded"]
+    for i, flag in enumerate(flags):
+        row[i] += bool(flag)
+print(f"Agent funnel, last {hours} h (UTC), by the UTC day the guest was created")
+print("ours = an operator-marked account, an account upgraded with a release-smoke address, or one whose every network is private, loopback or listed in the ours-networks file; outside = all others")
+print("API = the guest holds an API key; browser = it holds none (guests made by POST /v1/guest/browser)")
+for group in ("outside", "ours"):
+    print()
+    print(f"{group}:")
+    print("{:<12} {:>5} {:>8} {:>8} {:>7} {:>7} {:>9}".format("day", "API", "browser", "ordered", "filled", "2+ days", "upgraded"))
+    for day in sorted(table[group]):
+        print("{:<12} {:>5} {:>8} {:>8} {:>7} {:>7} {:>9}".format(day, *table[group][day]))
+    print("{:<12} {:>5} {:>8} {:>8} {:>7} {:>7} {:>9}".format("total", *[sum(r[i] for r in table[group].values()) for i in range(6)]))
+print()
+print("refused guest creations by day, route kind, status and code (the exchange log keeps no address: ours versus outside not recorded):")
+refused = collections.Counter()
+for line in open(f"{work}/exchange", errors="replace"):
+    stamp, _, text = line.partition(" ")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}T", stamp):
+        continue
+    try:
+        j = json.loads(text)
+    except ValueError:
+        continue
+    if not isinstance(j, dict) or j.get("kind") != "answer" or j.get("method") != "POST" or j.get("route") not in ("/v1/guest", "/v1/guest/browser"):
+        continue
+    status, code = j.get("status"), j.get("code")
+    if isinstance(status, int) and status >= 400:
+        refused[(stamp[:10], "API" if j["route"] == "/v1/guest" else "browser", status, code if isinstance(code, str) and code else "-")] += 1
+for (day, kind, status, code), n in sorted(refused.items()):
+    print(f"  {day} {kind} {status} {code} {n}")
+if not refused:
+    print("  none")
+print()
+print("machine-readable files fetched by outside clients, by day, file and client family (visitor counter, counted from the day it learned these files):")
+fetched, excluded = [], 0
+for day, path, family, n in rows("machine", 4):
+    if family == "(ours)":
+        excluded += int(n)
+    else:
+        fetched.append((day, path, family, int(n)))
+for day, path, family, n in sorted(fetched):
+    print(f"  {day} {path} {family} {n}")
+if not fetched:
+    print("  none")
+print(f"  ours excluded {excluded}")
+print()
+print("distinct API keys used per day by client family: not recorded (the exchange keeps no last-use day per key and no user agent)")
+print("guest creations by client family: not recorded (the answer line keeps no user agent)")
+' "$work" "$hours" "${FBX_OURS_NETWORKS:-/opt/fbx/ours-networks}"
+}
+
 visitors() {
   local hours="$1" day="${2-}" start end now
   local -a options=()
@@ -564,6 +671,7 @@ here_on_host() {
     health) health ;;
     backup-list) backup_list ;;
     funnel) funnel "${2:-24}" ;;
+    agents) agents "${2:-24}" ;;
     visitors) visitors "${2:-24}" ;;
     visitor-day) visitors 24 "$2" ;;
     errors) errors "${2:-24}" ;;
