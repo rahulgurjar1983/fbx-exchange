@@ -611,6 +611,9 @@ health() {
   kratos="$(container kratos)"
   read_only journal "
     SELECT 'writer         last record ' || round(extract(epoch FROM (now() AT TIME ZONE 'UTC') - (line::jsonb ->> 'time')::timestamp)::numeric, 1) || ' s ago (more than 5 s is a stall)' FROM journal ORDER BY seq DESC LIMIT 1"
+  read_only journal "
+    SELECT 'format         head generation is record format ' || coalesce((SELECT coalesce(line::jsonb ->> 'fmt', '1') FROM journal ORDER BY seq DESC LIMIT 1), 'none')
+      || ', last seal rule version ' || coalesce((SELECT line::jsonb -> 'body' ->> 'rule_version' FROM journal WHERE kind = 'seal' ORDER BY seq DESC LIMIT 1), 'none')"
   read_only journal "SELECT 'archive        ' || (SELECT max(seq) FROM journal) - coalesce((SELECT max(last) FROM segment), 0) || ' records not yet in a segment'"
   read_only journal "
     WITH o AS MATERIALIZED (SELECT seq, line::jsonb AS j FROM journal WHERE kind = 'outcome' ORDER BY seq DESC LIMIT 1200),

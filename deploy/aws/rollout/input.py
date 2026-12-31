@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 REQUIRED = {"from", "expected_changed_tasks", "expected_migrations", "expected_new_settings", "expected_changed_files"}
-ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max", "account_order_max", "order_window", "compressed_snapshots", "pruned_snapshots", "expected_task_exceptions"}
+ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max", "account_order_max", "order_window", "compressed_snapshots", "pruned_snapshots", "format3_switch", "expected_task_exceptions"}
 LIMITS = {"book_open_max": 10000, "account_open_max": 200, "account_order_max": 2000, "order_window": 345600}
 SIGN_UP = ("invited", "open")
 FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
@@ -25,7 +25,7 @@ def main():
     if not isinstance(spec, dict):
         fail("is not a JSON object")
     if set(spec) - ALLOWED or REQUIRED - set(spec):
-        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max, account_open_max, account_order_max, order_window, compressed_snapshots, pruned_snapshots and expected_task_exceptions")
+        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max, account_open_max, account_order_max, order_window, compressed_snapshots, pruned_snapshots, format3_switch and expected_task_exceptions")
     if not isinstance(spec["from"], str) or not re.fullmatch(r"[0-9a-f]{40}", spec["from"]):
         fail("names a from that is not a full 40-hex commit")
     for key in ("expected_changed_tasks", "expected_new_settings", "expected_changed_files"):
@@ -51,12 +51,14 @@ def main():
         fail(f"has a compressed_snapshots of {json.dumps(spec['compressed_snapshots'])}; it is true or false, and leaving it out means false")
     if "pruned_snapshots" in spec and type(spec["pruned_snapshots"]) is not bool:
         fail(f"has a pruned_snapshots of {json.dumps(spec['pruned_snapshots'])}; it is true or false, and leaving it out means false")
+    if "format3_switch" in spec and type(spec["format3_switch"]) is not bool:
+        fail(f"has a format3_switch of {json.dumps(spec['format3_switch'])}; it is true or false, and leaving it out means false")
     exceptions = spec.get("expected_task_exceptions", {})
     if not isinstance(exceptions, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in exceptions.items()):
         fail(f"has expected_task_exceptions of {json.dumps(exceptions)}; it maps each task name U1 should not judge to a non-empty reason")
     if len(sys.argv) == 3:
         v = spec.get(sys.argv[2], "invited" if sys.argv[2] == "sign_up" else "")
-        if sys.argv[2] in ("compressed_snapshots", "pruned_snapshots"):
+        if sys.argv[2] in ("compressed_snapshots", "pruned_snapshots", "format3_switch"):
             v = "true" if v is True else ""
         print(v if isinstance(v, (str, int)) else json.dumps(v))
 

@@ -889,6 +889,64 @@ impl JournalDb {
         bounded(self.bounds.statement, async { tail(&self.client).await }).await
     }
 
+    /// The first reason the database cannot take a format-3 append from this session, or `None`
+    /// when it can: the reader floor (`schema_floor`) must exist, be readable by this role and
+    /// hold a release above 27, and the role must be allowed to execute
+    /// `public.fbx_append_format_3_s1`. It reads only and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn format_3_gap(&self) -> Result<Option<(&'static str, &'static str)>, IoError> {
+        self.statement()?;
+        bounded(self.bounds.statement, async {
+            let row = self
+                .client
+                .query_one(
+                    "SELECT to_regclass('public.schema_floor') IS NOT NULL, \
+                            coalesce(has_table_privilege(current_user, \
+                                to_regclass('public.schema_floor'), 'SELECT'), false), \
+                            has_function_privilege(current_user, \
+                                'public.fbx_append_format_3_s1(bigint,text[])', 'EXECUTE')",
+                    &[],
+                )
+                .await?;
+            let (exists, readable, granted): (bool, bool, bool) =
+                (row.get(0), row.get(1), row.get(2));
+            if !exists {
+                return Ok(Some(("reader-floor", "the database has no schema_floor")));
+            }
+            if !readable {
+                return Ok(Some((
+                    "reader-floor",
+                    "the writer's role cannot read schema_floor",
+                )));
+            }
+            let raised: bool = self
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM public.schema_floor WHERE release > 27)",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if !raised {
+                return Ok(Some((
+                    "reader-floor",
+                    "the reader floor is not above release 27",
+                )));
+            }
+            if !granted {
+                return Ok(Some((
+                    "append-grant",
+                    "the writer's role may not execute fbx_append_format_3_s1",
+                )));
+            }
+            Ok(None)
+        })
+        .await
+    }
+
     /// The generations of the journal's records at or before sequence number `last`, so a
     /// writer restored from a snapshot knows the generations used before it (record format 2,
     /// section 1).

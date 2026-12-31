@@ -263,7 +263,7 @@ w8() {
       named="$(python3 -I "$here/rollout/input.py" "$2" "$limit")" || refuse "the input file $2 is not acceptable"
       [ -z "$named" ] || open_args+=("$limit=$named")
     done
-    for form in compressed_snapshots pruned_snapshots; do
+    for form in compressed_snapshots pruned_snapshots format3_switch; do
       named="$(python3 -I "$here/rollout/input.py" "$2" "$form")" || refuse "the input file $2 is not acceptable"
       [ -z "$named" ] || open_args+=("$form=$named")
     done

@@ -71,6 +71,8 @@
       {% endif %}
       {% if (pruned_snapshots | default(false) | string | lower) == 'true' %}FBX_PRUNED_SNAPSHOTS=true
       {% endif %}
+      {% if (format3_switch | default(false) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH=true
+      {% endif %}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}

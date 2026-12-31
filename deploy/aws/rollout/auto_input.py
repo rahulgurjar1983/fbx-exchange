@@ -24,6 +24,7 @@ from release import net_image
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
+OPTIONAL = ("format3_switch",)
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
 SERVICE_INPUTS = {
     "exchange": EXCHANGE_INPUTS,
@@ -146,9 +147,11 @@ def standing_at(rev):
         found = json.loads(text)
     except ValueError as e:
         fail(f"{SETTINGS} at {rev} is not JSON: {e}")
-    if not isinstance(found, dict) or set(found) != set(STANDING):
-        fail(f"{SETTINGS} at {rev} holds {sorted(found) if isinstance(found, dict) else found!r}; it holds exactly {list(STANDING)}")
+    if not isinstance(found, dict) or not set(STANDING) <= set(found) <= set(STANDING) | set(OPTIONAL):
+        fail(f"{SETTINGS} at {rev} holds {sorted(found) if isinstance(found, dict) else found!r}; it holds exactly {list(STANDING)} and may add {list(OPTIONAL)}")
     if not isinstance(found["sign_up"], str) or type(found["account_open_max"]) is not int or type(found["compressed_snapshots"]) is not bool:
+        fail(f"{SETTINGS} at {rev} has a value of the wrong type: {json.dumps(found)}")
+    if any(type(found[key]) is not bool for key in OPTIONAL if key in found):
         fail(f"{SETTINGS} at {rev} has a value of the wrong type: {json.dumps(found)}")
     return found
 
@@ -160,10 +163,11 @@ def standing(frm, to, stops):
     before = standing_at(frm)
     if after["sign_up"] not in ("invited", "open"):
         stops.append(("sign-up", f"{SETTINGS} sets sign_up {after['sign_up']}; it is invited or open"))
-    for key in STANDING:
-        if key != "sign_up" and before is not None and before[key] != after[key]:
-            name = f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
-            stops.append((name, f"{SETTINGS} changes {key} from {json.dumps(before[key])} to {json.dumps(after[key])}"))
+    for key in STANDING + OPTIONAL:
+        was, now = (before or {}).get(key, False if key in OPTIONAL else None), after.get(key, False if key in OPTIONAL else None)
+        if key != "sign_up" and before is not None and was != now:
+            name = "format-switch" if key == "format3_switch" else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
+            stops.append((name, f"{SETTINGS} changes {key} from {json.dumps(was)} to {json.dumps(now)}"))
     return before or after, after
 
 
