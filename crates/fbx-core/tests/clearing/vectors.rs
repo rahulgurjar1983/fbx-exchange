@@ -58,8 +58,8 @@ fn load() -> Vec<Vector> {
     serde_json::from_str(&generate("rust", HASH_SEEDS[0])).expect("the vectors parse")
 }
 
-fn load_version(version: u8) -> Vec<Vector> {
-    serde_json::from_str(&generate_version("rust", HASH_SEEDS[0], version))
+fn load_version(user: &str, version: u8) -> Vec<Vector> {
+    serde_json::from_str(&generate_version(user, HASH_SEEDS[0], version))
         .expect("the vectors parse")
 }
 
@@ -147,8 +147,8 @@ fn orders_and_rotation(v: &Vector) -> (Vec<Order>, Rotation) {
 
 #[test]
 fn every_python_rule_version_3_vector_gives_the_same_outcome_in_rust() {
-    let vectors = load_version(3);
-    let old = load_version(2);
+    let vectors = load_version("second-price", 3);
+    let old = load_version("second-price-old", 2);
     assert_eq!(vectors.len(), 2500);
     let mut moved = 0_usize;
     for (n, (v, o)) in vectors.iter().zip(&old).enumerate() {
@@ -189,7 +189,7 @@ fn every_python_rule_version_3_vector_gives_the_same_outcome_in_rust() {
 
 #[test]
 fn rule_versions_1_and_2_price_every_python_vector_as_before_through_clear_under() {
-    for (n, v) in load_version(2).iter().enumerate() {
+    for (n, v) in load_version("through-clear-under", 2).iter().enumerate() {
         let (orders, rotation) = orders_and_rotation(v);
         let b = batch(&orders, 2, v.reference, &rotation);
         assert_eq!(
