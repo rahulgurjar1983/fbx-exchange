@@ -1224,6 +1224,7 @@ impl OpenWire {
         let (asset, amount) = match o.held {
             Held::Usdt(micros) => (HeldAsset::Usdt, micros),
             Held::Btc(sats) => (HeldAsset::Btc, u128::from(sats)),
+            Held::Eth(_) => return Err("an ETH reserve requires snapshot encoding 6".to_owned()),
         };
         Ok(Self {
             id: order_id(o.id)?,

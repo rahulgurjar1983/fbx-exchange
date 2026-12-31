@@ -21,6 +21,7 @@ pub const FORMAT: u32 = encoding3::FORMAT;
 pub(crate) const OPTIONS_ENCODING: u32 = option_snapshot_encoding();
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    require_legacy_book(book)?;
     encoding3::encode(head, book)
 }
 
@@ -31,6 +32,7 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 /// `time_high`, each owner wallet's `time_high` and the day's credits are written (plan 1zs
 /// section 4, slice 15 part 1), so a restore rebuilds every clock-derived answer exactly.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    require_legacy_book(book)?;
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
@@ -39,6 +41,7 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
 /// `book.batches` projected to K (spec 001zz section 5, S2). A writer writes it only once its
 /// book is pruned; S2a never makes the switch itself.
 pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    require_legacy_book(book)?;
     let state = encoding4::state_5(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
 }
@@ -119,6 +122,19 @@ fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
         _ => return Err("invalid encoding 6 spot format".to_owned()),
     };
     Ok((state, envelope.options))
+}
+
+fn require_legacy_book(book: &Book) -> Result<(), WriterError> {
+    if book
+        .engine
+        .market(fbx_core::engine::SpotMarket::EthUsdt)
+        .is_some()
+    {
+        return Err(WriterError::unexpected(
+            "the ETH book requires snapshot encoding 6",
+        ));
+    }
+    Ok(())
 }
 
 /// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than

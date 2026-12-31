@@ -8,7 +8,7 @@ use crate::custody_kinds::ledger_of;
 use crate::error::JournalError;
 use crate::hash::parse_hex32;
 use crate::record::format_time;
-use crate::{BOOK, UtcMicros};
+use crate::{BOOK, ETH_BOOK, UtcMicros};
 
 const MAX_PRICE_USDT: u64 = 1_000_000_000_000;
 pub(crate) const MAX_PRICE_CENTS: u128 = 100_000_000_000_000;
@@ -21,6 +21,8 @@ pub(crate) const COVER_SATS: u128 = 100_000;
 pub enum BookId {
     /// The BTC-USDT spot book.
     Spot,
+    /// The ETH-USDT spot book.
+    EthSpot,
     /// A BTC option series.
     Option(SeriesId),
 }
@@ -29,10 +31,10 @@ impl FromStr for BookId {
     type Err = JournalError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == BOOK {
-            Ok(Self::Spot)
-        } else {
-            s.parse().map(Self::Option)
+        match s {
+            BOOK => Ok(Self::Spot),
+            ETH_BOOK => Ok(Self::EthSpot),
+            _ => s.parse().map(Self::Option),
         }
     }
 }
@@ -41,6 +43,7 @@ impl fmt::Display for BookId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spot => f.write_str(BOOK),
+            Self::EthSpot => f.write_str(ETH_BOOK),
             Self::Option(series) => fmt::Display::fmt(series, f),
         }
     }

@@ -464,7 +464,9 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
             (*parent, next)
         }
         Body::Launch { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -1048,6 +1050,12 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
         Body::Option(event) => book.option_again(&mut tx, r, event)?,
+        Body::SpotUpgrade { .. } | Body::EthSpot(_) => {
+            return Err(WriterError::replay(
+                r.position,
+                "an additional-book record before format 3",
+            ));
+        }
         Body::Launch { .. } | Body::BookListed => {
             return Err(WriterError::replay(
                 r.position,
@@ -1313,7 +1321,9 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
