@@ -157,18 +157,7 @@ pub(crate) async fn restore_with_options(db: &mut JournalDb, v: &Value, options:
     if let Err(why) = ledgers.fill_from(scratch) {
         return Ok(Err(why));
     }
-    let open_version = book.open_version;
-    if let Err(why) = markets_at(
-        db,
-        &first,
-        &terms,
-        upgraded,
-        through,
-        &book,
-        (open_version, options),
-    )
-    .await?
-    {
+    if let Err(why) = markets_at(db, &first, &terms, upgraded, through, &book, options).await? {
         return Ok(Err(why));
     }
     if let Err(why) = confirmed_at(db, first.position.seq(), through, &book).await? {
@@ -386,8 +375,9 @@ async fn markets_at(
     upgraded: bool,
     through: u64,
     book: &Book,
-    (open_version, options): (u32, bool),
+    options: bool,
 ) -> Result<Result<(), String>, WriterError> {
+    let open_version = book.open_version;
     let start = first.position.seq();
     check(db, Threshold::Unit).await?;
     let options_at = if options {
