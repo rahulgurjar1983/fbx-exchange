@@ -23641,14 +23641,19 @@ async fn replay_refuses_a_seal_naming_rule_version_3_outside_a_format_3_generati
 }
 
 #[tokio::test]
-async fn a_format_2_chain_names_rule_version_2_in_every_seal_and_prices_a_resting_fill_at_the_aggressors_limit()
+async fn a_format_2_chain_names_rule_version_1_then_2_in_its_seals_and_prices_a_resting_fill_at_the_aggressors_limit()
  {
     let w = world().await;
-    let mut writer = w.start_format_2("a", G1).await;
+    let mut first = w.start("a").await;
     for account in [A, B] {
-        handle(&mut writer, Request::OpenAccount(account)).await;
-        handle(&mut writer, Request::Faucet(account, 0)).await;
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
     }
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut writer = w.start_format_2("b", G2).await;
     accepted(&mut writer, place(B, 1, Side::Sell, 10_000_000, 1)).await;
     writer
         .seal(
@@ -23683,7 +23688,11 @@ async fn a_format_2_chain_names_rule_version_2_in_every_seal_and_prices_a_restin
             _ => None,
         })
         .collect();
-    assert_eq!(versions, vec![2, 2]);
+    assert_eq!(
+        versions,
+        vec![1, 2],
+        "the batch open at the upgrade, then version 2"
+    );
     let prices: Vec<u64> = records
         .iter()
         .filter_map(|r| match r.body {
@@ -23703,7 +23712,7 @@ async fn a_format_2_chain_names_rule_version_2_in_every_seal_and_prices_a_restin
         .release()
         .await
         .expect("a clean stop gives the lease back");
-    let again = w.start_format_2("b", G2).await;
+    let again = w.start_format_2("c", G3).await;
     assert_eq!(
         again.records().await.expect("records"),
         records,
