@@ -613,7 +613,8 @@ extraction with `check/outcome_commit.sh 190` as the spot baseline for the write
 ### Format slice plan
 
 Format 3 keeps the format-2 spot and custody shapes. Its `format_upgrade` names a format-2
-parent and settlement house, and starts a generation with inherited terms. The format-3 kinds use typed series
+parent and settlement house, and starts a generation with inherited terms. It is the only
+start record of a format-3 generation, whatever the generation later holds (rule 46). The format-3 kinds use typed series
 IDs and the record envelope versions their shapes. Shared observations and fixing use a UTC
 instant instead of a series ID. Option prices, balances, premiums, fees, covers, quantities
 and settlement amounts use canonical decimal strings in named units, with the same unsigned
@@ -623,8 +624,9 @@ their integer representation. Decimal strings carry the full amount without the 
 safe-integer ceiling. Rule 37 bounds prices for arithmetic. Pin the wire shapes and the
 option book's seal preimage in golden vectors.
 Use the same sorted JSON record envelope and the existing fixed-width book field in seal
-commitments. The format-3 snapshot record names encoding 6. The writer's encoding-6 state
-and replay of option economics arrive with S1, when there is option state to restore.
+commitments. The format-3 snapshot record names encoding 6, the single snapshot of every
+format-3 generation (rule 48). The writer's encoding-6 option state and replay of option
+economics arrive with S1, when there is option state to restore.
 
 The existing exchange starts from its latest usable snapshot and replays the tail. The
 additive V27 migration installs private `public.fbx_append_format_3_s1(bigint, text[])`.
@@ -911,6 +913,71 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
     20–24 with confirmation through 23 and report pending publication with zero private
     positions. After confirmation through 24 publish once, with archival citing 20.
 
+46. **One start record.** A format-3 generation starts with exactly one record: the
+    `format_upgrade` of rule 38, whose body is `from_format` 2, the parent's generation,
+    hash and sequence number, and `settlement_house`, and nothing else. It is the only record
+    of its kind in format 3. No other record starts a format-3 generation, so one chain can
+    switch to format 3 once, and every feature that takes effect in format 3 (rule version 3,
+    options, more spot books) rides on that one switch. The first draft of plan 1zzl named a
+    second start record, `format_upgrade` with `purpose` `spot_markets`; it was never written
+    anywhere, and it is retired: a `format_upgrade` of record format 3 with any field beyond
+    those five is refused. Other spot books are listed inside the generation (plan 1zzl,
+    rule L2).
+
+    Vector. `tests/record_lines_format3_shape.json`: the upgrade at line 3 has hash
+    `2e2998d60c93abc7d979d9d519c6f6122ddec3578f20b0a8c43e8722cc10d4d0`; the same record with
+    `"purpose":"spot_markets"` added is refused by `fbx-journal` and by `check/journal_lines.py`.
+
+47. **An empty format-3 generation is valid.** Right after the switch a generation holds no
+    option series and no spot book beyond BTC/USDT. It is valid, replays to the state the
+    parent left plus the pinned house, takes snapshots, and seals batches at rule version 3.
+    Nothing in it requires an `option_*` record or a listing. Chain 1 of the vector file is
+    the upgrade followed by one BTC/USDT `seal` naming rule version 3. A `seal` naming rule
+    version 3 is accepted only in a format-3 generation (record format 2, section 9); the
+    same seal in the format-2 generation of that file is refused, and so is a format-3
+    BTC/USDT seal naming 2.
+
+48. **Encoding 6 is the one snapshot of a format-3 generation.** It is canonical JSON (keys
+    sorted, no spaces) of an object with these members:
+    - `format`: 6.
+    - `spot` and `spot_format`: the BTC/USDT spot projection as lowercase hex of encoding-4
+      bytes (`spot_format` 4) or encoding-5 bytes (`spot_format` 5), as before. BTC/USDT is
+      always present.
+    - `options`: the option state. Present exactly when it differs from the opening state:
+      the state `format_upgrade` leaves (the pinned house and the upgrade's time, the
+      confirmation frontier, nothing funded, sampled, listed, answered or archived). A
+      generation that never listed a series, and never funded the house, writes no `options`
+      member, and a restore rebuilds the opening state from the upgrade record and the
+      confirmation frontier. A writer that writes an `options` member equal to the opening
+      state, or a restore that reads one, refuses: there is one byte form for one state.
+    - `books`: an object from typed book id to the lowercase hex of that book's state bytes
+      (plan 1zzl, rule L4), for every listed spot book other than BTC/USDT. Absent when none
+      is listed.
+    A format-2 snapshot (encodings 3 to 5) is untouched. Restoring encoding 6 and encoding it
+    again gives the same bytes. Encodings 3 to 5 refuse a state that holds an ETH book or ETH
+    reserve. Vectors: `check/snapshot_encoding_6.json` pins the bytes and SHA-256 of three
+    states: BTC/USDT only with no option state, the same with ETH listed and empty, and
+    ETH listed with paper funds. A test also checks that option state which differs from the
+    opening state is written as the `options` member and read back to the same bytes.
+
+49. **A generation with no series writes no option records at start.** At each start the
+    writer completes a pending option seal, drains option cancels and writes `missing`
+    samples for every elapsed sample slot (rule 5). In a format-3 generation that never
+    listed a series or recorded a sample (funding the house changes nothing here), none of this applies and the
+    start appends zero option records, whatever time has passed. Once a sample, a series or
+    an answer exists, the start recovers as before. Vector: a format-3 generation with no
+    series, restarted ten minutes after its upgrade, has the same head before and after.
+
+50. **The line oracle reads format 3.** `check/journal_lines.py` checks the lines of
+    `tests/record_lines_format3.json` and `tests/record_lines_format3_shape.json` without
+    the Rust crates: each line's canonical form, hash, field set and chain; the one start
+    record (rule 46); the seal rule versions (rule 47); the listing and its order (plan 1zzl,
+    rules L2 and L3); and each option kind's field set, its decimal strings and the domain
+    bounds of rule 37. It does not replay option economics: the refused vectors that need
+    state (a premature seal, a fixing's ladder, a conversion's ordinals and the like) are
+    listed by name in the oracle, which fails if it ever refuses one of them, so the list
+    cannot go stale. Accept and refuse vectors: both files.
+
 ### S1 record inventory
 
 Each record has the format-3 envelope's generation, sequence, previous hash, writer time
@@ -918,7 +985,8 @@ and account scope. The table includes the option kinds and their inherited entry
 
 | Kind | Facts | Replay decisions |
 | --- | --- | --- |
-| `format_upgrade` | Format-2 parent and settlement house | Active terms, pinned house, initial checkpoint |
+| `format_upgrade` | Format-2 parent and settlement house; the only start record of a format-3 generation (rule 46) | Active terms, pinned house, initial checkpoint |
+| `book_listed` | A spot book other than BTC/USDT, by typed id, with its terms (plan 1zzl, rule L2) | Lists the book once, before any record naming it |
 | `account_opened`, `faucet_credit`, `balance` | Trading account, faucet day and assets, user and faucet-house balances | Initial rotation, conserved opening float, shared funds |
 | `option_sample` | Slot, clock flag, ordered quotes or typed gaps | Index, marks, every fixing branch |
 | `option_listed` | Series, cutoff, expiry, phase, index, sample | Immutable contract, cohort, fallback |
@@ -950,8 +1018,9 @@ operators and the existing decimal wire representation. [PostgreSQL JSON referen
 ### S1 writer and replay plan
 
 Use the V27 append function after the format-2 parent without changing the deployment
-floor or startup selection. Encoding 6 keeps an encoding-4 or encoding-5 spot projection
-and canonical JSON option state. Restore the spot projection, then transfer each option hold
+floor or startup selection. Encoding 6 keeps an encoding-4 or encoding-5 spot projection,
+canonical JSON option state when it differs from the opening state, and the state of every
+listed spot book (rule 48). Restore the spot projection, then transfer each option hold
 from projected available funds to its owner in the shared ledger. Independently replay expiry
 from the chain and compare the exact settlement group before moving the public cut.
 

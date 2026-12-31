@@ -24,6 +24,10 @@ pub const LOT_WEI: u128 = 100_000_000_000_000;
 /// The test ETH a faucet claim credits when the ETH book is listed.
 pub const ETH_FAUCET_WEI: u128 = 1_000_000_000_000_000_000;
 
+/// The paper ETH balances of the accounts that hold any, as `(account, available, reserved)` in
+/// wei, by account rising.
+pub type EthFunds = Vec<(AccountId, u128, u128)>;
+
 /// A paper spot market traded against the exchange's common USDT balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpotMarket {
@@ -931,6 +935,128 @@ impl Engine {
             .extend(self.ledger.accounts().map(|(id, _)| *id));
         self.eth = Some(book);
         true
+    }
+
+    /// The listed ETH/USDT book's auction state and the paper ETH balances of every account that
+    /// holds any, as `(account, available, reserved)` in wei, for a snapshot. `None` while the
+    /// book is not listed. The state's accounts carry only their remembered answers in the book.
+    #[must_use]
+    pub fn eth_state(&self) -> Option<(EngineState, EthFunds)> {
+        let book = self.eth.as_ref()?;
+        let accounts = book
+            .answers
+            .iter()
+            .map(|(id, answers)| {
+                (
+                    *id,
+                    Account {
+                        funds: Funds::default(),
+                        faucet_day: None,
+                        answers: answers.clone(),
+                    },
+                )
+            })
+            .collect();
+        let state = EngineState {
+            accounts,
+            live: book.live.clone(),
+            gone: book.gone.clone(),
+            rotation: book.rotation.clone(),
+            opened_this_batch: book.opened_this_batch.clone(),
+            sealed: book.sealed.clone(),
+            queued: book.queued.clone(),
+            fee_account: 0,
+        };
+        let funds = self
+            .ledger
+            .accounts()
+            .filter_map(|(id, account)| {
+                let (available, reserved) = account.eth_balances();
+                (available != 0 || reserved != 0).then_some((*id, available, reserved))
+            })
+            .collect();
+        Some((state, funds))
+    }
+
+    /// Whether some account holds paper ETH while the ETH/USDT book is not listed, which no
+    /// snapshot can hold.
+    #[must_use]
+    pub fn eth_unlisted_funds(&self) -> bool {
+        self.eth.is_none()
+            && self
+                .ledger
+                .accounts()
+                .any(|(_, account)| account.eth_balances() != (0, 0))
+    }
+
+    /// Lists ETH/USDT in the state a snapshot holds: the inverse of [`Engine::eth_state`].
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if the book is already listed, a named account is not open, an
+    /// order holds anything but ETH or USDT, or an account's reserved ETH is not what its live
+    /// sells hold.
+    pub fn restore_eth(&mut self, state: EngineState, funds: EthFunds) -> Result<(), String> {
+        if self.eth.is_some() {
+            return Err("ETH-USDT is already listed".to_owned());
+        }
+        let open = |id: &AccountId| {
+            if self.ledger.has_account(*id) {
+                Ok(())
+            } else {
+                Err(format!("account {id:?} of the ETH book is not open"))
+            }
+        };
+        let mut held: BTreeMap<AccountId, u128> = BTreeMap::new();
+        for live in state.live.values() {
+            open(&live.account)?;
+            match live.open.held {
+                Held::Eth(wei) => {
+                    let total = held.entry(live.account).or_default();
+                    *total = total
+                        .checked_add(wei)
+                        .ok_or_else(|| "an ETH reserve overflows".to_owned())?;
+                }
+                Held::Usdt(_) => {}
+                Held::Btc(_) => return Err("an ETH order holds satoshis".to_owned()),
+            }
+        }
+        for id in state.accounts.keys().chain(state.opened_this_batch.iter()) {
+            open(id)?;
+        }
+        let mut seen = BTreeSet::new();
+        for (id, available, reserved) in &funds {
+            open(id)?;
+            if !seen.insert(*id) || (*available == 0 && *reserved == 0) {
+                return Err("ETH balances are one row for each account that holds any".to_owned());
+            }
+            if held.remove(id).unwrap_or(0) != *reserved {
+                return Err("an account's reserved ETH is not what its live sells hold".to_owned());
+            }
+        }
+        if held.values().any(|wei| *wei != 0) {
+            return Err("a live ETH sell holds ETH its account does not reserve".to_owned());
+        }
+        for (id, available, reserved) in funds {
+            self.ledger.set_eth_funds(id, available, reserved);
+        }
+        self.eth = Some(SpotBook {
+            market: SpotMarket::EthUsdt,
+            config: EngineConfig::eth_spot(),
+            answers: state
+                .accounts
+                .into_iter()
+                .filter(|(_, account)| !account.answers.is_empty())
+                .map(|(id, account)| (id, account.answers))
+                .collect(),
+            live: state.live,
+            gone: state.gone,
+            rotation: state.rotation,
+            opened_this_batch: state.opened_this_batch,
+            sealed: state.sealed,
+            queued: state.queued,
+        });
+        Ok(())
     }
 
     /// The chosen book, if listed.

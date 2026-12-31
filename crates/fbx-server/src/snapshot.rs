@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use fbx_budget::{Op, Threshold};
 use fbx_core::PriceRule;
+use fbx_core::engine::Engine;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
-    SNAPSHOT_FORMATS, option_snapshot_encoding,
+    Body, Chain, Checkpoint, ETH_BOOK, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2,
+    SNAPSHOT_FORMAT_5, SNAPSHOT_FORMATS, option_snapshot_encoding,
 };
 use sha2::{Digest, Sha256};
 
@@ -56,13 +59,28 @@ fn encode_5_in_options(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state_5_in_options(&state).map_err(WriterError::unexpected)
 }
 
+/// Encoding 6, the one snapshot of a format-3 generation (plan 1zzk, rule 48): canonical JSON of
+/// the BTC/USDT spot projection, the option state when it differs from the opening state, and the
+/// state of every other listed spot book by typed id.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodingSix {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    books: BTreeMap<String, String>,
     format: u32,
-    options: Options,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
     spot: String,
     spot_format: u32,
+}
+
+/// What encoding 6's bytes hold once read: the spot state, the option state if the snapshot
+/// holds any, and each other book's state bytes by typed id.
+#[derive(Debug)]
+pub(crate) struct Decoded6 {
+    pub(crate) state: encoding4::Value,
+    pub(crate) options: Option<Options>,
+    pub(crate) books: BTreeMap<String, Vec<u8>>,
 }
 
 fn snapshot_hex(bytes: &[u8]) -> String {
@@ -72,22 +90,50 @@ fn snapshot_hex(bytes: &[u8]) -> String {
     hex
 }
 
+fn snapshot_unhex(text: &str, what: &str) -> Result<Vec<u8>, String> {
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|start| {
+            text.get(start..start.saturating_add(2))
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| format!("invalid encoding 6 {what} bytes"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if snapshot_hex(&bytes) != text {
+        return Err(format!("noncanonical encoding 6 {what} bytes"));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
-    let options = book
-        .options
-        .as_ref()
-        .ok_or_else(|| WriterError::unexpected("encoding 6 needs option state"))?;
-    options
-        .check(book.engine.ledger())
-        .map_err(WriterError::unexpected)?;
+    let options = match book.options.as_ref() {
+        Some(options) => {
+            options
+                .check(book.engine.ledger())
+                .map_err(WriterError::unexpected)?;
+            (!options.is_opening()).then(|| options.clone())
+        }
+        None => None,
+    };
+    if book.engine.eth_unlisted_funds() {
+        return Err(WriterError::unexpected(
+            "paper ETH is held while the ETH book is not listed",
+        ));
+    }
     let (spot, spot_format) = if book.pruned {
         (encode_5_in_options(head, book)?, SNAPSHOT_FORMAT_5)
     } else {
         (encode_4_in_options(head, book)?, SNAPSHOT_FORMAT_2)
     };
+    let mut books = BTreeMap::new();
+    if let Some((state, funds)) = book.engine.eth_state() {
+        let bytes = encoding3::spot_book_bytes(state, funds).map_err(WriterError::unexpected)?;
+        books.insert(ETH_BOOK.to_owned(), snapshot_hex(&bytes));
+    }
     let envelope = EncodingSix {
+        books,
         format: OPTIONS_ENCODING,
-        options: options.clone(),
+        options,
         spot: snapshot_hex(&spot),
         spot_format,
     };
@@ -95,7 +141,7 @@ pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     serde_json::to_vec(&sorted).map_err(WriterError::unexpected)
 }
 
-fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
+pub(crate) fn decode_6(bytes: &[u8]) -> Result<Decoded6, String> {
     let envelope: EncodingSix = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let sorted = serde_json::to_value(&envelope).map_err(|error| error.to_string())?;
     if envelope.format != OPTIONS_ENCODING
@@ -103,25 +149,50 @@ fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
     {
         return Err("noncanonical encoding 6".to_owned());
     }
-    let spot = (0..envelope.spot.len())
-        .step_by(2)
-        .map(|start| {
-            envelope
-                .spot
-                .get(start..start.saturating_add(2))
-                .and_then(|bytes| u8::from_str_radix(bytes, 16).ok())
-                .ok_or_else(|| "invalid encoding 6 spot bytes".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if snapshot_hex(&spot) != envelope.spot {
-        return Err("noncanonical encoding 6 spot bytes".to_owned());
+    if envelope.options.as_ref().is_some_and(Options::is_opening) {
+        return Err(
+            "encoding 6 holds option state equal to the opening state, which has no member"
+                .to_owned(),
+        );
     }
+    let spot = snapshot_unhex(&envelope.spot, "spot")?;
     let state = match envelope.spot_format {
         SNAPSHOT_FORMAT_2 => encoding4::decode_in_options(&spot)?,
         SNAPSHOT_FORMAT_5 => encoding4::decode_5_in_options(&spot)?,
         _ => return Err("invalid encoding 6 spot format".to_owned()),
     };
-    Ok((state, envelope.options))
+    let mut books = BTreeMap::new();
+    for (id, hex) in &envelope.books {
+        if id != ETH_BOOK {
+            return Err(format!("encoding 6 holds a book that is not listed: {id}"));
+        }
+        books.insert(id.clone(), snapshot_unhex(hex, "book")?);
+    }
+    Ok(Decoded6 {
+        state,
+        options: envelope.options,
+        books,
+    })
+}
+
+/// Lists in `engine` every spot book other than BTC/USDT that encoding 6 holds.
+///
+/// # Errors
+///
+/// Fails, listing no further book, if a book is not one the exchange lists or its state is not
+/// the canonical bytes of a state the writer could have made.
+pub(crate) fn restore_books(
+    engine: &mut Engine,
+    books: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    for (id, bytes) in books {
+        if id != ETH_BOOK {
+            return Err(format!("encoding 6 holds a book that is not listed: {id}"));
+        }
+        let (state, funds) = encoding3::spot_book_from_bytes(bytes)?;
+        engine.restore_eth(state, funds)?;
+    }
+    Ok(())
 }
 
 fn require_legacy_book(book: &Book) -> Result<(), WriterError> {
@@ -515,19 +586,34 @@ async fn load(
         }
     } else if format == OPTIONS_ENCODING {
         match decode_6(&bytes) {
-            Ok((state, options)) => match restore4::restore_with_options(db, &state, true).await? {
+            Ok(decoded) => match restore4::restore_with_options(db, &decoded.state, true).await? {
                 Ok((head, mut book)) => {
                     crate::writer::check(db, Threshold::Unit).await?;
                     let upgraded = db
                         .newest_of_kind("format_upgrade", 0, head.position.seq())
                         .await?;
-                    let upgraded_at = upgraded.as_ref().map(|record| record.position.seq());
-                    if !upgraded.is_some_and(|record| {
-                        matches!(record.body, Body::OptionsUpgrade {
-                        settlement_house, ..
-                    } if settlement_house == options.house())
-                    }) || options.confirmed() != book.confirmed.last
-                    {
+                    let Some((house, upgraded_at, time)) = upgraded.and_then(|record| {
+                        if let Body::OptionsUpgrade {
+                            settlement_house, ..
+                        } = record.body
+                        {
+                            Some((settlement_house, record.position.seq(), record.time))
+                        } else {
+                            None
+                        }
+                    }) else {
+                        return Ok(Err(
+                            "encoding 6 has no format-3 upgrade in its chain".to_owned()
+                        ));
+                    };
+                    let options = decoded.options.unwrap_or_else(|| {
+                        let mut options = Options::new(house, time);
+                        if let Some(last) = book.confirmed.last {
+                            options.confirm(last);
+                        }
+                        options
+                    });
+                    if house != options.house() || options.confirmed() != book.confirmed.last {
                         return Ok(Err(
                             "encoding 6 house or confirmation differs from its chain".to_owned(),
                         ));
@@ -535,8 +621,11 @@ async fn load(
                     if let Err(why) = options.restore(&mut book.engine) {
                         return Ok(Err(why));
                     }
-                    book.sealed_rule = match (book.sealed, upgraded_at) {
-                        (Some(sealed), Some(at)) if sealed.seq() > at => PriceRule::SecondPrice,
+                    if let Err(why) = restore_books(&mut book.engine, &decoded.books) {
+                        return Ok(Err(why));
+                    }
+                    book.sealed_rule = match book.sealed {
+                        Some(sealed) if sealed.seq() > upgraded_at => PriceRule::SecondPrice,
                         _ => PriceRule::AggressorLimit,
                     };
                     book.options = Some(options);
@@ -924,6 +1013,137 @@ mod tests {
             placed(head, other_generation, head.hash)
                 .expect_err("another generation")
                 .contains("position")
+        );
+    }
+    const SIX: &str = include_str!("../../../check/snapshot_encoding_6.json");
+    const FOUR: &str = include_str!("../../../check/snapshot_encoding_4.hex");
+
+    fn six_cases() -> Vec<(String, Vec<u8>, String)> {
+        let doc: serde_json::Value = serde_json::from_str(SIX).expect("the vectors parse");
+        doc["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .map(|case| {
+                (
+                    case["name"].as_str().expect("name").to_owned(),
+                    bytes_of_hex(case["hex"].as_str().expect("hex")),
+                    case["sha256"].as_str().expect("sha256").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn spot_book() -> (Checkpoint, Book) {
+        let state = encoding4::decode(&bytes_of_hex(FOUR)).expect("the oracle's bytes");
+        encoding4::parts(&state).expect("the parts")
+    }
+
+    fn house() -> fbx_core::AccountId {
+        fbx_core::AccountId::new(u128::from_be_bytes([0xa1; 16]))
+    }
+
+    #[test]
+    fn encoding_6_of_a_generation_with_only_btc_and_no_option_state_has_neither_member() {
+        let (name, bytes, sha) = six_cases().remove(0);
+        let (head, book) = spot_book();
+        assert!(book.options.is_none());
+        let encoded = encode_6(head, &book).expect(&name);
+        assert_eq!(encoded, bytes);
+        assert_eq!(hex(&digest(&encoded)), sha);
+        let text = String::from_utf8(encoded).expect("JSON");
+        assert!(
+            !text.contains("options") && !text.contains("books"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn encoding_6_holds_a_listed_eth_book_by_its_typed_id() {
+        let (name, bytes, sha) = six_cases().remove(1);
+        let (head, mut book) = spot_book();
+        assert!(book.engine.enable_eth_spot());
+        let encoded = encode_6(head, &book).expect(&name);
+        assert_eq!(encoded, bytes);
+        assert_eq!(hex(&digest(&encoded)), sha);
+        assert!(
+            String::from_utf8(encoded)
+                .expect("JSON")
+                .contains(r#""books":{"ETH-USDT":""#)
+        );
+    }
+
+    #[test]
+    fn restoring_each_pinned_encoding_6_and_encoding_it_again_gives_the_same_bytes() {
+        let cases = six_cases();
+        assert_eq!(cases.len(), 3);
+        for (name, bytes, sha) in cases {
+            assert_eq!(hex(&digest(&bytes)), sha, "{name}");
+            let decoded = decode_6(&bytes).unwrap_or_else(|why| panic!("{name}: {why}"));
+            let (head, mut book) = encoding4::parts(&decoded.state).expect("the parts");
+            restore_books(&mut book.engine, &decoded.books)
+                .unwrap_or_else(|why| panic!("{name}: {why}"));
+            assert_eq!(encode_6(head, &book).expect(&name), bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn option_state_that_differs_from_the_opening_state_is_written_and_read_back() {
+        let (head, mut book) = spot_book();
+        let upgraded = fbx_journal::UtcMicros::new(1_793_836_800_000_000);
+        book.options = Some(Options::new(house(), upgraded));
+        let opening = encode_6(head, &book).expect("an opening state");
+        assert_eq!(
+            opening,
+            six_cases().remove(0).1,
+            "the opening state has one byte form"
+        );
+        let mut funded = Options::new(house(), upgraded);
+        funded.mark_funded(house());
+        book.options = Some(funded.clone());
+        let bytes = encode_6(head, &book).expect("a funded house");
+        assert_ne!(bytes, opening);
+        assert!(
+            String::from_utf8(bytes.clone())
+                .expect("JSON")
+                .contains(r#""options":{"#)
+        );
+        let decoded = decode_6(&bytes).expect("reads back");
+        assert_eq!(decoded.options, Some(funded));
+        assert!(decoded.books.is_empty());
+    }
+
+    #[test]
+    fn encoding_6_refuses_a_second_byte_form_or_an_unlisted_book() {
+        let (_, bytes, _) = six_cases().remove(1);
+        let text = String::from_utf8(bytes.clone()).expect("JSON");
+        let upgraded = fbx_journal::UtcMicros::new(1_793_836_800_000_000);
+        let opening = serde_json::to_value(Options::new(house(), upgraded))
+            .expect("JSON")
+            .to_string();
+        let with_opening = text.replacen(
+            r#""format":6"#,
+            &format!(r#""format":6,"options":{opening}"#),
+            1,
+        );
+        decode_6(with_opening.as_bytes())
+            .expect_err("an options member equal to the opening state");
+        decode_6(text.replace("ETH-USDT", "SOL-USDT").as_bytes())
+            .expect_err("a book that is not listed");
+        decode_6(text.replacen(",\"spot_format\":4", "", 1).as_bytes())
+            .expect_err("a missing member");
+        let mut loose = bytes;
+        loose.insert(0, b' ');
+        decode_6(&loose).expect_err("bytes that are not the canonical form");
+        let decoded = decode_6(text.as_bytes()).expect("the pinned bytes");
+        let (_, mut book) = spot_book();
+        let mut tampered = decoded.books.clone();
+        tampered.get_mut("ETH-USDT").expect("ETH").pop();
+        restore_books(&mut book.engine, &tampered).expect_err("state bytes that are cut short");
+        assert!(
+            book.engine
+                .market(fbx_core::engine::SpotMarket::EthUsdt)
+                .is_none()
         );
     }
 }

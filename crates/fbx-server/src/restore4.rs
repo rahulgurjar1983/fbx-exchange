@@ -96,7 +96,6 @@ pub(crate) async fn restore_with_options(db: &mut JournalDb, v: &Value, options:
         Body::FormatUpgrade { custody, .. } => (custody.clone(), true),
         Body::Launch { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -291,7 +290,6 @@ async fn scan(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::Option(_)
             | Body::EthSpot(_)
             | Body::BookListed
@@ -340,7 +338,6 @@ fn markets_of(r: &Record) -> Option<(MarketLimits, &fbx_journal::Limits)> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -469,7 +466,6 @@ async fn confirmed_at(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::Option(_)
             | Body::EthSpot(_)
             | Body::BookListed
@@ -575,7 +571,6 @@ async fn baseline_and_fees(
         Body::FormatUpgrade { opening, .. } => *opening,
         Body::Launch { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -669,7 +664,6 @@ async fn newest(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::Option(_)
             | Body::EthSpot(_)
             | Body::BookListed

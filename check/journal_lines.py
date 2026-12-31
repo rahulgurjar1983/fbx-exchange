@@ -3274,9 +3274,394 @@ def check_kill_switches(path):
     return fails + run_doc(doc, [f"kill-switch journal {j['name']}" for j in doc["journals"]], named_states=named)
 
 
+LINES_FORMAT_3 = TESTS / "record_lines_format3.json"
+LINES_FORMAT_3_SHAPE = TESTS / "record_lines_format3_shape.json"
+F3_DEC = re.compile(r"(0|[1-9][0-9]*)")
+F3_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+F3_SERIES = re.compile(r"btc-([0-9]{4})([0-9]{2})([0-9]{2})-([01][0-9]|2[0-3])([0-5][0-9])-([1-9][0-9]{0,12})-c")
+F3_HEX32 = re.compile(r"[0-9a-f]{32}")
+F3_HEX64 = re.compile(r"[0-9a-f]{64}")
+F3_CENTS_MAX = 10**14
+F3_TICKS_MAX = 10**11
+F3_STRIKE_MAX = 10**12
+F3_LOTS_MAX = 8
+F3_COVER_SATS = 100_000
+F3_ETH_LISTING = {
+    "base": "ETH", "book": "ETH-USDT", "collar_bps": 1000, "lot": "100000000000000", "max_lots": 20000, "max_open_per_account": 20,
+    "max_price": 10_000_000, "max_value": "10000000000", "min_price": 1, "quote": "USDT", "taker_fee": "4000", "tick": 10000,
+}
+F3_UPGRADE_KEYS = {"from_format", "parent_gen", "parent_hash", "parent_seq", "settlement_house"}
+F3_ORDER_KEYS = {"book", "client_id", "cover", "effect", "limit_ticks", "lots", "mark_seq", "tif"}
+F3_KEYS = {
+    "option_sample": {"clock_healthy", "slot", "sources"},
+    "option_listed": {"book", "cutoff", "expiry", "index_cents", "phase", "sample"},
+    "option_mark": {"band_ticks", "book", "index_cents", "mark_ticks", "model_version", "sample", "volatility_ppm"},
+    "option_order": F3_ORDER_KEYS,
+    "option_reserve": {"book", "btc_sats", "long_lots", "order", "short_lots", "usdt_micros"},
+    "option_skip_range": {"book", "first", "last", "reason"},
+    "option_seal": {"book", "commitment", "mark_seq", "model_version", "reference_ticks", "scheduled"},
+    "option_order_change": {"book", "cancel_all", "change", "order", "queued", "queued_at"},
+    "option_outcome": {"batch", "book", "hold", "last_seq", "lots", "price_ticks"},
+    "option_fill": {"batch", "book", "fee_micros", "lots", "order", "price_ticks"},
+    "option_position": {"action", "book", "contracts", "lot", "order", "side"},
+    "option_rotation": {"batch", "book", "rotation"},
+    "option_cutoff": {"book", "cutoff", "last_seq"},
+    "option_fixing": {"earlier_failures", "evaluated_at", "evidence", "expiry", "price_cents", "step", "valid_slots"},
+    "option_settlement": {"book", "contracts", "fixing", "last_seq", "payout_micros"},
+    "option_exercise": {"book", "contracts", "lot", "payout_micros", "side"},
+    "option_conversion": {"book", "in_kind_sats", "long_lot", "long_ordinal", "lot", "ordinal", "sats", "usdt_micros"},
+    "option_balance": {"asset", "available", "book", "order_reserved", "position_reserved"},
+    "option_archived": {"book", "settlement"},
+    "option_order_rejected": F3_ORDER_KEYS | {"reason"},
+}
+F3_NO_ACCOUNT = {"option_sample", "option_listed", "option_mark", "option_skip_range", "option_seal", "option_outcome", "option_cutoff", "option_fixing", "option_settlement", "option_archived"}
+F3_SKIP = {"clock", "records", "outcome", "late", "restart", "market_halted"}
+F3_REJECTION = {"capacity", "no_reference", "collar", "cutoff", "over_reserve", "stale_position", "self_trade", "uncovered", "invalid_order", "price_domain", "house_float"}
+F3_CHANGE = {"cancel", "expire", "already_filled", "already_expired", "already_cancelled"}
+F3_FAILURES = {"coverage", "gap", "anchor", "disabled", "deadline"}
+
+
+def f3_time(value):
+    if not isinstance(value, str) or F3_TIME.fullmatch(value) is None:
+        return None
+    try:
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+
+
+def f3_dec(value, high=2**128 - 1):
+    if not isinstance(value, str) or F3_DEC.fullmatch(value) is None:
+        return None
+    number = int(value)
+    return number if number <= high else None
+
+
+def f3_int(value):
+    return value if type(value) is int and 0 <= value <= LIMIT else None
+
+
+def f3_series_expiry(value):
+    match = F3_SERIES.fullmatch(value) if isinstance(value, str) else None
+    if match is None or int(match.group(6)) > F3_STRIKE_MAX:
+        return None
+    year, month, day, hour, minute = (int(match.group(i)) for i in range(1, 6))
+    try:
+        return datetime.datetime(year, month, day, hour, minute)
+    except ValueError:
+        return None
+
+
+def f3_quote_decimal(value):
+    if not isinstance(value, str):
+        return None
+    whole, _, fraction = value.partition(".")
+    ok = (
+        whole.isascii() and whole.isdigit() and (whole == "0" or not whole.startswith("0"))
+        and int(whole) <= 10**12 and (int(whole) < 10**12 or not fraction and "." not in value)
+        and len(fraction) <= 12 and (fraction == "" or fraction.isascii() and fraction.isdigit())
+        and ("." not in value or fraction != "" and not fraction.endswith("0"))
+        and (whole != "0" or fraction != "")
+    )
+    return (len(whole), whole, fraction) if ok else None
+
+
+def f3_sources_problems(sources, healthy, slot):
+    problems = []
+    if not isinstance(sources, list) or len(sources) != 2:
+        return ["a sample has exactly two sources"]
+    for source in sources:
+        status = source.get("status") if isinstance(source, dict) else None
+        if status == "quote":
+            quote = {"ask", "ask_size_sats", "bid", "bid_size_sats", "provider_time", "received_time", "sequence", "status"}
+            bid, ask = f3_quote_decimal(source.get("bid")), f3_quote_decimal(source.get("ask"))
+            ok = (
+                set(source) == quote and healthy is True and bid is not None and ask is not None and bid <= ask
+                and (f3_dec(source["bid_size_sats"]) or 0) > 0 and (f3_dec(source["ask_size_sats"]) or 0) > 0
+                and (source["sequence"] is None or f3_int(source["sequence"]) is not None)
+                and f3_time(source["provider_time"]) is not None and f3_time(source["received_time"]) is not None
+                and slot is not None and f3_time(source["provider_time"]) <= slot and f3_time(source["received_time"]) <= slot
+            )
+            if not ok:
+                problems.append("a quote source is an ordered exact decimal pair within the price domain, with positive sizes, from a healthy clock and not after its slot")
+        elif status == "missing":
+            if set(source) != {"status"}:
+                problems.append("a missing source has only its status")
+        elif status in ("stale", "invalid", "out_of_domain"):
+            if set(source) != {"status"} or healthy is not True:
+                problems.append("a stale, invalid or out-of-domain source has only its status and needs a healthy clock")
+        else:
+            problems.append(f"a source's status is quote, missing, stale, invalid or out_of_domain, not {status!r}")
+    return problems
+
+
+def f3_option_problems(kind, body, seq, time, account):
+    keys = F3_KEYS.get(kind)
+    if keys is None:
+        return [f"{kind} is not a format-3 option kind"]
+    if not isinstance(body, dict) or set(body) != keys:
+        return [f"{kind} has exactly its fields"]
+    if (account is not None) != (kind not in F3_NO_ACCOUNT):
+        return [f"{kind} has the account scope of its kind"]
+    earlier = lambda n: f3_int(n) is not None and 1 <= n < seq
+    group_end = lambda n: f3_int(n) is not None and n >= seq
+    price = lambda n, high: n is not None and 1 <= n <= high
+    book = f3_series_expiry(body["book"]) if "book" in body else None
+    if "book" in body and book is None:
+        return [f"{kind} names a series id: btc-date-time-strike-c with a whole-USDT strike up to 10^12"]
+    lots = lambda key: f3_dec(body[key], F3_LOTS_MAX)
+    problems = []
+
+    def need(ok, what):
+        if not ok:
+            problems.append(what)
+
+    if kind == "option_sample":
+        slot = f3_time(body["slot"])
+        need(type(body["clock_healthy"]) is bool and slot is not None and slot <= time and body["slot"].endswith(":30.000000Z"), "a sample's slot is a :30 instant not after the record")
+        problems += f3_sources_problems(body["sources"], body["clock_healthy"], slot)
+    elif kind == "option_listed":
+        cutoff, expiry = f3_time(body["cutoff"]), f3_time(body["expiry"])
+        need(expiry == book and cutoff is not None and cutoff < book and time < cutoff and body["phase"] == 0 and type(body["phase"]) is int, "a listing's expiry is its series', its cutoff earlier and later than the record, phase 0")
+        need(price(f3_dec(body["index_cents"]), F3_CENTS_MAX) and earlier(body["sample"]), "a listing's index is in the domain and its sample earlier")
+    elif kind == "option_mark":
+        band = body["band_ticks"]
+        low, high = (f3_dec(x) for x in band) if isinstance(band, list) and len(band) == 2 else (None, None)
+        need(earlier(body["sample"]) and body["model_version"] == 1 and type(body["model_version"]) is int, "a mark names an earlier sample and model 1")
+        need(price(f3_dec(body["index_cents"]), F3_CENTS_MAX) and f3_int(body["volatility_ppm"]) is not None and 300_000 <= body["volatility_ppm"] <= 2_000_000, "a mark's index and volatility are in the domain")
+        mark = f3_dec(body["mark_ticks"])
+        need(mark is not None and mark <= F3_TICKS_MAX and low is not None and high is not None and 0 < low <= high <= F3_TICKS_MAX, "a mark and its band are premium ticks within the domain")
+    elif kind == "option_skip_range":
+        first, last = f3_time(body["first"]), f3_time(body["last"])
+        need(first is not None and last is not None and first <= last and last <= time and last < book and body["reason"] in F3_SKIP, "a skip range is ordered, not after the record, before expiry, with a named reason")
+    elif kind in ("option_order", "option_order_rejected"):
+        effect, cover = body["effect"], body["cover"]
+        need(effect in ("open_long", "open_short", "close_long", "close_short") and body["tif"] in ("gtc", "ioc"), "an order names its effect and time in force")
+        need(cover is None or cover == {"kind": "btc"}, "a cover is BTC")
+        need((effect == "open_short") == (cover is not None), "only an opening short names a cover")
+        need(f3_int(body["client_id"]) is not None and lots("lots") is not None and 1 <= lots("lots") <= F3_LOTS_MAX, "an order has 1 to 8 lots as a canonical string")
+        if kind == "option_order":
+            need(price(f3_dec(body["limit_ticks"]), F3_TICKS_MAX) and earlier(body["mark_seq"]), "an order's limit is a premium in the domain and its mark earlier")
+        else:
+            limit = body["limit_ticks"]
+            need(limit is None or (f3_dec(limit) is not None and f3_dec(limit) <= F3_TICKS_MAX), "a refused limit is null or in the domain")
+            need(body["mark_seq"] is None or earlier(body["mark_seq"]), "a refusal's mark is null or earlier")
+            need(body["reason"] in F3_REJECTION and (limit is None) == (body["reason"] == "price_domain"), "a refusal names its reason, and a price_domain refusal carries no limit")
+    elif kind == "option_reserve":
+        need(earlier(body["order"]) and all(f3_dec(body[k]) is not None for k in ("btc_sats", "long_lots", "short_lots", "usdt_micros")), "a reserve names an earlier order and canonical amounts")
+    elif kind == "option_seal":
+        scheduled, mark_seq, ref = f3_time(body["scheduled"]), body["mark_seq"], body["reference_ticks"]
+        need(isinstance(body["commitment"], str) and F3_HEX64.fullmatch(body["commitment"]) is not None, "a commitment is 64 hex digits")
+        need(scheduled is not None and scheduled <= time and time < book and body["model_version"] == 1, "a seal is scheduled not after the record and before expiry, on model 1")
+        need(mark_seq is None or earlier(mark_seq), "a seal's mark is null or earlier")
+        need(ref is None or price(f3_dec(ref), F3_TICKS_MAX), "a seal's reference is a premium in the domain")
+        need((ref is None) == (mark_seq is None), "a seal has a reference exactly when it has a mark")
+    elif kind == "option_outcome":
+        price_ticks, volume = body["price_ticks"], f3_dec(body["lots"])
+        need(earlier(body["batch"]) and volume is not None and (volume > 0) == (price_ticks is not None), "an outcome trades exactly when it has a price")
+        need(price_ticks is None or price(f3_dec(price_ticks), F3_TICKS_MAX), "an outcome's price is a premium in the domain")
+        need(body["hold"] is None or price_ticks is None, "a held outcome has no price")
+        need(group_end(body["last_seq"]), "an outcome's group ends at or after it")
+    elif kind == "option_fill":
+        need(earlier(body["batch"]) and earlier(body["order"]) and body["order"] < body["batch"], "a fill names an earlier batch and an order before it")
+        need(lots("lots") is not None and 1 <= lots("lots") <= F3_LOTS_MAX and price(f3_dec(body["price_ticks"]), F3_TICKS_MAX) and f3_dec(body["fee_micros"]) is not None, "a fill's lots, price and fee are in the domain")
+    elif kind == "option_position":
+        action = body["action"]
+        need(body["side"] in ("long", "short") and action in ("open", "close"), "a position names its side and action")
+        need(earlier(body["order"]) and f3_dec(body["contracts"], F3_LOTS_MAX) is not None and 1 <= f3_dec(body["contracts"], F3_LOTS_MAX) <= F3_LOTS_MAX, "a position names an earlier order and 1 to 8 contracts")
+        need((body["lot"] == seq) if action == "open" else earlier(body["lot"]), "an opening position's lot is its own record and a closing one's is earlier")
+    elif kind == "option_rotation":
+        need(earlier(body["batch"]) and f3_int(body["rotation"]) is not None and body["rotation"] > 0, "a rotation names an earlier batch and a positive number")
+    elif kind == "option_cutoff":
+        cutoff = f3_time(body["cutoff"])
+        need(cutoff is not None and cutoff < book and cutoff <= time and group_end(body["last_seq"]), "a cutoff is before expiry and not after the record, its group ending at or after it")
+    elif kind == "option_fixing":
+        expiry, evaluated, step, failures = f3_time(body["expiry"]), f3_time(body["evaluated_at"]), body["step"], body["earlier_failures"]
+        need(expiry is not None and evaluated is not None and evaluated <= time and body["expiry"].endswith(":00.000000Z") and body["evaluated_at"].endswith(":00.000000Z"), "a fixing's instants are whole minutes, the decision not after the record")
+        timing = expiry is not None and evaluated is not None and (
+            (step in (1, 2, 4) and evaluated == expiry) or (step == 6 and evaluated > expiry) or (step == 7 and evaluated >= expiry))
+        need(timing, "a fixing's step and decision time agree")
+        ladder = {0: {"coverage", "gap"}, 1: {"coverage", "gap"}, 2: {"disabled"}, 3: {"anchor"}, 4: {"disabled"}, 5: {"deadline"}}
+        need(isinstance(failures, list) and type(step) is int and step - 1 == len(failures) and all(i in ladder and f in ladder[i] for i, f in enumerate(failures)), "a fixing lists the failures of exactly the rungs before its own")
+        need(price(f3_dec(body["price_cents"]), F3_CENTS_MAX), "a fixing's price is in the domain")
+        valid = body["valid_slots"]
+        need(f3_int(valid) is not None and valid < 2**30 and (step not in (4, 7) or valid == 0), "a fixing's slot mask is below 2^30, and an anchor or last-resort rung has none")
+        evidence = body["evidence"]
+        need(isinstance(evidence, list) and evidence and all(f3_int(n) is not None for n in evidence) and earlier(evidence[0]) and earlier(evidence[-1]) and all(a < b for a, b in zip(evidence, evidence[1:])), "a fixing's evidence is rising and earlier")
+    elif kind == "option_settlement":
+        need(earlier(body["fixing"]) and group_end(body["last_seq"]), "a settlement names an earlier fixing and its group ends at or after it")
+        need(f3_dec(body["contracts"]) is not None and f3_dec(body["payout_micros"]) is not None, "a settlement's amounts are canonical")
+    elif kind == "option_exercise":
+        need(earlier(body["lot"]) and body["side"] in ("long", "short"), "an exercise names an earlier lot")
+        need(f3_dec(body["contracts"], F3_LOTS_MAX) is not None and 1 <= f3_dec(body["contracts"], F3_LOTS_MAX) <= F3_LOTS_MAX and f3_dec(body["payout_micros"]) is not None, "an exercise has 1 to 8 contracts")
+    elif kind == "option_conversion":
+        sats, kinds = f3_dec(body["sats"]), f3_dec(body["in_kind_sats"])
+        need(earlier(body["lot"]) and earlier(body["long_lot"]) and body["lot"] != body["long_lot"], "a conversion pairs two distinct earlier lots")
+        need(all(f3_int(body[k]) is not None and body[k] < F3_LOTS_MAX for k in ("ordinal", "long_ordinal")), "a conversion's ordinals are below 8")
+        need(sats is not None and kinds is not None and sats + kinds <= F3_COVER_SATS and f3_dec(body["usdt_micros"]) is not None, "a conversion pays within the cover")
+    elif kind == "option_balance":
+        need(body["asset"] in ("BTC", "USDT") and all(f3_dec(body[k]) is not None for k in ("available", "order_reserved", "position_reserved")), "a balance names its asset and canonical amounts")
+    elif kind == "option_archived":
+        need(earlier(body["settlement"]), "an archive names an earlier settlement")
+    elif kind == "option_order_change":
+        change, queued, queued_at, cancel_all, order = body["change"], body["queued"], body["queued_at"], body["cancel_all"], body["order"]
+        need(isinstance(change, dict) and set(change) == {"kind"} and change["kind"] in F3_CHANGE, "an order change is one of cancel, expire and the three terminal results")
+        kind_name = change.get("kind") if isinstance(change, dict) else None
+        need(type(queued) is bool and earlier(order), "a change names an earlier order")
+        need(queued_at is None or (earlier(queued_at) and queued_at > order and queued is False), "a drained response names an earlier queue record after its order")
+        need(cancel_all is None or (earlier(cancel_all) and cancel_all > order and queued_at is None and kind_name == "cancel"), "a cancel-all link names an earlier record and a cancel")
+        need(queued is not True or kind_name == "cancel", "only a cancel is queued")
+        need(kind_name != "expire" or queued_at is None, "an expiry is not a drained response")
+    return problems
+
+
+def f3_envelope_problems(record, item):
+    problems = []
+    if canonical(record) != item["line"]:
+        problems.append("canonical form")
+    if "hash" in item and hashlib.sha256(item["line"].encode()).hexdigest() != item["hash"]:
+        problems.append("hash")
+    if set(record) != {"account", "body", "fmt", "gen", "kind", "prev", "seq", "time"} or not isinstance(record["body"], dict):
+        problems.append("fields")
+        return problems
+    if not all(abs(n) <= LIMIT for n in numbers(record)):
+        problems.append("integers within 2^53")
+    if type(record["fmt"]) is not int or record["fmt"] not in (2, 3):
+        problems.append("record format 2 or 3")
+    if f3_time(record["time"]) is None:
+        problems.append("the record's time has the record grammar")
+    if not (isinstance(record["gen"], str) and F3_HEX32.fullmatch(record["gen"])) or not (isinstance(record["prev"], str) and F3_HEX64.fullmatch(record["prev"])):
+        problems.append("generation and previous hash are lowercase hex")
+    if type(record["seq"]) is not int or record["seq"] < 1:
+        problems.append("a sequence number from 1")
+    if record["account"] is not None and not (isinstance(record["account"], str) and F3_HEX32.fullmatch(record["account"])):
+        problems.append("an account is null or 32 hex digits")
+    return problems
+
+
+def f3_upgrade_problems(record):
+    body = record["body"]
+    problems = []
+    if set(body) != F3_UPGRADE_KEYS:
+        return ["a format-3 format_upgrade has exactly from_format, parent_gen, parent_hash, parent_seq and settlement_house: the one start record (plan 1zzk, rule 46)"]
+    house = body["settlement_house"]
+    if not (isinstance(house, str) and F3_HEX32.fullmatch(house)) or house.startswith("ff"):
+        problems.append("the settlement house is a trading account, 32 hex digits outside the ff ledger range")
+    if body["from_format"] != 2 or type(body["from_format"]) is not int or record["fmt"] != 3 or record["account"] is not None:
+        problems.append("a format-3 format_upgrade is a format-3 record about no account, from format 2")
+    if not (isinstance(body["parent_gen"], str) and F3_HEX32.fullmatch(body["parent_gen"]) and isinstance(body["parent_hash"], str) and F3_HEX64.fullmatch(body["parent_hash"]) and type(body["parent_seq"]) is int and body["parent_seq"] > 0):
+        problems.append("the parent is a generation, a hash and a sequence number from 1")
+    return problems
+
+
+def f3_record_problems(record, item):
+    problems = f3_envelope_problems(record, item)
+    if problems and "fields" in problems:
+        return problems
+    kind, body, fmt = record["kind"], record["body"], record["fmt"]
+    time = f3_time(record["time"])
+    if kind == "format_upgrade":
+        problems += f3_upgrade_problems(record)
+    elif kind.startswith("option_"):
+        if fmt != 3 or time is None:
+            problems.append("an option kind is a format-3 record")
+        else:
+            problems += f3_option_problems(kind, body, record["seq"], time, record["account"])
+    elif kind == "book_listed" and fmt == 3:
+        if record["account"] is not None or body != F3_ETH_LISTING:
+            problems.append("a format-3 listing is the ETH-USDT row of plan 1zzl's table, about no account (rule L2)")
+    elif kind == "book_listed" and body.get("book") != "BTC-USDT":
+        problems.append("a format-2 listing is BTC-USDT's")
+    elif kind == "seal":
+        book = body.get("book")
+        want = {"BTC-USDT": 3 if fmt == 3 else 2, "ETH-USDT": 3}.get(book)
+        if book == "ETH-USDT" and fmt != 3:
+            problems.append("ETH-USDT exists only in record format 3")
+        if want is None or body.get("rule_version") != want or type(body.get("rule_version")) is not int:
+            problems.append("a seal names the rule version of its book: 3 for every spot book of format 3 and accepted only there, 2 in format 2")
+    elif kind == "snapshot" and fmt == 3 and body.get("format") != 6:
+        problems.append("a format-3 snapshot names encoding 6")
+    elif body.get("book") == "ETH-USDT" and fmt != 3:
+        problems.append("ETH-USDT exists only in record format 3")
+    return problems
+
+
+def f3_journal_problems(items):
+    problems = []
+    generations, hashes, tail, listed = {}, {}, None, set()
+    for n, item in enumerate(items, 1):
+        try:
+            record = json.loads(item["line"])
+        except ValueError:
+            return [f"line {n} is not JSON"]
+        found = [f"line {n}: {p}" for p in f3_record_problems(record, item)]
+        problems += found
+        if found and any("fields" in p for p in found):
+            return problems
+        gen, kind, body, fmt = record["gen"], record["kind"], record["body"], record["fmt"]
+        line_hash = hashlib.sha256(item["line"].encode()).hexdigest()
+        if tail is None:
+            if kind != "launch" or fmt != 2 or record["seq"] != 1 or record["prev"] != "0" * 64:
+                problems.append(f"line {n}: a journal starts with a format-2 launch at 1 after the zero hash")
+            generations[gen] = fmt
+        elif gen != tail[0]:
+            starts = kind == "format_upgrade" and gen not in generations
+            parent_ok = starts and (body.get("parent_gen"), body.get("parent_seq"), body.get("parent_hash")) == tail and record["prev"] == tail[2] and record["seq"] == tail[1] + 1
+            if not parent_ok or fmt != 3 or generations.get(tail[0]) != 2:
+                problems.append(f"line {n}: a format-3 generation starts only with the one format_upgrade, chained from the tail of a format-2 generation")
+            generations.setdefault(gen, fmt)
+        else:
+            if record["prev"] != tail[2] or record["seq"] != tail[1] + 1:
+                problems.append(f"line {n}: a record chains from the tail")
+            if kind in ("launch", "format_upgrade"):
+                problems.append(f"line {n}: {kind} starts a generation, which is already running")
+        if fmt != generations.get(gen):
+            problems.append(f"line {n}: a record carries its generation's format")
+        eth = body.get("book") == "ETH-USDT"
+        if kind == "book_listed" and eth:
+            if gen in listed:
+                problems.append(f"line {n}: ETH-USDT is listed once in a generation (plan 1zzl, rule L3)")
+            listed.add(gen)
+        elif eth and gen not in listed:
+            problems.append(f"line {n}: a record of ETH-USDT comes after its listing (plan 1zzl, rule L3)")
+        tail = (gen, record["seq"], line_hash)
+        hashes[(gen, record["seq"])] = line_hash
+    return problems
+
+
+def check_format_3(path):
+    fails = 0
+    doc = json.loads(path.read_text())
+    label = path.name
+
+    def report(ok, text):
+        nonlocal fails
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {label}: {text}")
+
+    if "lines" in doc:
+        problems = f3_journal_problems(doc["lines"])
+        report(not problems, f"its journal of {len(doc['lines'])} lines is valid: {'; '.join(problems[:3]) or 'ok'}")
+    for journal in doc.get("chains", []):
+        problems = f3_journal_problems(journal["lines"])
+        report(bool(problems) != journal["valid"], f"journal {journal['name']!r} is {'accepted' if journal['valid'] else 'refused'} ({journal['rule']}): {'; '.join(problems[:2]) or 'no problem found'}")
+    for key in ("accepted", "fixings", "wide_amounts"):
+        for item in doc.get(key, []):
+            record = json.loads(item["line"])
+            problems = f3_record_problems(record, item)
+            report(not problems, f"{key} {item.get('case', record['kind'])!r} is accepted: {'; '.join(problems[:2]) or 'ok'}")
+    for item in doc.get("refused", []):
+        record = json.loads(item["line"])
+        problems = f3_record_problems(record, item)
+        report(bool(problems), f"refused {item['case']!r} is refused: {'; '.join(problems[:1]) or 'ACCEPTED'}")
+    if "seal_preimage" in doc:
+        report(isinstance(doc["seal_preimage"], str) and doc["seal_preimage"].startswith(b"fbx-seal-v3".hex()), "the option book's seal preimage starts with the fbx-seal-v3 tag")
+    return fails
+
+
 def checks(args):
     lines, lines_2, lines_mainnet, lines_faucet, lines_pilot_eth, lines_kill_switches = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, LINES_PILOT_ETH, LINES_KILL_SWITCHES][len(args):]
-    return [(check_format_1, lines), (check_format_2, lines_2), (check_faucet, lines_faucet), (check_mainnet, lines_mainnet), (check_pilot_eth, lines_pilot_eth), (check_kill_switches, lines_kill_switches)]
+    return [(check_format_1, lines), (check_format_2, lines_2), (check_faucet, lines_faucet), (check_mainnet, lines_mainnet), (check_pilot_eth, lines_pilot_eth), (check_kill_switches, lines_kill_switches), (check_format_3, LINES_FORMAT_3), (check_format_3, LINES_FORMAT_3_SHAPE)]
 
 
 def main():

@@ -2,7 +2,7 @@ use fbx_core::engine::{EngineConfig, LOT_WEI};
 use fbx_core::{Lots, Price};
 use serde_json::{Value, json};
 
-use crate::{Body, JournalError, RULE_VERSION_2};
+use crate::{Body, JournalError, RULE_VERSION_3};
 
 /// The immutable journal name of ETH/USDT.
 pub const ETH_BOOK: &str = "ETH-USDT";
@@ -83,7 +83,6 @@ impl EthSpotRecord {
             "max_value": config.max_value.to_string(),
             "min_price": config.min_price.ticks(),
             "quote": "USDT",
-            "rule_version": RULE_VERSION_2,
             "taker_fee": config.taker_fee.to_string(),
             "tick": 10_000,
         })
@@ -109,7 +108,7 @@ impl EthSpotRecord {
         }
         let config = EngineConfig::eth_spot();
         if let Body::Seal { rule_version, .. } = body
-            && *rule_version != RULE_VERSION_2
+            && *rule_version != RULE_VERSION_3
         {
             return Err(JournalError::new(
                 "wrong ETH market rule version",
