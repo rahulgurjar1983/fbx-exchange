@@ -937,7 +937,12 @@ impl Series {
         debits: &Available,
     ) -> Result<Vec<Entry>, String> {
         let mut rows = Vec::new();
-        for (&key, &(previous, old_order, old_position)) in before {
+        let mut keys: Vec<_> = before.keys().copied().collect();
+        keys.sort_by_key(|&(owner, asset)| (owner, asset == Asset::Usdt));
+        for key in keys {
+            let Some(&(previous, old_order, old_position)) = before.get(&key) else {
+                continue;
+            };
             let (owner, asset) = key;
             let (order_reserved, position_reserved) = self.reserves(owner, asset);
             let available = previous
