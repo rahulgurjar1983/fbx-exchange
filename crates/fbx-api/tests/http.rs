@@ -23688,6 +23688,34 @@ async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed)
 }
 
 #[tokio::test]
+async fn a_seal_less_than_a_loop_tick_away_is_committed_by_the_jump_to_it() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    band_traders(&s, &clock, RecordFormat::One).await;
+    archived_to_the_head(&s, &clock).await;
+    let every = micros_of(MINUTE_SEALS);
+    let tick = micros_of(fbx_budget::TICK);
+    let near = tick / 4;
+    let to_boundary = every - clock.now_utc().get() % every;
+    let step = if to_boundary > near + tick {
+        to_boundary - near
+    } else {
+        to_boundary + every - near
+    };
+    clock.advance(Duration::from_micros(step));
+    s.app.beat_at_for_test(clock.monotonic()).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let aligned = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(
+        &admin,
+        "the seal a few ms away commits",
+        before + 1,
+        aligned,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn aligning_the_clock_returns_only_after_the_loop_has_beaten_past_the_jump() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     band_traders(&s, &clock, RecordFormat::One).await;
