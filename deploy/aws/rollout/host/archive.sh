@@ -2,8 +2,11 @@ set -euo pipefail
 set +e
 id="${1:-}"
 days="${2:-}"
-max="${3:-}"
-bound="${4:-}"
+keep="${3:-}"
+normal="${4:-}"
+backlog="${5:-}"
+backlog_kb="${6:-}"
+bound="${7:-}"
 root="${FBX_BACKUP_DIR:-/var/backups}"
 envfile="${FBX_HOST_ENV:-/opt/fbx/host.env}"
 prefix=host-backups
@@ -18,7 +21,7 @@ skip() {
   echo "ARCHIVE skipped: $*"
   finish
 }
-[[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ && "$days" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ && "$bound" =~ ^[0-9]+$ ]] || skip "bad arguments"
+[[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ && "$days" =~ ^[0-9]+$ && "$keep" =~ ^[0-9]+$ && "$normal" =~ ^[0-9]+$ && "$backlog" =~ ^[0-9]+$ && "$backlog_kb" =~ ^[0-9]+$ && "$bound" =~ ^[0-9]+$ ]] || skip "bad arguments"
 bucket="$(sed -nE 's/^FBX_DATABASE_BACKUP_BUCKET=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
 region="$(sed -nE 's/^FBX_DATABASE_BACKUP_REGION=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
 [ -n "$bucket" ] && [ -n "$region" ] || skip "the host names no backup bucket and region"
@@ -59,6 +62,17 @@ rows="$(for d in "$root"/fbx-*; do
   [ -n "$newest" ] || newest="$(stat -c %Y "$d")"
   echo "$newest ${d##*/}"
 done | sort -n)"
+total_kb=0
+for d in "$root"/fbx-*; do
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
+  total_kb=$((total_kb + $(du -sk "$d" | cut -f1)))
+done
+max="$normal"
+[ "$total_kb" -le "$backlog_kb" ] || max="$backlog"
+newest_names=" "
+if [ "$keep" -gt 0 ]; then
+  while read -r _ name; do newest_names="$newest_names$name "; done < <(tail -n "$keep" <<<"$rows")
+fi
 replaced=""
 while read -r _ name; do
   [ -n "$name" ] || continue
@@ -72,6 +86,7 @@ while read -r newest name; do
   [ "$done_count" -lt "$max" ] || break
   [ "$newest" -lt "$limit" ] || continue
   [ "$name" != "fbx-$id" ] && [ "$name" != "$replaced" ] || continue
+  case "$newest_names" in *" $name "*) continue ;; esac
   [[ "$name" =~ ^fbx-[A-Za-z0-9._-]+$ ]] || continue
   left=$((bound - ($(date +%s) - start)))
   if [ "$left" -le 0 ]; then

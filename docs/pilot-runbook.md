@@ -911,8 +911,10 @@ CA path is blocked, and PostgreSQL will fill its disk.
 ### Archived host backups
 
 Each release leaves a backup in `/var/backups/fbx-<rollout id>` on the pilot host. At the end of a
-release (U10, after the smoke passed) the rollout moves at most three backups whose newest file is
-older than seven days (`backup_archive_after_days` in `pilot-rollout.sh`) to the database backup
+release (U10, after the smoke passed) the rollout moves backups whose newest file is
+older than two days (`backup_archive_after_days` in `pilot-rollout.sh`) and which are not among the
+newest ten (`backup_keep_newest`), at most three a release, or six while the local backups total more
+than 15 GB (`backup_backlog_gb`), to the database backup
 bucket under `host-backups/`, oldest first: `<name>.tar.gz` and `<name>.manifest.json` (name,
 compression, bytes, sha256, files, uploaded_at, rollout). The local directory goes only after the object was
 downloaded again and its SHA-256 and byte count matched. The backup of the release just made and the

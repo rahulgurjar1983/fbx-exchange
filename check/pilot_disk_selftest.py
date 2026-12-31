@@ -184,7 +184,7 @@ def archive_packs_verifies_and_removes(tmp):
     h.make_backup("fbx-a4", 22)
     h.make_backup("fbx-young", 2)
     h.make_backup("fbx-live", 1)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if rc != 0 or not out.rstrip().endswith("DONE"):
         problems.append(f"archive.sh should finish with DONE and exit 0: {rc} {(out + err)[-300:]}")
     left = sorted(p.name for p in h.backups.iterdir())
@@ -220,18 +220,18 @@ def archive_never_touches_young_live_or_replaced_backups(tmp):
     h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-prev", 8)
     h.make_backup("fbx-live", 9)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     left = sorted(p.name for p in h.backups.iterdir())
     if rc != 0 or left != ["fbx-live", "fbx-prev"]:
         problems.append(f"only fbx-a1 may go: the live release's, the one it replaced (the newest other, even at 8 days) stay: {left} {(out + err)[-300:]}")
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if sorted(p.name for p in h.backups.iterdir()) != left:
         problems.append("a second run found more to remove")
     h2 = Host(tmp / "younger")
     h2.make_backup("fbx-live", 40)
     h2.make_backup("fbx-b", 6)
     h2.make_backup("fbx-c", 1)
-    h2.run(HOST / "archive.sh", "live", "7", "3", "600")
+    h2.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if sorted(p.name for p in h2.backups.iterdir()) != ["fbx-b", "fbx-c", "fbx-live"]:
         problems.append("a backup newer than the set number of days went")
     h3 = Host(tmp / "link")
@@ -239,7 +239,7 @@ def archive_never_touches_young_live_or_replaced_backups(tmp):
     h3.make_backup("fbx-keep", 2)
     h3.make_backup("fbx-real", 40)
     (h3.backups / "fbx-link").symlink_to(h3.backups / "fbx-real")
-    rc, out, err = h3.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h3.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if not (h3.backups / "fbx-link").is_symlink() and not (h3.backups / "fbx-real").exists() and "fbx-link" not in out:
         problems.append("a symbolic link was followed")
     script = (HOST / "archive.sh").read_text()
@@ -257,7 +257,7 @@ def archive_failures_leave_the_directory_alone(tmp):
         h.make_backup("fbx-recent", 2)
         before = sorted(p.name for p in d.iterdir())
         (h.s3 / "corrupt").write_text(mode)
-        rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+        rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
         if rc != 0 or not out.rstrip().endswith("DONE"):
             problems.append(f"{mode}: a failed check must not fail the script: {rc} {(out + err)[-200:]}")
         if not d.is_dir() or sorted(p.name for p in d.iterdir()) != before:
@@ -271,7 +271,7 @@ def archive_failures_leave_the_directory_alone(tmp):
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
     (h.s3 / "deny").write_text("")
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if rc != 0 or not d.is_dir() or "ARCHIVE skipped: no permission" not in out or not out.rstrip().endswith("DONE"):
         problems.append(f"a refused upload should skip with 'no permission' and keep the directory: {rc} {(out + err)[-300:]}")
     h = Host(tmp / "putfails")
@@ -279,7 +279,7 @@ def archive_failures_leave_the_directory_alone(tmp):
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
     (h.s3 / "put-fails").write_text("")
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out:
         problems.append(f"a failed upload should log and keep the directory: {rc} {(out + err)[-300:]}")
     if os.geteuid() != 0:
@@ -288,7 +288,7 @@ def archive_failures_leave_the_directory_alone(tmp):
         h.make_backup("fbx-live", 1)
         h.make_backup("fbx-recent", 2)
         (d / "part-1.dat").chmod(0)
-        rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+        rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
         (d / "part-1.dat").chmod(0o644)
         if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out or (h.s3 / "objects" / BUCKET / "host-backups" / "fbx-a1.manifest.json").exists():
             problems.append(f"a directory tar cannot read whole must not be taken for archived: {rc} {(out + err)[-300:]}")
@@ -297,14 +297,14 @@ def archive_failures_leave_the_directory_alone(tmp):
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
     (h.dk / "run-fails").write_text("")
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out or not out.rstrip().endswith("DONE"):
         problems.append(f"a container that cannot start should log and keep everything: {rc} {(out + err)[-300:]}")
     h = Host(tmp / "image")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600", extra={"FBX_AWS_CLI_IMAGE": "example/other:1"})
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600", extra={"FBX_AWS_CLI_IMAGE": "example/other:1"})
     if not d.is_dir() or "ARCHIVE fail fbx-a1" not in out:
         problems.append(f"the AWS CLI image is the one FBX_AWS_CLI_IMAGE names, and a wrong one keeps the directory: {(out + err)[-200:]}")
     body = (HOST / "archive.sh").read_text()
@@ -314,15 +314,64 @@ def archive_failures_leave_the_directory_alone(tmp):
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "0")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "0")
     if rc != 0 or not d.is_dir() or "time limit" not in out:
         problems.append(f"with no time left nothing should be packed: {rc} {(out + err)[-300:]}")
     h = Host(tmp / "badargs")
     d = h.make_backup("fbx-a1", 40)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "x", "3", "600")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "x", "0", "3", "6", "1000000000", "600")
     if rc != 0 or not d.is_dir() or not out.rstrip().endswith("DONE") or "ARCHIVE skipped" not in out:
         problems.append(f"bad arguments should skip, not remove: {rc} {(out + err)[-300:]}")
     check("any_failure_logs_why_keeps_the_local_directory_and_never_fails_the_script", problems)
+
+
+def archive_follows_the_two_day_and_newest_ten_rule(tmp):
+    problems = []
+    run = lambda h, keep="10", normal="6", backlog="6", gb="1000000000": h.run(HOST / "archive.sh", "live", "2", keep, normal, backlog, gb, "600")
+    h = Host(tmp / "fourteen")
+    names = ["fbx-live"] + [f"fbx-b{i:02d}" for i in range(2, 15)]
+    for i, name in enumerate(names):
+        h.make_backup(name, 0.1 + 0.35 * i)
+    rc, out, err = run(h)
+    left = sorted(p.name for p in h.backups.iterdir())
+    want = sorted(names[:10])
+    if rc != 0 or left != want:
+        problems.append(f"14 backups over five days: only those older than two days and outside the newest ten go (b11 to b14): {left} wanted {want} {(out + err)[-300:]}")
+    h = Host(tmp / "ten")
+    for i in range(10):
+        h.make_backup("fbx-live" if i == 0 else f"fbx-t{i}", 3 + i)
+    rc, out, err = run(h)
+    if rc != 0 or len(list(h.backups.iterdir())) != 10 or "ARCHIVE removed" in out:
+        problems.append(f"with ten backups nothing is archived whatever their age: {rc} {(out + err)[-200:]}")
+    h = Host(tmp / "eleven")
+    for i in range(11):
+        h.make_backup("fbx-live" if i == 0 else f"fbx-e{i:02d}", 3 + i)
+    run(h)
+    left = sorted(p.name for p in h.backups.iterdir())
+    if len(left) != 10 or "fbx-e10" in left:
+        problems.append(f"with eleven old backups the eleventh, oldest one goes: {left}")
+    h = Host(tmp / "protected")
+    h.make_backup("fbx-live", 40)
+    h.make_backup("fbx-prev", 39)
+    for i in range(10):
+        h.make_backup(f"fbx-n{i}", 0.1 + i * 0.1)
+    run(h)
+    if not (h.backups / "fbx-live").is_dir():
+        problems.append("the live release's backup went though old")
+    check("the_two_day_newest_ten_rule_picks_exactly_the_old_backups_outside_the_newest_ten", problems)
+
+
+def archive_takes_more_while_the_backups_are_big(tmp):
+    problems = []
+    for gb, want in (("1000000000", 3), ("100", 6)):
+        h = Host(tmp / f"batch-{gb}")
+        for i in range(21):
+            h.make_backup("fbx-live" if i == 0 else f"fbx-k{i:02d}", 3 + i, size=4000)
+        rc, out, err = h.run(HOST / "archive.sh", "live", "2", "10", "3", "6", gb, "600")
+        gone = out.count("ARCHIVE removed")
+        if rc != 0 or gone != want:
+            problems.append(f"with the switch at {gb} KB {want} should go: {gone} {(out + err)[-200:]}")
+    check("the_batch_is_three_and_six_while_the_local_backups_pass_the_switch", problems)
 
 
 def archive_cannot_delete_from_the_bucket(tmp):
@@ -446,7 +495,7 @@ def runbook_restore_commands_fetch_and_verify(tmp):
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
     original = {p.name: p.read_bytes() for p in d.iterdir()}
-    h.run(HOST / "archive.sh", "live", "7", "3", "600")
+    h.run(HOST / "archive.sh", "live", "7", "0", "3", "6", "1000000000", "600")
     if d.exists():
         problems.append("setup: fbx-a1 was not archived")
     dest = h.tmp / "restored"
@@ -475,8 +524,9 @@ def budget_names_the_bound_and_the_runbook_the_decision(tmp):
     rollout = (ROOT / "deploy" / "aws" / "pilot-rollout.sh").read_text()
     if "HOST_BACKUP_ARCHIVE_BOUND" not in rollout:
         problems.append("pilot-rollout.sh does not read HOST_BACKUP_ARCHIVE_BOUND from fbx-budget")
-    if len(re.findall(r"^backup_archive_after_days=7$", rollout, re.M)) != 1:
-        problems.append("pilot-rollout.sh should name the seven days once as backup_archive_after_days=7")
+    for setting_line in ("backup_archive_after_days=2", "backup_keep_newest=10", "backup_archive_max_dirs=3", "backup_archive_max_dirs_backlog=6", "backup_backlog_gb=15"):
+        if len(re.findall(rf"^{setting_line}$", rollout, re.M)) != 1:
+            problems.append(f"pilot-rollout.sh should name {setting_line} once")
     check("the_time_limit_is_in_fbx_budget_and_the_seven_days_are_named_once", problems)
 
 
@@ -487,7 +537,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         for test in (archive_packs_verifies_and_removes, archive_never_touches_young_live_or_replaced_backups, archive_failures_leave_the_directory_alone,
-                     archive_cannot_delete_from_the_bucket, disk_names_what_fills_the_disk, prune_removes_only_what_nothing_needs,
+                     archive_follows_the_two_day_and_newest_ten_rule, archive_takes_more_while_the_backups_are_big, archive_cannot_delete_from_the_bucket, disk_names_what_fills_the_disk, prune_removes_only_what_nothing_needs,
                      ops_prints_the_backups_and_lists_both_places, runbook_restore_commands_fetch_and_verify,
                      budget_names_the_bound_and_the_runbook_the_decision):
             test(tmp)

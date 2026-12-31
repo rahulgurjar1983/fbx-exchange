@@ -18,8 +18,11 @@ domain=pilot.fbatchex.com
 repos=(fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres)
 declare -A image_var=([fbx-exchange]=FBX_EXCHANGE_IMAGE [fbx-minio]=FBX_MINIO_IMAGE [fbx-chrony]=FBX_CHRONY_IMAGE [fbx-front]=FBX_FRONT_IMAGE [fbx-postgres]=FBX_POSTGRES_IMAGE)
 free_kb_min=3145728
-backup_archive_after_days=7
+backup_archive_after_days=2
+backup_keep_newest=10
 backup_archive_max_dirs=3
+backup_archive_max_dirs_backlog=6
+backup_backlog_gb=15
 watch_wait_s=420
 watch_every_s=10
 io_avg60_max=20
@@ -1139,7 +1142,7 @@ tidy_host() {
   while IFS= read -r line; do refs+=("$line"); done < <(sed -nE 's/^FACT image FBX_[A-Z0-9_]*_IMAGE=(.+)$/\1/p' "$rolldir/before/facts.txt" 2>/dev/null)
   if out="$(host_script prune ${refs[@]+"${refs[@]}"} 2>&1)"; then printf '%s\n' "$out" | tee "$rolldir/prune.txt"; else echo "WARN the host could not prune its images: $(tail -n 1 <<<"$out")" >&2; fi
   if bound="$(budget_seconds HOST_BACKUP_ARCHIVE_BOUND)"; then
-    if out="$(host_script archive "$id" "$backup_archive_after_days" "$backup_archive_max_dirs" "$bound" 2>&1)"; then printf '%s\n' "$out" | tee "$rolldir/archive.txt"; else echo "WARN the host could not archive old backups: $(tail -n 1 <<<"$out")" >&2; fi
+    if out="$(host_script archive "$id" "$backup_archive_after_days" "$backup_keep_newest" "$backup_archive_max_dirs" "$backup_archive_max_dirs_backlog" "$((backup_backlog_gb * 1048576))" "$bound" 2>&1)"; then printf '%s\n' "$out" | tee "$rolldir/archive.txt"; else echo "WARN the host could not archive old backups: $(tail -n 1 <<<"$out")" >&2; fi
   else
     echo "WARN fbx-budget names no HOST_BACKUP_ARCHIVE_BOUND, so no backup is archived" >&2
   fi
