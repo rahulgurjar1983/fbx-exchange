@@ -19283,6 +19283,7 @@ async fn archived_to_the_head(s: &Server, clock: &Arc<ManualClock>) {
         }),
     )
     .await;
+    s.app.beat_at_for_test(clock.monotonic()).await;
 }
 
 async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
