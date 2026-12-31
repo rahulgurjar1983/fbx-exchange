@@ -45,6 +45,10 @@ impl LedgerAccount {
         }
     }
 
+    pub(crate) const fn eth_balances(&self) -> (u128, u128) {
+        (self.eth_available, self.eth_reserved)
+    }
+
     const fn balances(&mut self, asset: Asset) -> (&mut u128, &mut u128) {
         match asset {
             Asset::Btc => (&mut self.funds.btc_available, &mut self.funds.btc_reserved),
@@ -102,6 +106,13 @@ impl Ledger {
             .get(&account)
             .map(|a| a.funds)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn set_eth_funds(&mut self, account: AccountId, available: u128, reserved: u128) {
+        if let Some(a) = self.accounts.get_mut(&account) {
+            a.eth_available = available;
+            a.eth_reserved = reserved;
+        }
     }
 
     pub(crate) fn eth_funds(&self, account: AccountId) -> (u128, u128) {

@@ -163,16 +163,19 @@ impl Named for Gone {
 enum HeldAsset {
     Btc,
     Usdt,
+    Eth,
 }
 
 impl Named for HeldAsset {
     const WHAT: &'static str = "held_asset";
     const ALL: &'static [Self] = &[Self::Btc, Self::Usdt];
+    const LATER: &'static [Self] = &[Self::Eth];
 
     fn text(self) -> &'static str {
         match self {
             Self::Btc => "BTC",
             Self::Usdt => "USDT",
+            Self::Eth => "ETH",
         }
     }
 }
@@ -671,6 +674,87 @@ fn rising<T: PartialOrd>(what: &str, keys: impl Iterator<Item = T>) -> Result<()
     Ok(())
 }
 
+/// A listed spot book other than BTC/USDT as encoding 6 holds it: its auction state in encoding
+/// 3's engine shape, carrying only remembered answers in its accounts and no fees, and the
+/// paper balances of its base asset, `(account, available, reserved)` by account rising.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpotBookWire {
+    engine: EngineWire,
+    funds: Vec<(Id16, u128, u128)>,
+}
+
+impl SpotBookWire {
+    fn check(&self) -> Result<(), String> {
+        self.engine.check()?;
+        if self.engine.fee_account != 0 {
+            return Err("a spot book holds no fees: they are the exchange's".to_owned());
+        }
+        for (_, account) in &self.engine.accounts {
+            let f = &account.funds;
+            if f.btc_available != 0
+                || f.btc_reserved != 0
+                || f.usdt_available != 0
+                || f.usdt_reserved != 0
+                || account.faucet_day.is_some()
+            {
+                return Err("a spot book's account holds only its answers".to_owned());
+            }
+        }
+        rising("funds", self.funds.iter().map(|(a, _, _)| *a))?;
+        Ok(())
+    }
+}
+
+/// The bytes encoding 6 holds for a listed spot book: the CBOR of its state, in the shape of
+/// [`SpotBookWire`].
+///
+/// # Errors
+///
+/// Fails if a number does not fit the encoding or the state is one the writer could not have
+/// made.
+pub(crate) fn spot_book_bytes(
+    state: EngineState,
+    funds: Vec<(AccountId, u128, u128)>,
+) -> Result<Vec<u8>, String> {
+    let wire = SpotBookWire {
+        engine: EngineWire::from_state(state)?,
+        funds: funds
+            .into_iter()
+            .map(|(id, available, reserved)| (account(id), available, reserved))
+            .collect(),
+    };
+    wire.check()?;
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&wire, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Reads [`spot_book_bytes`]: the bytes must decode, be exactly the bytes the encoder writes
+/// for what they decode to, and pass every check.
+///
+/// # Errors
+///
+/// Names the first check failed.
+pub(crate) fn spot_book_from_bytes(
+    bytes: &[u8],
+) -> Result<(EngineState, Vec<(AccountId, u128, u128)>), String> {
+    let wire: SpotBookWire =
+        ciborium::from_reader(bytes).map_err(|e| format!("unreadable: {e}"))?;
+    let mut again = Vec::new();
+    ciborium::into_writer(&wire, &mut again).map_err(|e| format!("unreadable: {e}"))?;
+    if again != bytes {
+        return Err("not the canonical bytes for the book state they hold".to_owned());
+    }
+    wire.check()?;
+    let funds = wire
+        .funds
+        .iter()
+        .map(|(id, available, reserved)| (account_id(*id), *available, *reserved))
+        .collect();
+    Ok((wire.engine.into_state()?, funds))
+}
+
 /// The book's map as encoding 3 writes it, which encoding 4 holds as its `book` (record format
 /// 2, section 6).
 pub(crate) fn book_bytes(book: &Book) -> Result<Vec<u8>, String> {
@@ -699,6 +783,13 @@ pub(crate) fn book_from_bytes(bytes: &[u8], config: EngineConfig) -> Result<Book
 impl BookWire {
     fn into_book(self, config: EngineConfig) -> Result<Book, String> {
         let state = self.engine.into_state()?;
+        if state
+            .live
+            .values()
+            .any(|live| matches!(live.open.held, Held::Eth(_)))
+        {
+            return Err("an ETH reserve requires snapshot encoding 6".to_owned());
+        }
         let latest = self.placed.iter().map(|(_, _, p)| p.position().seq()).max();
         let accepted = self
             .placed
@@ -1224,7 +1315,7 @@ impl OpenWire {
         let (asset, amount) = match o.held {
             Held::Usdt(micros) => (HeldAsset::Usdt, micros),
             Held::Btc(sats) => (HeldAsset::Btc, u128::from(sats)),
-            Held::Eth(_) => return Err("an ETH reserve requires snapshot encoding 6".to_owned()),
+            Held::Eth(wei) => (HeldAsset::Eth, wei),
         };
         Ok(Self {
             id: order_id(o.id)?,
@@ -1256,6 +1347,7 @@ impl OpenWire {
             held: match self.held.asset.0 {
                 HeldAsset::Usdt => Held::Usdt(self.held.amount),
                 HeldAsset::Btc => Held::Btc(small("a held reserve", self.held.amount)?),
+                HeldAsset::Eth => Held::Eth(self.held.amount),
             },
             fee_reserved: self.fee_reserved,
             queued: Vec::new(),

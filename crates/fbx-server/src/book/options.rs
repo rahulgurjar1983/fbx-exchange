@@ -319,6 +319,21 @@ impl Options {
         self.confirmed
     }
 
+    /// Whether no sample, series, answer or archive was ever recorded: a generation that has
+    /// listed nothing, so there is nothing to recover at a start.
+    pub(crate) fn dormant(&self) -> bool {
+        self.samples.is_empty()
+            && self.series.is_none()
+            && self.answers.is_empty()
+            && self.archived.is_empty()
+    }
+
+    /// Whether this is the state the format-3 upgrade leaves, which a snapshot does not hold
+    /// because the chain gives it back: dormant and the house not yet funded.
+    pub(crate) fn is_opening(&self) -> bool {
+        self.dormant() && !self.funded
+    }
+
     pub(crate) fn check(&self, ledger: &TradingLedger) -> Result<(), String> {
         if !ledger.has_account(self.house) || self.house.get().to_be_bytes()[0] == 0xff {
             return Err("encoding 6 settlement account is not a trading account".to_owned());

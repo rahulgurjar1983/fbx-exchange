@@ -194,7 +194,6 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -364,7 +363,6 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -455,7 +453,6 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -569,7 +566,6 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -645,7 +641,6 @@ fn order_value(body: &Body) -> Option<Value> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed

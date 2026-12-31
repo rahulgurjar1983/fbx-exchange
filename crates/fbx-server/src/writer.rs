@@ -910,6 +910,9 @@ impl Writer {
     }
 
     async fn recover_options(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+        if self.book.options.as_ref().is_none_or(Options::dormant) {
+            return Ok(());
+        }
         if self
             .book
             .options

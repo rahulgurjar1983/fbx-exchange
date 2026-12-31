@@ -145,7 +145,6 @@ impl Final {
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::Option(_)
             | Body::EthSpot(_)
             | Body::BookListed

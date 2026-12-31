@@ -102,11 +102,6 @@ pub enum Body {
     },
     /// An option-specific record of format 3.
     Option(Box<OptionEvent>),
-    /// A rail-free spot generation inheriting the terms of its format-2 parent.
-    SpotUpgrade {
-        /// The cut from which the format-3 generation continues.
-        parent: Checkpoint,
-    },
     /// An auction record of the format-3 ETH/USDT book.
     EthSpot(EthSpotRecord),
     /// The book the launch lists, right after the launch in the same transaction: under record
@@ -480,16 +475,6 @@ struct OptionsUpgradeWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpotUpgradeWire {
-    from_format: u64,
-    parent_gen: String,
-    parent_hash: String,
-    parent_seq: u64,
-    purpose: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RecordWire {
     account: Option<String>,
     body: Value,
@@ -512,7 +497,6 @@ impl Body {
             Self::Launch { .. }
             | Self::FormatUpgrade { .. }
             | Self::OptionsUpgrade { .. }
-            | Self::SpotUpgrade { .. }
             | Self::Option(_)
             | Self::EthSpot(_)
             | Self::BookListed
@@ -548,9 +532,7 @@ impl Body {
         }
         match self {
             Self::Launch { .. } => "launch",
-            Self::FormatUpgrade { .. } | Self::OptionsUpgrade { .. } | Self::SpotUpgrade { .. } => {
-                "format_upgrade"
-            }
+            Self::FormatUpgrade { .. } | Self::OptionsUpgrade { .. } => "format_upgrade",
             Self::Option(event) => event.kind(),
             Self::EthSpot(event) => event.body().kind(),
             Self::BookListed => "book_listed",
@@ -671,13 +653,6 @@ impl Body {
                 settlement_house: format!("{:032x}", settlement_house.get()),
             }),
             Self::Option(event) => event.body_value(),
-            Self::SpotUpgrade { parent } => to_value(&SpotUpgradeWire {
-                from_format: RecordFormat::Two.number(),
-                parent_gen: format!("{:032x}", parent.position.generation().get()),
-                parent_hash: parent.hash.to_string(),
-                parent_seq: parent.position.seq(),
-                purpose: "spot_markets".to_owned(),
-            }),
             Self::BookListed => Ok(listing(format)),
             Self::ClockSample {
                 offset_ns,
@@ -745,11 +720,7 @@ impl Body {
         match kind {
             "launch" => Some(Self::launch_from_value(value.clone(), format)),
             "format_upgrade" if format == RecordFormat::Three => {
-                Some(if value.get("purpose").is_some() {
-                    Self::spot_upgrade_from_value(value.clone())
-                } else {
-                    Self::options_upgrade_from_value(value.clone())
-                })
+                Some(Self::options_upgrade_from_value(value.clone()))
             }
             "format_upgrade" => Some(Self::upgrade_from_value(value.clone())),
             _ => None,
@@ -804,22 +775,6 @@ impl Body {
         Ok(Self::Launch {
             rule_version: w.rule_version,
             custody: Some(custody),
-        })
-    }
-
-    fn spot_upgrade_from_value(value: Value) -> Result<Self, JournalError> {
-        let wire: SpotUpgradeWire = from_value(value)?;
-        if wire.purpose != "spot_markets" || wire.from_format != RecordFormat::Two.number() {
-            return Err(JournalError::new("wrong spot upgrade terms", wire.purpose));
-        }
-        Ok(Self::SpotUpgrade {
-            parent: Checkpoint::new(
-                Position::new(
-                    Generation::new(parse_hex128(&wire.parent_gen)?),
-                    wire.parent_seq,
-                ),
-                wire.parent_hash.parse()?,
-            ),
         })
     }
 
@@ -1176,7 +1131,6 @@ impl Record {
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::BookListed
             | Body::SegmentConfirmed { .. }
             | Body::ClockSample { .. }
@@ -1205,11 +1159,8 @@ impl Record {
 
     fn check_format(&self) -> Result<(), JournalError> {
         match (&self.body, self.format) {
-            (
-                Body::SpotUpgrade { .. } | Body::EthSpot(_),
-                RecordFormat::One | RecordFormat::Two,
-            ) => Err(JournalError::new(
-                "an ETH book or spot upgrade requires record format 3",
+            (Body::EthSpot(_), RecordFormat::One | RecordFormat::Two) => Err(JournalError::new(
+                "an ETH book requires record format 3",
                 self.position,
             )),
             (
@@ -1305,17 +1256,10 @@ impl Record {
                     self.position,
                 ))
             }
-            Body::OptionsUpgrade { parent, .. } | Body::SpotUpgrade { parent }
-                if parent.position.seq() == 0 =>
-            {
-                Err(JournalError::new(
-                    "format 3 requires a format-2 parent",
-                    self.position,
-                ))
-            }
-            Body::FormatUpgrade { parent, .. }
-            | Body::OptionsUpgrade { parent, .. }
-            | Body::SpotUpgrade { parent }
+            Body::OptionsUpgrade { parent, .. } if parent.position.seq() == 0 => Err(
+                JournalError::new("format 3 requires a format-2 parent", self.position),
+            ),
+            Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent, .. }
                 if parent.position.generation() == self.position.generation()
                     || parent.position.seq().checked_add(1) != Some(self.position.seq())
                     || self.prev != parent.hash =>
@@ -1328,7 +1272,6 @@ impl Record {
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
-            | Body::SpotUpgrade { .. }
             | Body::Option(_)
             | Body::EthSpot(_)
             | Body::BookListed
@@ -1366,7 +1309,6 @@ impl Record {
                 | Body::RegionLossRecovery { .. }
                 | Body::FormatUpgrade { .. }
                 | Body::OptionsUpgrade { .. }
-                | Body::SpotUpgrade { .. }
         )
     }
 

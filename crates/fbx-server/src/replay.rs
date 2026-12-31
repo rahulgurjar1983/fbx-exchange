@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
-use fbx_core::engine::{Fills, Place, QueuedRequest};
+use fbx_core::engine::{Fills, Place, QueuedRequest, SpotMarket};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
 use fbx_journal::{
@@ -464,7 +464,6 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
             (*parent, next)
         }
         Body::Launch { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
@@ -1050,11 +1049,26 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
         Body::Option(event) => book.option_again(&mut tx, r, event)?,
-        Body::SpotUpgrade { .. } | Body::EthSpot(_) => {
-            return Err(WriterError::replay(
-                r.position,
-                "an additional-book record before format 3",
-            ));
+        Body::EthSpot(event) => {
+            let listed = book.engine.market(SpotMarket::EthUsdt).is_some();
+            if !matches!(event.body(), Body::BookListed) {
+                return Err(WriterError::replay(
+                    r.position,
+                    if listed {
+                        "an ETH-USDT auction record, whose replay is not built yet"
+                    } else {
+                        "a record of ETH-USDT before its listing"
+                    },
+                ));
+            }
+            if listed {
+                return Err(WriterError::replay(
+                    r.position,
+                    "ETH-USDT listed a second time",
+                ));
+            }
+            book.engine.enable_eth_spot();
+            tx.push(None, r.body.clone())?;
         }
         Body::Launch { .. } | Body::BookListed => {
             return Err(WriterError::replay(
@@ -1321,7 +1335,6 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
         | Body::BookListed
