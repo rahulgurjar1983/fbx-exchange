@@ -11,7 +11,7 @@ use fbx_core::engine::{
     Account, Answer, Engine, EngineConfig, EngineState, Funds, Gone, Held, LOT_SATS, Live,
     OpenOrder, QueuedRequest, Reject, Reply, Sealed, TimeInForce,
 };
-use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Price, Rotation, Seq, Side};
+use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Price, PriceRule, Rotation, Seq, Side};
 use fbx_journal::{
     Checkpoint, Generation, MAX_JSON_INT, Position, RECORD_FORMAT, RecordHash, UtcMicros,
 };
@@ -740,6 +740,7 @@ impl BookWire {
             launched_at: self.launched_at.map(UtcMicros::new),
             ledgers: None,
             open_version: RULE_VERSION,
+            sealed_rule: PriceRule::AggressorLimit,
             markets_at: None,
             sums: None,
             confirmed: crate::book::Confirmed::default(),

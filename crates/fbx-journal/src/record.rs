@@ -402,6 +402,10 @@ pub fn listing(format: RecordFormat) -> Value {
 /// limits read from the journal.
 pub const RULE_VERSION_2: u32 = 2;
 
+/// The rule version of every batch sealed in a record-format-3 generation (spec 1 rule 9, rule
+/// version 3): rule version 2 with the second-price step 2. No format-1 or format-2 `seal` names it.
+pub const RULE_VERSION_3: u32 = 3;
+
 /// The listing of record format 1's book, `BTC-USDT` (record format 1, section 5).
 #[must_use]
 pub fn format_1_listing() -> Value {

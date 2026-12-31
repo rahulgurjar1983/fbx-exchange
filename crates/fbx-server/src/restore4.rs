@@ -10,7 +10,7 @@ use fbx_core::engine::{Engine, EngineConfig};
 use fbx_io::JournalDb;
 use fbx_journal::{
     Asset, Body, Checkpoint, Custody, CustodyEvent, Ledger, MarketLimits, Opening, Position,
-    RULE_VERSION_2, Record, ledger_id,
+    RULE_VERSION_2, RULE_VERSION_3, Record, ledger_id,
 };
 
 use crate::book::Book;
@@ -158,7 +158,16 @@ pub(crate) async fn restore_with_options(db: &mut JournalDb, v: &Value, options:
         return Ok(Err(why));
     }
     let open_version = book.open_version;
-    if let Err(why) = markets_at(db, &first, &terms, upgraded, through, &book, open_version).await?
+    if let Err(why) = markets_at(
+        db,
+        &first,
+        &terms,
+        upgraded,
+        through,
+        &book,
+        (open_version, options),
+    )
+    .await?
     {
         return Ok(Err(why));
     }
@@ -377,9 +386,18 @@ async fn markets_at(
     upgraded: bool,
     through: u64,
     book: &Book,
-    open_version: u32,
+    (open_version, options): (u32, bool),
 ) -> Result<Result<(), String>, WriterError> {
     let start = first.position.seq();
+    check(db, Threshold::Unit).await?;
+    let options_at = if options {
+        db.newest_of_kind("format_upgrade", 0, through)
+            .await?
+            .filter(|r| matches!(r.body, Body::OptionsUpgrade { .. }))
+            .map(|r| r.position.seq())
+    } else {
+        None
+    };
     check(db, Threshold::Unit).await?;
     let seal = db.newest_of_kind("seal", start, through).await?;
     check(db, Threshold::Unit).await?;
@@ -396,7 +414,12 @@ async fn markets_at(
                 .as_ref()
                 .and_then(markets_of)
                 .map_or_else(|| base.markets(), |(m, _)| m);
-            (Some(markets), RULE_VERSION_2, s.position.seq())
+            let version = if options_at.is_some_and(|at| s.position.seq() > at) {
+                RULE_VERSION_3
+            } else {
+                RULE_VERSION_2
+            };
+            (Some(markets), version, s.position.seq())
         }
     };
     let latest = newest.as_ref().and_then(markets_of);

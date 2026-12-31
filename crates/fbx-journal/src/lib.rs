@@ -57,8 +57,8 @@ pub use options::{
 };
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{
-    Body, MAX_JSON_INT, RECORD_FORMAT, RULE_VERSION_2, Record, RecordFormat, SkipReason,
-    format_1_listing, listing,
+    Body, MAX_JSON_INT, RECORD_FORMAT, RULE_VERSION_2, RULE_VERSION_3, Record, RecordFormat,
+    SkipReason, format_1_listing, listing,
 };
 pub use segment::{Segment, SegmentKey};
 pub use transaction::{

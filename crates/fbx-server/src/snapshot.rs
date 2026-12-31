@@ -1,4 +1,5 @@
 use fbx_budget::{Op, Threshold};
+use fbx_core::PriceRule;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
     Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
@@ -103,8 +104,8 @@ fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
         return Err("noncanonical encoding 6 spot bytes".to_owned());
     }
     let state = match envelope.spot_format {
-        SNAPSHOT_FORMAT_2 => encoding4::decode(&spot)?,
-        SNAPSHOT_FORMAT_5 => encoding4::decode_5(&spot)?,
+        SNAPSHOT_FORMAT_2 => encoding4::decode_in_options(&spot)?,
+        SNAPSHOT_FORMAT_5 => encoding4::decode_5_in_options(&spot)?,
         _ => return Err("invalid encoding 6 spot format".to_owned()),
     };
     Ok((state, envelope.options))
@@ -494,6 +495,7 @@ async fn load(
                     let upgraded = db
                         .newest_of_kind("format_upgrade", 0, head.position.seq())
                         .await?;
+                    let upgraded_at = upgraded.as_ref().map(|record| record.position.seq());
                     if !upgraded.is_some_and(|record| {
                         matches!(record.body, Body::OptionsUpgrade {
                         settlement_house, ..
@@ -507,6 +509,10 @@ async fn load(
                     if let Err(why) = options.restore(&mut book.engine) {
                         return Ok(Err(why));
                     }
+                    book.sealed_rule = match (book.sealed, upgraded_at) {
+                        (Some(sealed), Some(at)) if sealed.seq() > at => PriceRule::SecondPrice,
+                        _ => PriceRule::AggressorLimit,
+                    };
                     book.options = Some(options);
                     Ok((head, book))
                 }
