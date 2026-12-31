@@ -297,6 +297,7 @@ jobs:
           python3 -I check/pilot_visitors_selftest.py
           parallel --will-cite --keep-order --jobs 4 ::: \
             'python3 check/clearing_cases.py' \
+            'python3 check/clearing_cases_v3.py' \
             'python3 check/fuzz_tie_price.py' \
             'python3 check/fuzz_unfilled.py' \
             'python3 check/seal_commitment.py' \
