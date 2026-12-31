@@ -1402,13 +1402,16 @@ def front_door(run):
         b.fail(f"{len(failed)} front door checks failed: {failed}")
 
 
-SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"), ("API and agents", "/docs/"), ("Help", "/terms/")]
+SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Agent league", "/agents/"),
+                ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"),
+                ("API and agents", "/docs/"), ("Help", "/terms/")]
 SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
     "the Trade, Orders, History, Funds and Account views": ["/", "/#history"],
     "the Leaderboard page": ["/leaderboard/"],
+    "the agent league page": ["/agents/"],
     "the challenge page": ["/challenge/"],
     "public market data (trades, candles, book)": ["/market/"],
     "the API index": ["/api-index.json"],
@@ -1494,7 +1497,7 @@ def site_features_reached(page):
 
 
 SITE_PAGES = [("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False), ("/leaderboard/", "Leaderboard", True),
-              ("/challenge/", "Challenge", True),
+              ("/agents/", "Agent league", True), ("/challenge/", "Challenge", True),
               ("/terms/", "Help", True), ("/market/", "Market", True)]
 
 
@@ -1525,7 +1528,7 @@ def site_on_other_pages(run):
 
 
 HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False),
-                ("/leaderboard/", "Leaderboard", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
+                ("/leaderboard/", "Leaderboard", True), ("/agents/", "Agent league", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
                 ("/market/", "Market", True)]
 
 
