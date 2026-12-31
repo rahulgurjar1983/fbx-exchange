@@ -310,6 +310,20 @@ for refused in phase=production smtp_file=/tmp/x invites_enforced account_open_m
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
 echo "PASS: pilot-play.sh passes only the six break variables, invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max (1 to 200), book_open_max (1 to 10000), compressed_snapshots and pruned_snapshots (true or false), and stack_running=false for a recovery (runbook R3), and refuses any other before the play"
+for allowed in format3_switch=true format3_switch=false; do
+  : > "$fake/log"
+  as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$allowed" > "$fake/out" \
+    || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused the break variable $allowed" >&2; exit 1; }
+  grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e $allowed" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -e $allowed to the play" >&2; exit 1; }
+done
+for refused in format3_switch=yes format3_switch=TRUE format3_switch= format3_switch; do
+  : > "$fake/log"
+  if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$refused" > "$fake/out" 2>&1; then
+    echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1
+  fi
+  if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
+done
+echo "PASS: pilot-play.sh passes format3_switch only as true or false and refuses any other value before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
 for missing in fbx-exchange fbx-front; do
   : > "$fake/log"

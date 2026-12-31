@@ -6511,6 +6511,44 @@ async fn the_binary_says_whether_it_prunes_snapshots() {
     }
 }
 
+#[tokio::test]
+async fn a_format3_switch_setting_other_than_true_or_false_stops_the_start() {
+    for (value, said) in [
+        ("yes", "true or false"),
+        ("1", "true or false"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_FORMAT3_SWITCH", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_FORMAT3_SWITCH") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_binary_says_why_a_format3_switch_was_refused_and_serves_on_format_1() {
+    let mut x = exchange_with(SYNCED, &[("FBX_FORMAT3_SWITCH", "true")]).await;
+    x.serving().await;
+    let report = x.killed().await;
+    let said = "format switch refused: head-format: the head generation is record format 1; starting on record format 2";
+    assert!(report.contains(said), "{report}");
+}
+
+#[tokio::test]
+async fn a_start_with_the_format3_switch_off_prints_no_switch_line() {
+    for value in [None, Some("false")] {
+        let overrides: Vec<(&str, &str)> = value
+            .map(|v| vec![("FBX_FORMAT3_SWITCH", v)])
+            .unwrap_or_default();
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let report = x.killed().await;
+        assert!(!report.contains("format switch"), "{value:?}: {report}");
+    }
+}
+
 /// A journal launched a few seconds ago, two seals and their outcomes, each put to `bucket`, and
 /// a snapshot of the head written at the old key, as the release before plan 1zz S1 writes it.
 async fn journal_with_a_snapshot(journal_url: &str, bucket: &str) -> fbx_journal::Position {

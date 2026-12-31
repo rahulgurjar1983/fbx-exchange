@@ -464,6 +464,31 @@ def pruned_snapshots(cert, prod):
     check("3.5d", "host_env_holds_pruned_snapshots_only_while_the_play_sets_it_true", problems)
 
 
+def format3_switch(cert, prod):
+    problems = []
+    for phase, host in (("certification", cert), ("production", prod)):
+        if "FBX_FORMAT3_SWITCH" in host.env():
+            problems.append(f"{phase}: a play with no format3_switch wrote FBX_FORMAT3_SWITCH={host.env()['FBX_FORMAT3_SWITCH']}")
+    rc, out = cert.play("certification", format3_switch="true")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_FORMAT3_SWITCH") != "true":
+        problems.append(f"format3_switch=true exited {rc} and wrote FBX_FORMAT3_SWITCH={env.get('FBX_FORMAT3_SWITCH')}, not true: {out[-300:]}")
+    rc, out = cert.play("certification", format3_switch="yes")
+    env = cert.env()
+    if rc == 0 or "format3_switch must be true or false" not in out or env.get("FBX_FORMAT3_SWITCH") != "true":
+        problems.append(f"format3_switch=yes should be refused before host.env changes: {rc} {env.get('FBX_FORMAT3_SWITCH')} {out[-300:]}")
+    rc, out = cert.play("certification", format3_switch="false")
+    env = cert.env()
+    if rc != 0 or "FBX_FORMAT3_SWITCH" in env:
+        problems.append(f"format3_switch=false exited {rc} and left FBX_FORMAT3_SWITCH={env.get('FBX_FORMAT3_SWITCH')}: {out[-300:]}")
+    rc, out = cert.play("certification", format3_switch="true")
+    rc2, out2 = cert.play("certification")
+    env = cert.env()
+    if rc != 0 or rc2 != 0 or "FBX_FORMAT3_SWITCH" in env:
+        problems.append(f"the next play without format3_switch exited {rc2} and left FBX_FORMAT3_SWITCH={env.get('FBX_FORMAT3_SWITCH')}: {(out + out2)[-300:]}")
+    check("3.5e", "host_env_holds_format3_switch_only_while_the_play_sets_it_true", problems)
+
+
 def phase_exchange_env(host, phase, env):
     found = re.findall(r"(?m)^  test_expiry_days += ([0-9]+)$", STACK.read_text())
     if len(found) != 1:
@@ -1383,6 +1408,7 @@ def main():
         book_limit(cert, prod)
         compressed_snapshots(cert, prod)
         pruned_snapshots(cert, prod)
+        format3_switch(cert, prod)
         wipe_refuses_production(prod, cert)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
@@ -1410,7 +1436,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 20:
+    if failed or len(results) != 21:
         sys.exit(1)
 
 
