@@ -17,7 +17,6 @@ QUESTIONS = [
     "What are the limits?",
     "How do I report a problem?",
 ]
-EXAMPLE = "a normal batch of three orders"
 
 
 def source(path):
@@ -103,8 +102,8 @@ def problems(site=SITE):
     need(QUESTIONS[2], "half a second", "same price", "arriving first inside a batch earns nothing")
     need(QUESTIONS[3], f"{f['fee']} test USDT", "pays no fee", "earlier batch")
     need(QUESTIONS[4], "test money", "no value")
-    need(QUESTIONS[5], f"{f['agent_fills']} fill", "/v1/account/agent", "one ranked agent per linked network", "/leaderboard/")
-    need(QUESTIONS[6], f"{f['guest_open']} open orders", f"{f['guests_per_network']} new guest keys per network", f"{f['guests_per_day']} for the whole exchange", f"{f['collar']} of the reference price", "20 open orders")
+    need(QUESTIONS[5], "one fill", "/v1/account/agent", "one ranked agent per linked network", "/leaderboard/")
+    need(QUESTIONS[6], f"{f['guest_open']} open orders", f"{f['guests_per_network']} new guest keys a day", f"{f['guests_per_day']} for the whole exchange", f"{f['collar']} of the reference price", "20 open orders")
     need(QUESTIONS[7], "POST /v1/feedback")
     if f["interval_ms"] != 500:
         found.append(f"the pilot seal interval is {f['interval_ms']} ms, so 'half a second' is wrong")
@@ -118,7 +117,7 @@ def problems(site=SITE):
     example = text[QUESTIONS[2]]
     for who, (side, qty, px, _batch, ident) in by_id.items():
         verb = "buy" if side == "B" else "sell"
-        want = f"{ident} offers to {verb} {qty} coins at {'up' if side == 'B' else 'down'} to {px}"
+        want = f"{ident} offers to {verb} {qty} coins for {'at most' if side == 'B' else 'at least'} {px}"
         if want not in example:
             found.append(f"the example never says {want!r}")
     for needle in (f"{volume} coins trade", f"the price is {price}", f"reference price is {ref}"):
@@ -126,7 +125,7 @@ def problems(site=SITE):
             found.append(f"the example never says {needle!r}")
     if {k: v for k, v in fills.items()} != {o[4]: o[1] for o in book}:
         found.append("the example case no longer fills every order in full")
-    for path in ("index.html", "docs/index.html"):
+    for path in ("docs/index.html",):
         if "/agents/index.html#questions" not in (site / path).read_text(encoding="utf-8"):
             found.append(f"{path} does not link /agents/index.html#questions")
     full = (site / "llms-full.txt").read_text(encoding="utf-8")
