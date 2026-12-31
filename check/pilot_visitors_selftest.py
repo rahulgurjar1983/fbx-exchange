@@ -146,6 +146,62 @@ def machine():
     print("PASS: the visitor counter counts each machine-readable file by client family, keeps our own networks apart and stores no address or agent text")
 
 
+def ours_split():
+    import os
+    import subprocess
+    import sys
+    api = runpy.run_path(str(SCRIPT))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = root / "visitors.sqlite"
+        listed = root / "ours-networks"
+        listed.write_text("# our own networks\n198.51.100.0/24\n2001:db8:77::/48\n")
+        counts = api["Counts"](db, at(30, 0), ours=listed)
+        agent = "Mozilla private-agent-string"
+        counts.observe(at(30, 1), "/", "198.51.100.7", agent, "")
+        counts.observe(at(30, 1), "/docs/?ref=ours", "2001:db8:77::1", agent, "https://ours.example.test/")
+        counts.observe(at(30, 1), "/", "10.1.2.3", agent, "")
+        counts.observe(at(30, 1), "/", "8.8.4.4", agent, "")
+        counts.observe(at(30, 1), "/llms.txt", "198.51.100.8", "curl/8.5.0", "")
+        counts.observe(at(30, 1), "/openapi.json", "8.8.4.4", "curl/8.5.0", "")
+        listed.write_text("198.51.100.0/24\n203.0.113.0/24\nnot-a-network\n")
+        os.utime(listed, (at(30, 1) + 5, at(30, 1) + 5))
+        counts.observe(at(30, 1), "/llms.txt", "203.0.113.9", "curl/8.5.0", "")
+        counts.observe(at(30, 1), "/", "2001:db8:77::1", agent, "")
+        counts.db.close()
+        empty = root / "access.log"
+        empty.write_text("")
+        for name in ("started", "verified", "totp", "accounts", "journal", "visitor-events"):
+            (root / name).write_text("")
+        report = api["report"](db, empty, root, at(30, 0), at(30, 2))
+        total = report["total"]
+        assert total["page"] == {"/": 2}, total
+        assert total["distinct"] == {"browser": 2}, total
+        assert total["referrer"] == {"(none)": 2}, total
+        assert total["funnel"]["front page seen"] == 2, total
+        assert total["ours"] == {"page views": 3}, total
+        got = api["machine_rows"](db, at(30, 0), at(30, 2))
+        assert got == [("2026-12-30", "/llms.txt", "(ours)", 2), ("2026-12-30", "/openapi.json", "curl", 1)], got
+        assert api["split_from"](db) == at(30, 0), api["split_from"](db)
+        stored = db.read_bytes()
+        for private in ("198.51.100", "203.0.113", "2001:db8:77", "ours.example.test", "private-agent-string"):
+            assert private.encode() not in stored, private
+        shown = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(at(30, 0)), str(at(30, 2)), str(root),
+                                "--database", str(db), "--access", str(empty)],
+                               capture_output=True, text=True, check=True).stdout
+        assert "ours excluded from every count above" in shown and "page views 3" in shown, shown
+        assert "from 2026-12-30 00:00 UTC" in shown, shown
+        fresh = root / "fresh.sqlite"
+        counts = api["Counts"](fresh, at(30, 0), ours=root / "missing-file")
+        counts.observe(at(30, 1), "/", "10.1.2.3", agent, "")
+        counts.observe(at(30, 1), "/", "198.51.100.7", agent, "")
+        counts.db.close()
+        lone = api["report"](fresh, empty, root, at(30, 0), at(30, 2))["total"]
+        assert lone["page"] == {"/": 1} and lone["ours"] == {"page views": 1}, lone
+    print("PASS: the visitor counter tells our own networks from outside at count time, re-reads the file when it changes, and shows when the split began")
+
+
 if __name__ == "__main__":
     main()
     machine()
+    ours_split()
