@@ -447,6 +447,7 @@ jobs:
           python3 -I check/openapi_check_selftest.py
           python3 -I check/site_inventory.py
           python3 -I check/site_inventory_selftest.py
+          python3 -I check/site_faq.py
           python3 -I check/page_e2e/waits_selftest.py
           python3 -I check/page_e2e/clients_selftest.py
           python3 -I check/page_e2e/routes_selftest.py
