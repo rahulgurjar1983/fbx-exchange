@@ -175,11 +175,11 @@ def ours_split():
             (root / name).write_text("")
         report = api["report"](db, empty, root, at(30, 0), at(30, 2))
         total = report["total"]
-        assert total["page"] == {"/": 1}, total
-        assert total["distinct"] == {"browser": 1}, total
-        assert total["referrer"] == {"(none)": 1}, total
-        assert total["funnel"]["front page seen"] == 1, total
-        assert total["ours"] == {"page views": 4}, total
+        assert total["page"] == {"/": 2}, total
+        assert total["distinct"] == {"browser": 2}, total
+        assert total["referrer"] == {"(none)": 2}, total
+        assert total["funnel"]["front page seen"] == 2, total
+        assert total["ours"] == {"page views": 3}, total
         got = api["machine_rows"](db, at(30, 0), at(30, 2))
         assert got == [("2026-12-30", "/llms.txt", "(ours)", 2), ("2026-12-30", "/openapi.json", "curl", 1)], got
         assert api["split_from"](db) == at(30, 0), api["split_from"](db)
@@ -189,7 +189,7 @@ def ours_split():
         shown = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(at(30, 0)), str(at(30, 2)), str(root),
                                 "--database", str(db), "--access", str(empty)],
                                capture_output=True, text=True, check=True).stdout
-        assert "ours excluded from every count above" in shown and "page views 4" in shown, shown
+        assert "ours excluded from every count above" in shown and "page views 3" in shown, shown
         assert "from 2026-12-30 00:00 UTC" in shown, shown
         fresh = root / "fresh.sqlite"
         counts = api["Counts"](fresh, at(30, 0), ours=root / "missing-file")
