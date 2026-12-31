@@ -57,7 +57,6 @@ fn eth_listing_and_rotation_have_explicit_scope() {
         "max_value": "10000000000",
         "min_price": 1,
         "quote": "USDT",
-        "rule_version": 2,
         "taker_fee": "4000",
         "tick": 10000
     });

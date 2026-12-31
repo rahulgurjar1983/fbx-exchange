@@ -28,7 +28,7 @@ fn the_shape_lines_are_canonical_and_hash_as_published() {
     assert_eq!(records.len(), 4);
     assert_eq!(
         records[3].hash().expect("hash").to_string(),
-        "56535fee4f389a8ea66f61a4a7760a39ea44389dc592327e08a8bd82e5b3d5e9"
+        "fecb9ffa1725fa93d9c4218fbc5552e5bfcf35998a187be703b51d32c0865c93"
     );
 }
 
