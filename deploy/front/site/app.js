@@ -1334,7 +1334,8 @@
     forgetView();
     screen("Authenticator code",
       form(() => totpLogin(id), field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
-        alertBox(), el("button", { type: "submit", text: "Continue" })));
+        alertBox(), el("button", { type: "submit", text: "Continue" }),
+        el("button", { type: "button", id: "start-again", text: "Sign out and start again", on: { click: () => once(() => leave("signed out; sign in again")) } })));
   }
 
   async function totpLogin(id) {
@@ -1351,6 +1352,7 @@
         return enterTrading();
       }
       if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 401) return leave("your sign-in expired; sign in again");
       if (r.status === 429) return showAlert([refusedWords(r)]);
       unreachable();
     } catch (e) {
