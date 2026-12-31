@@ -1,6 +1,6 @@
 # Spec 001zzm: second-price clearing for resting quotes (proposal, not for merge)
 
-Status: proposal for the owner to decide. Nothing in the engine, rule 9 or the site changes
+Status: approved by the owner on 2026-12-31 ("Second price proposal approved") and folded into spec 1 rule 9 as rule version 3, which applies to batches sealed in record-format-3 generations only (record format 2, section 9). This file stays as the history of the decision. Original status: proposal for the owner to decide. Nothing in the engine, rule 9 or the site changes
 with this file. The reference checker (`check/clearing_cases.py`) has the new rule as a second
 function, `rule="second"`; the default stays today's rule. Run `python3 check/second_price_compare.py`
 to reproduce every number below.
