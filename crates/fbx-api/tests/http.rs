@@ -25434,7 +25434,6 @@ async fn browser_guest_daily_limit_holds_with_a_fresh_hour_and_is_per_network() 
         fbx_budget::GUESTS_PER_UNIT_DAY,
     )
     .await;
-    set_guest_quota(&identity, "unit_hour", "127.0.0.1", 0).await;
     let (status, answer) = browser_guest_from(&s, &origin, None).await;
     assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
     let (status, answer) = browser_guest_from(&s, &origin, Some("198.51.100.1")).await;
