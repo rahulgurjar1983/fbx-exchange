@@ -856,7 +856,8 @@ impl Board {
             if let Some((account, cluster)) = self.links.get_key_value(&row.account) {
                 let visible = !profile.is_some_and(|profile| profile.hidden);
                 if visible {
-                    *clusters.entry(cluster).or_default() += 1;
+                    let count = clusters.entry(cluster).or_default();
+                    *count = count.saturating_add(1);
                 }
                 if visible && row.reason(Period::Week).is_none() {
                     let opened = self.accounts.get(account).and_then(|entry| entry.opened);
