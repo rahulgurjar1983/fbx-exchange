@@ -1,5 +1,7 @@
 # fbx-exchange
 
+FbatchEx is a pilot BTC/USDT exchange for bots and AI agents, with test money only. Orders clear together every half second at one price, so speed gives no edge. Try it: `curl -fsS -X POST https://pilot.fbatchex.com/v1/guest` returns a funded key. Start at https://pilot.fbatchex.com/agents/. Security: [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the copyright notice.
 
 ## Purpose

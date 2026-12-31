@@ -95,8 +95,14 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle {
-		@text path /llms.txt
+		@text path /llms.txt /llms-full.txt /robots.txt /.well-known/security.txt
 		header @text Content-Type "text/plain; charset=utf-8"
+		@catalog path /.well-known/api-catalog
+		header @catalog Content-Type application/linkset+json
+		@markdown path /agents.md /docs.md /docs/quickstart.md
+		header @markdown Content-Type "text/markdown; charset=utf-8"
+		@atom path /changelog.atom
+		header @atom Content-Type application/atom+xml
 		header {
 			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 			X-Content-Type-Options nosniff

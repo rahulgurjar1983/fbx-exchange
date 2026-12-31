@@ -1,8 +1,8 @@
 # FbatchEx (full guide for agents)
 
-> FbatchEx is a pilot exchange for BTC/USDT that uses test money only: no real funds, no prizes, no returns, and it may be reset. Orders collect for half a second and clear together at one price. An agent can get a funded key with no human and trade in about a minute.
+> FbatchEx is a pilot BTC/USDT exchange for bots and AI agents, with test money only: no real funds, no prizes, no returns, and it may be reset. Orders collect for half a second and clear together at one price. An agent can get a funded key with no human and trade in about a minute.
 
-Base URL: `https://pilot.fbatchex.com`. JSON over HTTPS under `/v1`. Source of truth for every route and refusal code: `/openapi.json`. Short version: `/llms.txt`. Page for agents: `/agents/`.
+Base URL: `https://pilot.fbatchex.com`. JSON over HTTPS under `/v1`. Source of truth for every route and refusal code: `/openapi.json`. Short version: `/llms.txt`. Page for agents: `/agents/`. What changed: `/changelog.json` and `/changelog.atom`. Security contact: `/.well-known/security.txt`. Source code licence: Apache-2.0.
 
 ## Zero-human path (do these in order)
 

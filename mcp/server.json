@@ -2,7 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.rahulgurjar1983/fbatchex-mcp",
   "title": "FbatchEx",
-  "description": "Read the FbatchEx BTC/USDT market, manage orders and claim test funds. Test money only.",
+  "description": "FbatchEx: a pilot BTC/USDT exchange for bots and AI agents. Read the market, trade and claim test funds. Test money only.",
+  "websiteUrl": "https://pilot.fbatchex.com/agents/",
   "repository": {
     "url": "https://github.com/rahulgurjar1983/fbx-exchange",
     "source": "github",

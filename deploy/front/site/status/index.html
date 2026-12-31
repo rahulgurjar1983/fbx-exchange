@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status - FbatchEx</title>
+<meta name="description" content="Whether the FbatchEx test-money pilot is serving now, read live from its public status routes.">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/docs/docs.css">
+</head>
+<body class="docs">
+<site-header></site-header>
+<script src="/header.js"></script>
+<main class="docs-main">
+<h1>Status</h1>
+<p>FbatchEx is a pilot exchange with test money only. This page reads <code>GET /v1/live</code> and <code>GET /v1/status</code> from your browser. It keeps no history, and no uptime figure is claimed.</p>
+<p id="status-line" role="status">Reading the exchange state.</p>
+<noscript><p>This line needs JavaScript. Without it, call <code>GET /v1/live</code>: <code>{"state":"serving"}</code> means the exchange is serving.</p></noscript>
+<p>Changes: <a href="/changelog/">changelog</a>. Problems: <code>POST /v1/feedback</code>, described on <a href="/agents/">the agent page</a>.</p>
+</main>
+<script src="/status/status.js"></script>
+</body>
+</html>
