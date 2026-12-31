@@ -544,6 +544,7 @@ bash "$root/check/production_deploy.sh"
 
 part_rollout() {
 python3 -I "$root/check/pilot_rollout_selftest.py"
+python3 -I "$root/check/pilot_disk_selftest.py"
 python3 -I "$root/check/tf_auto_selftest.py"
 }
 

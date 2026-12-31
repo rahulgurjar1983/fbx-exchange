@@ -1111,7 +1111,9 @@ def canned(phase, commit):
         "backup-check": "BACKUP_PLAN previous /var/backups/fbx-p9/journal-rows-from-1481000.copy last 3020000 from 3020000 head 3030045 previous_matches yes\n"
                         "BACKUP_TOOLS timeout ionice pg_dump\nBACKUP_PRECHECK ok\nDONE\n",
         "prepull": "".join(f"PULL rc=0 1.3 s {REGISTRY}/{r}@{digest(r, commit)} present=1\n" for r in REPO_VARS) + "DONE\n",
-        "disk": "DISK_AVAIL_KB 13000000\nDONE\n",
+        "disk": "DISK_AVAIL_KB 13000000\nBACKUPS_KB 23068672 COUNT 75\nIMAGES_KB 12582912 COUNT 111\nDONE\n",
+        "prune": "PRUNE removed 0\nDONE\n",
+        "archive": "ARCHIVE skipped: nothing is older than the limit\nDONE\n",
         "lock": "LOCK taken rollout\nDONE\n",
         "feedback-count": "FEEDBACK_UNLISTED 2 SMOKE 2\nDONE\n",
     }
@@ -1459,10 +1461,13 @@ def roll_backup(rig):
     problems = []
     for step in ("U1", "U2"):
         rig.go(step=step)
-    rig.host("before", "disk", lambda t: "DISK_AVAIL_KB 2000000\nDONE\n")
+    rig.host("before", "disk", lambda t: "DISK_AVAIL_KB 2000000\nBACKUPS_KB 23068672 COUNT 75\nIMAGES_KB 12582912 COUNT 111\nDONE\n")
     rc, out, err = rig.go(step="U3")
     if rc == 0 or "free" not in out + err or "backup" in rig.ssh_names():
         problems.append(f"under 3 GiB free on the host U3 should refuse before the backup: {rc} {(out + err)[-200:]}")
+    for said in ("backups hold 23068672 KB in 75 directories", "images hold 12582912 KB in 111 images"):
+        if said not in out + err:
+            problems.append(f"U3's refusal should name the two biggest users of the disk ({said!r}): {(out + err)[-300:]}")
     rig.host("before", "disk", lambda t: "DISK_AVAIL_KB 13000000\nDONE\n")
     rc, out, err = rig.go(step="U3")
     if rc != 0 or rig.hostscript_args("backup") != ["r run"]:
@@ -2299,6 +2304,41 @@ def roll_pins_commit_and_input(rig):
     check("R.16", "the_journal_pins_the_commit_and_input_and_refuses_another_with_42", problems)
 
 
+def roll_u10_tidies_the_host_after_the_smoke_and_never_fails_for_it(rig):
+    problems = []
+    f = RollRig(rig.tmp / "tidy")
+    run_to_w8(f)
+    for s in ("W8", "U7", "U8", "U9"):
+        f.go(step=s)
+    rc, out, err = f.go(step="U10")
+    previous = [f"{REGISTRY}/{r}@{digest(r, FROM_SHA)}" for r in REPO_VARS]
+    got = f.hostscript_args("prune")
+    if rc != 0 or len(got) != 1 or sorted(got[0].split()) != sorted(previous):
+        problems.append(f"after the smoke U10 should prune with the five images the release replaced as the ones to keep: {rc} {got} {(out + err)[-200:]}")
+    bound = re.search(r"^pub const HOST_BACKUP_ARCHIVE_BOUND: Duration = ms\(([0-9_]+)\);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
+    want = f"r 7 3 {int(bound.group(1).replace('_', '')) // 1000}" if bound else "no bound in fbx-budget"
+    if f.hostscript_args("archive") != [want]:
+        problems.append(f"U10 should archive with the rollout id, 7 days, 3 directories and the budget's seconds: {f.hostscript_args('archive')} wanted {want}")
+    order = f.ssh_names()
+    if "prune" in order and "archive" in order and order.index("prune") > order.index("archive"):
+        problems.append(f"images are pruned before backups are archived: {order}")
+    for name in ("prune", "archive"):
+        g = RollRig(rig.tmp / f"tidy-fail-{name}")
+        run_to_w8(g)
+        for s in ("W8", "U7", "U8", "U9"):
+            g.go(step=s)
+        (g.fake / f"ssh-fail-{name}").touch()
+        rc, out, err = g.go(step="U10")
+        if rc != 0 or "WARN" not in out + err or ends_of(g, "U10") != [0]:
+            problems.append(f"a host that cannot {name} must only warn, U10 still passes: {rc} {(out + err)[-300:]}")
+    n = RollRig(rig.tmp / "tidy-early")
+    run_to_w8(n)
+    n.go(step="U10")
+    if "prune" in n.ssh_names() or "archive" in n.ssh_names():
+        problems.append("nothing is pruned or archived before the smoke passed")
+    check("R.62", "u10_prunes_images_and_archives_old_backups_only_after_the_smoke_and_never_fails_for_it", problems)
+
+
 def roll_backup_fresh_at_c2(rig):
     problems = []
     r = RollRig(rig.tmp / "age")
@@ -2628,10 +2668,12 @@ def roll_host_script_arguments(rig):
     for line in lines:
         parts = line.split(" ", 2)
         name, args = parts[1], (parts[2] if len(parts) > 2 else "").split()
-        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
+        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "prune": None, "archive": [["r", "7", "3", "1200"]], "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
+            ok = len(args) == len(REPO_VARS) and all("@sha256:" in a for a in args)
+        elif name == "prune":
             ok = len(args) == len(REPO_VARS) and all("@sha256:" in a for a in args)
         else:
             ok = args in want
@@ -4123,7 +4165,7 @@ def host_record_on_a_fresh_host(rig):
 def roll_host_scripts_are_files(rig):
     problems = []
     d = AWS / "rollout"
-    want = ["record", "settings", "pgstate", "sessions", "snapshots", "chain", "facts", "backup", "prepull", "disk", "feedback-count", "warm", "watch", "full_replay"]
+    want = ["record", "settings", "pgstate", "sessions", "snapshots", "chain", "facts", "backup", "prepull", "disk", "feedback-count", "warm", "watch", "full_replay", "prune", "archive"]
     for name in want:
         p = d / "host" / f"{name}.sh"
         if not p.is_file():
@@ -7850,7 +7892,7 @@ def main():
                 roll_w8_and_compare, roll_routes, routes_script,
                 roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_up, roll_follow_up_without_a_new_snapshot, roll_late_reading, host_facts_use_the_last_arming,
                 roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
-                roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
+                roll_u10_tidies_the_host_after_the_smoke_and_never_fails_for_it, roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_watcher_sees_an_exchange_restart_with_the_unit_active, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,

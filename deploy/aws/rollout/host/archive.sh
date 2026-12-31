@@ -1,0 +1,130 @@
+set -euo pipefail
+set +e
+id="${1:-}"
+days="${2:-}"
+max="${3:-}"
+bound="${4:-}"
+root="${FBX_BACKUP_DIR:-/var/backups}"
+envfile="${FBX_HOST_ENV:-/opt/fbx/host.env}"
+prefix=host-backups
+work=""
+finish() {
+  [ -z "$work" ] || rm -rf "$work"
+  echo DONE
+  exit 0
+}
+skip() {
+  echo "ARCHIVE skipped: $*"
+  finish
+}
+[[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ && "$days" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ && "$bound" =~ ^[0-9]+$ ]] || skip "bad arguments"
+for tool in aws zstd tar sha256sum timeout mkfifo; do
+  command -v "$tool" >/dev/null 2>&1 || skip "$tool is not on the host"
+done
+bucket="$(sed -nE 's/^FBX_DATABASE_BACKUP_BUCKET=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
+region="$(sed -nE 's/^FBX_DATABASE_BACKUP_REGION=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
+[ -n "$bucket" ] && [ -n "$region" ] || skip "the host names no backup bucket and region"
+[ "$bound" -gt 0 ] || skip "no time limit left"
+work="$(mktemp -d)"
+start="$(date +%s)"
+limit=$((start - days * 86400))
+
+ship_script="$(cat <<'EOS'
+name="$1"; bucket="$2"; region="$3"; root="$4"; work="$5"
+rm -f "$work/a" "$work/b"
+mkfifo "$work/a" "$work/b"
+sha256sum < "$work/a" | cut -c1-64 > "$work/up.sha" &
+wc -c < "$work/b" > "$work/up.bytes" &
+tar -C "$root" -cf - "$name" | zstd -q -T1 | tee "$work/a" "$work/b" | aws s3 cp - "s3://$bucket/$prefix/$name.tar.zst" --region "$region" 2> "$work/aws.err"
+rc=$?
+wait
+exit "$rc"
+EOS
+)"
+fetch_script="$(cat <<'EOS'
+name="$1"; bucket="$2"; region="$3"; work="$4"
+rm -f "$work/c"
+mkfifo "$work/c"
+wc -c < "$work/c" > "$work/down.bytes" &
+aws s3 cp "s3://$bucket/$prefix/$name.tar.zst" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
+rc=$?
+wait
+exit "$rc"
+EOS
+)"
+export prefix
+
+rows="$(for d in "$root"/fbx-*; do
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
+  newest="$(find "$d" -type f -printf '%T@\n' | sort -n | tail -n 1)"
+  newest="${newest%.*}"
+  [ -n "$newest" ] || newest="$(stat -c %Y "$d")"
+  echo "$newest ${d##*/}"
+done | sort -n)"
+replaced=""
+while read -r _ name; do
+  [ -n "$name" ] || continue
+  [ "$name" = "fbx-$id" ] || replaced="$name"
+done <<<"$rows"
+
+permission='AccessDenied|not authorized|Forbidden|UnauthorizedOperation|InvalidAccessKeyId|ExpiredToken|Unable to locate credentials|(^|[^0-9])403([^0-9]|$)'
+done_count=0
+while read -r newest name; do
+  [ -n "$name" ] || continue
+  [ "$done_count" -lt "$max" ] || break
+  [ "$newest" -lt "$limit" ] || continue
+  [ "$name" != "fbx-$id" ] && [ "$name" != "$replaced" ] || continue
+  [[ "$name" =~ ^fbx-[A-Za-z0-9._-]+$ ]] || continue
+  left=$((bound - ($(date +%s) - start)))
+  if [ "$left" -le 0 ]; then
+    echo "ARCHIVE skipped: the time limit of $bound s is used up"
+    break
+  fi
+  rc=0
+  timeout -k 5 "$left" bash -o pipefail -c "$ship_script" _ "$name" "$bucket" "$region" "$root" "$work" || rc=$?
+  if [ "$rc" != 0 ]; then
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then echo "ARCHIVE fail $name: the time limit of $bound s ran out while packing; the directory stays"
+    elif grep -qE "$permission" "$work/aws.err" 2>/dev/null; then echo "ARCHIVE skipped: no permission to put under $prefix/ ($(tail -n 1 "$work/aws.err"))"
+    else echo "ARCHIVE fail $name: the upload failed ($(tail -n 1 "$work/aws.err" 2>/dev/null)); the directory stays"; fi
+    break
+  fi
+  sha="$(cat "$work/up.sha" 2>/dev/null)"
+  bytes="$(tr -d ' \n' < "$work/up.bytes" 2>/dev/null)"
+  if ! [[ "$sha" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ARCHIVE fail $name: no local checksum or size was taken; the directory stays"
+    break
+  fi
+  left=$((bound - ($(date +%s) - start)))
+  rc=0
+  if [ "$left" -gt 0 ]; then
+    timeout -k 5 "$left" bash -o pipefail -c "$fetch_script" _ "$name" "$bucket" "$region" "$work" || rc=$?
+  else
+    rc=124
+  fi
+  if [ "$rc" != 0 ]; then
+    if grep -qE "$permission" "$work/aws.err" 2>/dev/null; then echo "ARCHIVE skipped: no permission to read back under $prefix/ ($(tail -n 1 "$work/aws.err"))"
+    else echo "ARCHIVE fail $name: the read-back failed ($(tail -n 1 "$work/aws.err" 2>/dev/null)); the directory stays"; fi
+    break
+  fi
+  back_sha="$(cat "$work/down.sha" 2>/dev/null)"
+  back_bytes="$(tr -d ' \n' < "$work/down.bytes" 2>/dev/null)"
+  if [ "$back_sha" != "$sha" ] || [ "$back_bytes" != "$bytes" ]; then
+    echo "ARCHIVE fail $name: the read-back differs (sent $bytes bytes $sha, got ${back_bytes:-none} bytes ${back_sha:-none}); the directory stays"
+    break
+  fi
+  files="$(find "$root/$name" -type f | wc -l | tr -d ' ')"
+  manifest="{\"name\":\"$name\",\"bytes\":$bytes,\"sha256\":\"$sha\",\"files\":$files,\"uploaded_at\":\"$(date -u +%FT%TZ)\",\"rollout\":\"$id\"}"
+  if ! printf '%s\n' "$manifest" | aws s3 cp - "s3://$bucket/$prefix/$name.manifest.json" --region "$region" 2> "$work/aws.err"; then
+    echo "ARCHIVE fail $name: the manifest was not written ($(tail -n 1 "$work/aws.err")); the directory stays"
+    break
+  fi
+  if [ -d "$root/$name" ] && [ ! -L "$root/$name" ] && rm -rf -- "${root:?}/$name"; then
+    echo "ARCHIVE removed $name bytes $bytes sha256 $sha files $files"
+    done_count=$((done_count + 1))
+  else
+    echo "ARCHIVE fail $name: the local directory could not be removed"
+    break
+  fi
+done <<<"$rows"
+[ "$done_count" -gt 0 ] || echo "ARCHIVE none moved"
+finish

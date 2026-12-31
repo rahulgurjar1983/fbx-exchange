@@ -18,6 +18,8 @@ domain=pilot.fbatchex.com
 repos=(fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres)
 declare -A image_var=([fbx-exchange]=FBX_EXCHANGE_IMAGE [fbx-minio]=FBX_MINIO_IMAGE [fbx-chrony]=FBX_CHRONY_IMAGE [fbx-front]=FBX_FRONT_IMAGE [fbx-postgres]=FBX_POSTGRES_IMAGE)
 free_kb_min=3145728
+backup_archive_after_days=7
+backup_archive_max_dirs=3
 watch_wait_s=420
 watch_every_s=10
 io_avg60_max=20
@@ -973,12 +975,17 @@ u2() {
   pass "the host's journal, identities, orders, sessions, settings and snapshots are on record in $rolldir/before"
 }
 u3() {
-  local kb out first=()
+  local kb out disk backups images first=()
   roll_args "$@"
   hold
-  kb="$(host_script disk | sed -nE 's/^DISK_AVAIL_KB ([0-9]+)$/\1/p')"
+  disk="$(host_script disk)"
+  kb="$(sed -nE 's/^DISK_AVAIL_KB ([0-9]+)$/\1/p' <<<"$disk")"
   [[ "$kb" =~ ^[0-9]+$ ]] || refuse "the host gave no free disk figure"
-  [ "$kb" -gt "$free_kb_min" ] || refuse "the host has $kb KB free, under $free_kb_min KB, which the backup needs"
+  if [ "$kb" -le "$free_kb_min" ]; then
+    backups="$(sed -nE 's/^BACKUPS_KB ([0-9a-z]+) COUNT ([0-9a-z]+)$/backups hold \1 KB in \2 directories/p' <<<"$disk")"
+    images="$(sed -nE 's/^IMAGES_KB ([0-9a-z]+) COUNT ([0-9a-z]+)$/images hold \1 KB in \2 images/p' <<<"$disk")"
+    refuse "the host has $kb KB free, under $free_kb_min KB, which the backup needs; the two biggest users of the disk: ${backups:-backups hold an unknown size}, ${images:-images hold an unknown size}"
+  fi
   if [ "$(python3 -I "$here/rollout/input.py" "$input" first_backup)" = True ]; then first=(first_backup); fi
   out="$(host_script backup "$id" run "${first[@]}")"
   printf '%s\n' "$out" > "$rolldir/backup.txt"
@@ -1120,11 +1127,29 @@ unread() {
   unread_rows
   echo "UNREAD $others"
 }
+budget_seconds() {
+  local ms
+  ms="$(sed -nE "s/^pub const $1: Duration = ms\(([0-9_]+)\);\$/\1/p" "$here/../../crates/fbx-budget/src/lib.rs" | tr -d _)"
+  [[ "$ms" =~ ^[0-9]+$ ]] || return 1
+  echo $((ms / 1000))
+}
+tidy_host() {
+  local out bound refs=() line
+  if ! done_ok U9; then echo "tidy: the smoke has not passed in this rollout, so no image is pruned and no backup archived"; return 0; fi
+  while IFS= read -r line; do refs+=("$line"); done < <(sed -nE 's/^FACT image FBX_[A-Z0-9_]*_IMAGE=(.+)$/\1/p' "$rolldir/before/facts.txt" 2>/dev/null)
+  if out="$(host_script prune ${refs[@]+"${refs[@]}"} 2>&1)"; then printf '%s\n' "$out" | tee "$rolldir/prune.txt"; else echo "WARN the host could not prune its images: $(tail -n 1 <<<"$out")" >&2; fi
+  if bound="$(budget_seconds HOST_BACKUP_ARCHIVE_BOUND)"; then
+    if out="$(host_script archive "$id" "$backup_archive_after_days" "$backup_archive_max_dirs" "$bound" 2>&1)"; then printf '%s\n' "$out" | tee "$rolldir/archive.txt"; else echo "WARN the host could not archive old backups: $(tail -n 1 <<<"$out")" >&2; fi
+  else
+    echo "WARN fbx-budget names no HOST_BACKUP_ARCHIVE_BOUND, so no backup is archived" >&2
+  fi
+}
 u10() {
   local smoke others
   roll_args "$@"
   unread_rows
   echo "$others unread feedback rows are not the smoke's, $smoke are; none marked read" > "$rolldir/feedback.txt"
+  tidy_host
   pass "$(cat "$rolldir/feedback.txt"): the overseer reads them with pilot-feedback.sh (docs/pilot-runbook.md)"
 }
 exchange_unchanged() {
