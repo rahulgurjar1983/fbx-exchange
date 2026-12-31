@@ -913,12 +913,12 @@ CA path is blocked, and PostgreSQL will fill its disk.
 Each release leaves a backup in `/var/backups/fbx-<rollout id>` on the pilot host. At the end of a
 release (U10, after the smoke passed) the rollout moves at most three backups whose newest file is
 older than seven days (`backup_archive_after_days` in `pilot-rollout.sh`) to the database backup
-bucket under `host-backups/`, oldest first: `<name>.tar.zst` and `<name>.manifest.json` (name,
-bytes, sha256, files, uploaded_at, rollout). The local directory goes only after the object was
+bucket under `host-backups/`, oldest first: `<name>.tar.gz` and `<name>.manifest.json` (name,
+compression, bytes, sha256, files, uploaded_at, rollout). The local directory goes only after the object was
 downloaded again and its SHA-256 and byte count matched. The backup of the release just made and the
 one it replaced stay whatever their age. Any failure leaves the directory in place and says why in the
-rollout log; a role without permission skips with `no permission`. The step needs the `aws` CLI and
-`zstd` on the host and skips with a message until both are there.
+rollout log; a role without permission skips with `no permission`. It calls AWS as the pilot's other host scripts do: `docker run` of the pinned
+`public.ecr.aws/aws-cli/aws-cli` image with the instance role, and packs with `tar` and `gzip`.
 
 List both places: `pilot-ops.sh backup-list`. Fetch one back to the host and check it (set `name`,
 `bucket` and `region` from `backup-list` and `/opt/fbx/host.env`; the commands refuse a file whose
@@ -926,15 +926,16 @@ checksum differs from the manifest, and a directory that already exists):
 
 ```bash restore-archived-backup
 dest="${dest:-/var/backups}"
+cli="${FBX_AWS_CLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.22.0}"
 tmp="$(mktemp -d)"
-aws s3 cp "s3://$bucket/host-backups/$name.manifest.json" "$tmp/manifest.json" --region "$region"
-aws s3 cp "s3://$bucket/host-backups/$name.tar.zst" "$tmp/archive.tar.zst" --region "$region"
+docker run --rm "$cli" s3 cp "s3://$bucket/host-backups/$name.manifest.json" - --region "$region" > "$tmp/manifest.json"
+docker run --rm "$cli" s3 cp "s3://$bucket/host-backups/$name.tar.gz" - --region "$region" > "$tmp/archive.tar.gz"
 want="$(sed -nE 's/.*"sha256":"([0-9a-f]{64})".*/\1/p' "$tmp/manifest.json")"
-got="$(sha256sum "$tmp/archive.tar.zst" | cut -c1-64)"
+got="$(sha256sum "$tmp/archive.tar.gz" | cut -c1-64)"
 [ -n "$want" ] && [ "$want" = "$got" ] || { echo "checksum differs: manifest $want, file $got" >&2; rm -rf "$tmp"; exit 1; }
 echo "checksum verified: $got"
 [ ! -e "$dest/$name" ] || { echo "$dest/$name exists already" >&2; rm -rf "$tmp"; exit 1; }
-zstd -dc "$tmp/archive.tar.zst" | tar -C "$dest" -xf -
+gzip -dc "$tmp/archive.tar.gz" | tar -C "$dest" -xf -
 rm -rf "$tmp"
 ```
 

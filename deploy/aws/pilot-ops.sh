@@ -13,6 +13,7 @@ today="(now() AT TIME ZONE 'UTC')::date"
 backup_dir="${FBX_BACKUP_DIR:-/var/backups}"
 host_env="${FBX_HOST_ENV:-/opt/fbx/host.env}"
 archive_prefix=host-backups
+aws_cli_image="${FBX_AWS_CLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.22.0}"
 
 known_command() {
   case "$#:${1-}" in
@@ -485,8 +486,7 @@ backup_list() {
   bucket="$(sed -nE 's/^FBX_DATABASE_BACKUP_BUCKET=(.+)$/\1/p' "$host_env" 2>/dev/null | head -n 1)"
   region="$(sed -nE 's/^FBX_DATABASE_BACKUP_REGION=(.+)$/\1/p' "$host_env" 2>/dev/null | head -n 1)"
   if [ -z "$bucket" ] || [ -z "$region" ]; then echo "archived       the host names no backup bucket"; return; fi
-  if ! command -v aws >/dev/null 2>&1; then echo "archived       the aws CLI is not on the host, so the archive cannot be listed"; return; fi
-  aws s3 ls "s3://$bucket/$archive_prefix/" --region "$region" | awk '$4 ~ /\.tar\.zst$/ {name = $4; sub(/\.tar\.zst$/, "", name); printf "archived       %s  %s bytes  %s\n", name, $3, $1}' \
+  docker run --rm "$aws_cli_image" s3 ls "s3://$bucket/$archive_prefix/" --region "$region" | awk '$4 ~ /\.tar\.gz$/ {name = $4; sub(/\.tar\.gz$/, "", name); printf "archived       %s  %s bytes  %s\n", name, $3, $1}' \
     || echo "archived       the archive could not be listed"
 }
 
