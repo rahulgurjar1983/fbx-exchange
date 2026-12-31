@@ -1751,7 +1751,7 @@ mod tests {
         let (mut records, mut chain, time) = format_3_prefix();
         let seal = Body::Seal {
             scheduled: time,
-            rule_version: fbx_journal::RULE_VERSION_2,
+            rule_version: fbx_journal::RULE_VERSION_3,
             reference: None,
             commitment: fbx_journal::Commitment::from_bytes([7; 32]),
         };
