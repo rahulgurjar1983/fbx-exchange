@@ -941,7 +941,7 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
     sorted, no spaces) of an object with these members:
     - `format`: 6.
     - `spot` and `spot_format`: the BTC/USDT spot projection as lowercase hex of encoding-4
-      bytes (`spot_format` 2) or encoding-5 bytes (`spot_format` 5), as before. BTC/USDT is
+      bytes (`spot_format` 4) or encoding-5 bytes (`spot_format` 5), as before. BTC/USDT is
       always present.
     - `options`: the option state. Present exactly when it differs from the opening state:
       the state `format_upgrade` leaves (the pinned house and the upgrade's time, the
