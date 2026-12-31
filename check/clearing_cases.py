@@ -6,7 +6,9 @@ from fractions import Fraction
 CURRENT_BATCH = 2
 
 
-def price(orders, ref, last_won=None, rule="current"):
+def price(orders, ref, last_won=None, rule="current", version=None):
+    if version is not None:
+        rule = "second" if version == 3 else "current"
     cands = sorted({o["px"] for o in orders})
     rows = []
     for p in cands:
@@ -126,8 +128,8 @@ def allocate(orders, side, p, v, last_won=None, won=None):
     return out
 
 
-def clear(orders, ref, last_won=None, won=None, rule="current"):
-    p, v = price(orders, ref, last_won, rule)
+def clear(orders, ref, last_won=None, won=None, rule="current", version=None):
+    p, v = price(orders, ref, last_won, rule, version)
     fills = {o["id"]: 0 for o in orders}
     if p is not None:
         fills.update(allocate(orders, "B", p, v, last_won, won))
