@@ -1402,10 +1402,10 @@ def front_door(run):
         b.fail(f"{len(failed)} front door checks failed: {failed}")
 
 
-SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"),
+SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Agent league", "/agents/"),
                 ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"),
                 ("API and agents", "/docs/"), ("Help", "/terms/")]
-SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("For agents and bots", "/agents/"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
+SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
@@ -1497,7 +1497,7 @@ def site_features_reached(page):
 
 
 SITE_PAGES = [("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False), ("/leaderboard/", "Leaderboard", True),
-              ("/agents/", "For agents and bots", True), ("/challenge/", "Challenge", True),
+              ("/agents/", "Agent league", True), ("/challenge/", "Challenge", True),
               ("/terms/", "Help", True), ("/market/", "Market", True)]
 
 
@@ -1518,7 +1518,7 @@ def site_on_other_pages(run):
             links = nav.get_by_role("link")
             seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
             wanted = SITE_PRIMARY if use_inline else want
-            wanted_marked = [] if use_inline and path == "/agents/" else [current]
+            wanted_marked = [current]
             marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
             sideways = page.evaluate(NO_SIDEWAYS)
             small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
@@ -1529,7 +1529,7 @@ def site_on_other_pages(run):
 
 
 HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False),
-                ("/leaderboard/", "Leaderboard", True), ("/agents/", "For agents and bots", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
+                ("/leaderboard/", "Leaderboard", True), ("/agents/", "Agent league", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
                 ("/market/", "Market", True)]
 
 
@@ -1563,7 +1563,7 @@ def shared_header_matches(run):
             links = nav.get_by_role("link")
             seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
             wanted = SITE_PRIMARY if use_inline else SITE_PRIMARY + SITE_API
-            wanted_marked = [] if use_inline and path == "/agents/" else [current]
+            wanted_marked = [current]
             marked = nav.locator('a[aria-current="page"]').all_text_contents()
             sideways = page.evaluate(NO_SIDEWAYS)
             small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
