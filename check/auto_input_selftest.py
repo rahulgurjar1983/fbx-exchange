@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -248,22 +249,33 @@ def record_format(repo):
     edit(repo, "crates/fbx-journal/src/record.rs", "pub const RECORD_FORMAT: u64 = 1;", "pub const RECORD_FORMAT: u64 = 2;")
 
 
-V3 = "pub const RULE_VERSION_3: u32 = 3;"
+
+
+def fresh(repo):
+    seen = set()
+    for rel in TREE:
+        base = repo / rel
+        for path in ([base] if base.is_file() else base.rglob("*.rs")):
+            seen |= {int(n) for n in re.findall(r"RULE_VERSION_(\d+)", path.read_text())}
+    n = next(i for i in range(3, 10000) if i not in seen)
+    return f"RULE_VERSION_{n}", f"pub const RULE_VERSION_{n}: u32 = {n};"
+
+
 V2 = "pub const RULE_VERSION_2: u32 = 2;"
 RECORD_RS = "crates/fbx-journal/src/record.rs"
 WRITER_RS = "crates/fbx-server/src/writer.rs"
 
 
 def added_line(repo):
-    edit(repo, RECORD_RS, V2, f"{V2}\n{V3}")
+    edit(repo, RECORD_RS, V2, f"{V2}\n{fresh(repo)[1]}")
 
 
 def added_line_in_writer(repo):
-    edit(repo, WRITER_RS, "pub const RULE_VERSION: u32 = 1;", f"pub const RULE_VERSION: u32 = 1;\n{V3}")
+    edit(repo, WRITER_RS, "pub const RULE_VERSION: u32 = 1;", f"pub const RULE_VERSION: u32 = 1;\n{fresh(repo)[1]}")
 
 
 def added_and_changed(repo):
-    edit(repo, RECORD_RS, V2, f"pub const RULE_VERSION_2: u32 = 4;\n{V3}")
+    edit(repo, RECORD_RS, V2, f"pub const RULE_VERSION_2: u32 = 4;\n{fresh(repo)[1]}")
 
 
 def changed_value(repo):
@@ -283,14 +295,24 @@ def added_name_that_exists(repo):
 
 
 def added_and_writer_takes_it(repo):
+    name = fresh(repo)[0]
     added_line(repo)
-    edit(repo, WRITER_RS, "Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)", "Chain::launch_format_2(generation, now, RULE_VERSION_3, terms)")
+    edit(repo, WRITER_RS, "Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)", f"Chain::launch_format_2(generation, now, {name}, terms)")
 
 
-def added_note_quotes(repo, base, tmp, label, mutate, word):
+fresh_name = [""]
+
+
+def added_line_remembered(repo):
+    fresh_name[0] = fresh(repo)[0]
+    added_line(repo)
+
+
+def added_note_quotes(repo, base, tmp, label, mutate):
     to = prepare(repo, base, label, mutate)
     if to is None:
         return [f"the {label} fixture could not be made"]
+    word = fresh_name[0]
     code, stdout, stderr = run(repo, base, to, tmp / f"{label}.json")
     lines = [ln for ln in stdout.splitlines() if ln.startswith("NOTE record-format-added: ")]
     if code != 0 or len(lines) != 1 or word not in lines[0]:
@@ -524,8 +546,8 @@ def main():
         check("a_record_format_change_stops", plan(repo, base, tmp, "format", record_format, ["record-format"], exact=True))
         check("an_added_format_or_rule_version_line_is_a_note_not_a_stop",
               auto_notes(repo, base, tmp, "added", added_line, ["record-format-added"]))
-        check("the_exact_added_line_of_pull_request_732_is_a_note_that_quotes_it",
-              added_note_quotes(repo, base, tmp, "added-732", added_line, "RULE_VERSION_3"))
+        check("an_added_rule_version_line_beside_the_existing_ones_is_a_note_that_quotes_it",
+              added_note_quotes(repo, base, tmp, "added-quoted", added_line_remembered))
         check("a_changed_rule_version_value_stops", plan(repo, base, tmp, "changed-value", changed_value, ["record-format"], exact=True))
         check("a_removed_rule_version_line_stops", plan(repo, base, tmp, "removed-line", removed_line, ["record-format"], exact=True))
         check("an_added_line_in_the_writer_file_stops", plan(repo, base, tmp, "added-writer", added_line_in_writer, ["record-format"], exact=True))
