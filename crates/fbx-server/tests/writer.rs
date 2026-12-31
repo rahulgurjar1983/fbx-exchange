@@ -23609,3 +23609,104 @@ async fn a_recovery_whose_final_outcome_names_another_attempt_is_refused() {
     writer.release().await.expect("a clean stop");
     replays_every_snapshot_from_the_launch(&w, count).await;
 }
+
+#[tokio::test]
+async fn replay_refuses_a_seal_naming_rule_version_3_outside_a_format_3_generation() {
+    let w = world().await;
+    w.start("a")
+        .await
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    assert!(
+        !starts_after_a_forged_seal(&w, RecordFormat::One, 3, "b").await,
+        "a format-1 seal naming 3"
+    );
+    let w = world().await;
+    w.start("a")
+        .await
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade")
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    assert!(
+        !starts_after_a_forged_seal(&w, RecordFormat::Two, 3, "c").await,
+        "a format-2 seal naming 3"
+    );
+}
+
+#[tokio::test]
+async fn a_format_2_chain_names_rule_version_2_in_every_seal_and_prices_a_resting_fill_at_the_aggressors_limit()
+ {
+    let w = world().await;
+    let mut writer = w.start_format_2("a", G1).await;
+    for account in [A, B] {
+        handle(&mut writer, Request::OpenAccount(account)).await;
+        handle(&mut writer, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut writer, place(B, 1, Side::Sell, 10_000_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 30_000_000),
+            UtcMicros::new(T0 + 30_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 30_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("no trade, the offer rests");
+    accepted(&mut writer, place(A, 1, Side::Buy, 10_500_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let records = writer.records().await.expect("records");
+    let versions: Vec<u32> = records
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Seal { rule_version, .. } => Some(rule_version),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(versions, vec![2, 2]);
+    let prices: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Outcome {
+                outcome: fbx_journal::RecordedOutcome::Clear { price, .. },
+                ..
+            } => Some(price.ticks()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prices,
+        vec![10_500_000],
+        "today's price, the aggressor's limit"
+    );
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let again = w.start_format_2("b", G2).await;
+    assert_eq!(
+        again.records().await.expect("records"),
+        records,
+        "the chain replays"
+    );
+}

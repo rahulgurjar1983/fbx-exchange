@@ -7,5 +7,6 @@ mod holds;
 mod limits;
 mod properties;
 mod rotation;
+mod second_price;
 mod vectors;
 mod worked_cases;

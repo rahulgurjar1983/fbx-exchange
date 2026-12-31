@@ -4,7 +4,7 @@ use fbx_core::engine::{
     Answer, Applied, BTC_FAUCET_SATS, Engine, EngineConfig, Fills, Funds, Held, LOT_SATS, Place,
     QueuedRequest, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS,
 };
-use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side};
+use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, PriceRule, Seq, Side};
 
 const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
@@ -417,6 +417,34 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
         2 * FEE,
         "both orders were new, so both pay"
     );
+}
+
+#[test]
+fn the_sealed_batch_is_priced_under_the_rule_it_is_given_and_by_default_under_the_aggressor_limit()
+{
+    let mut w = Writer::new();
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 10));
+    w.seal();
+    let (first, _) = w.clear();
+    assert_eq!(first.outcome, Outcome::NoTrade);
+    accepted(&w.place(A, 1, Side::Buy, 10_500_000, 10));
+    w.seal();
+    let price = |outcome: Outcome| match outcome {
+        Outcome::Clear(c) => c.price.ticks(),
+        other => panic!("a clear, got {other:?}"),
+    };
+    let (_, today) = w.engine.compute_outcome().expect("the default rule");
+    let (_, aggressor) = w
+        .engine
+        .compute_outcome_under(PriceRule::AggressorLimit)
+        .expect("version 1 and 2");
+    let (_, second) = w
+        .engine
+        .compute_outcome_under(PriceRule::SecondPrice)
+        .expect("version 3");
+    assert_eq!(today, aggressor);
+    assert_eq!(price(aggressor), 10_500_000);
+    assert_eq!(price(second), 10_000_000);
 }
 
 #[test]

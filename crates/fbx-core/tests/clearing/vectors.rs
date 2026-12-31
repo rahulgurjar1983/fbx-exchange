@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 
-use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Outcome, Price, Rotation, Seq};
+use fbx_core::{
+    AccountId, BatchId, Lots, Order, OrderId, Outcome, Price, PriceRule, Rotation, Seq, clear_under,
+};
 use serde::Deserialize;
 
 use crate::common::{batch, side};
@@ -21,8 +23,12 @@ struct Vector {
 const HASH_SEEDS: [&str; 3] = ["0", "1", "4242"];
 
 fn generate(user: &str, hash_seed: &str) -> String {
+    generate_version(user, hash_seed, 2)
+}
+
+fn generate_version(user: &str, hash_seed: &str, version: u8) -> String {
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "vectors-{}-{user}-{hash_seed}.json",
+        "vectors-{}-{user}-{hash_seed}-v{version}.json",
         std::process::id()
     ));
     if out.exists() {
@@ -33,6 +39,8 @@ fn generate(user: &str, hash_seed: &str) -> String {
         .arg(script)
         .arg("--out")
         .arg(&out)
+        .arg("--version")
+        .arg(version.to_string())
         .env("PYTHONHASHSEED", hash_seed)
         .status()
         .expect("python3 runs");
@@ -48,6 +56,11 @@ fn generate(user: &str, hash_seed: &str) -> String {
 
 fn load() -> Vec<Vector> {
     serde_json::from_str(&generate("rust", HASH_SEEDS[0])).expect("the vectors parse")
+}
+
+fn load_version(version: u8) -> Vec<Vector> {
+    serde_json::from_str(&generate_version("rust", HASH_SEEDS[0], version))
+        .expect("the vectors parse")
 }
 
 #[test]
@@ -109,4 +122,80 @@ fn every_python_vector_gives_the_same_outcome_in_rust() {
         }
     }
     assert!(ties >= 100, "vectors exercise ties: {ties}");
+}
+
+fn orders_and_rotation(v: &Vector) -> (Vec<Order>, Rotation) {
+    let orders: Vec<Order> = v
+        .orders
+        .iter()
+        .map(|(s, lots, price, b, id, account, seq)| Order {
+            id: OrderId::new(*id),
+            account: AccountId::new(*account),
+            side: side(s),
+            price: Price::new(*price),
+            lots: Lots::new(*lots),
+            batch: BatchId::new(*b),
+            seq: Seq::new(*seq),
+        })
+        .collect();
+    let mut rotation = Rotation::new();
+    for (account, b) in &v.rotation {
+        rotation.open(AccountId::new(*account), BatchId::new(*b));
+    }
+    (orders, rotation)
+}
+
+#[test]
+fn every_python_rule_version_3_vector_gives_the_same_outcome_in_rust() {
+    let vectors = load_version(3);
+    let old = load_version(2);
+    assert_eq!(vectors.len(), 2500);
+    let mut moved = 0_usize;
+    for (n, (v, o)) in vectors.iter().zip(&old).enumerate() {
+        let (orders, rotation) = orders_and_rotation(v);
+        let outcome = clear_under(
+            &batch(&orders, 2, v.reference, &rotation),
+            PriceRule::SecondPrice,
+        )
+        .expect("clear succeeds");
+        match (&outcome, v.price) {
+            (Outcome::NoTrade, None) => assert_eq!(v.volume, 0, "vector {n}"),
+            (Outcome::Clear(c), Some(price)) => {
+                assert_eq!(
+                    (c.price.ticks(), c.volume.get()),
+                    (price, v.volume),
+                    "vector {n}"
+                );
+                let fills: BTreeMap<u128, u64> = c
+                    .fills
+                    .iter()
+                    .map(|(id, lots)| (id.get(), lots.get()))
+                    .filter(|&(_, l)| l > 0)
+                    .collect();
+                assert_eq!(fills, v.fills, "vector {n}");
+                assert_eq!(
+                    fills, o.fills,
+                    "vector {n}: the same lots fill under version 2"
+                );
+                let won: BTreeSet<u128> = c.tie_winners.iter().map(|a| a.get()).collect();
+                assert_eq!(won, v.winners.iter().copied().collect(), "vector {n}");
+                moved += usize::from(Some(c.price.ticks()) != o.price);
+            }
+            (other, want) => panic!("vector {n}: got {other:?}, python says price {want:?}"),
+        }
+    }
+    assert!(moved >= 100, "vectors exercise the second price: {moved}");
+}
+
+#[test]
+fn rule_versions_1_and_2_price_every_python_vector_as_before_through_clear_under() {
+    for (n, v) in load_version(2).iter().enumerate() {
+        let (orders, rotation) = orders_and_rotation(v);
+        let b = batch(&orders, 2, v.reference, &rotation);
+        assert_eq!(
+            clear_under(&b, PriceRule::AggressorLimit).expect("clear succeeds"),
+            fbx_core::clear(&b).expect("clear succeeds"),
+            "vector {n}"
+        );
+    }
 }
