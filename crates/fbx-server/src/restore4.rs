@@ -177,7 +177,7 @@ pub(crate) async fn restore_with_options(db: &mut JournalDb, v: &Value, options:
 /// The generation's first record at or before `through`: the newest `format_upgrade`, else the
 /// format-2 launch. A recovery keeps its parent's format and terms, so this is the record whose
 /// terms are in force.
-async fn first_record(db: &JournalDb, through: u64) -> Result<Option<Record>, WriterError> {
+async fn first_record(db: &mut JournalDb, through: u64) -> Result<Option<Record>, WriterError> {
     if let Some(upgrade) = db.newest_of_kind("format_upgrade", 0, through).await? {
         if !matches!(upgrade.body, Body::OptionsUpgrade { .. }) {
             return Ok(Some(upgrade));

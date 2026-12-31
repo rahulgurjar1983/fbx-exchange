@@ -1252,11 +1252,11 @@ impl Options {
         let mut entries = Vec::new();
         let mut ticks = None;
         let mut lots = 0;
-        let mut hold = None;
+        let mut outcome_hold = None;
         match candidate {
             Outcome::NoTrade => {}
             Outcome::Hold(reason) => {
-                hold = Some(match reason {
+                outcome_hold = Some(match reason {
                     HoldReason::Collar => OptionHold::Collar,
                     HoldReason::NoReference => OptionHold::NoReference,
                 });
@@ -1328,7 +1328,7 @@ impl Options {
                 batch: seal.position.seq(),
                 price_ticks: ticks,
                 lots,
-                hold,
+                hold: outcome_hold,
                 last_seq: end,
             },
         )?;

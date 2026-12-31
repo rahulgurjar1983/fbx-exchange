@@ -807,7 +807,7 @@ impl Series {
             .iter()
             .map(|held| {
                 let owner = held.order.account;
-                let number = self.rotation.get(&owner).unwrap_or_else(|| {
+                let number = self.rotation.get(owner).unwrap_or_else(|| {
                     BatchId::new(self.opening.get(&owner).copied().unwrap_or(self.listing))
                 });
                 (owner, number)
