@@ -62,6 +62,17 @@ def example_case():
     raise SystemExit("FAIL: check/clearing_cases.py has no case named 'FAQ example, one price for everyone'")
 
 
+def resting_case():
+    for name, book, ref, price, volume, fills in clearing_cases.cases:
+        if name == "FAQ example, a resting sell meets two buyers":
+            return book, ref, price, volume, fills
+    raise SystemExit("FAIL: check/clearing_cases.py has no case named 'FAQ example, a resting sell meets two buyers'")
+
+
+def coins(n):
+    return f"{n} coin" if n == 1 else f"{n} coins"
+
+
 def section(text):
     found = re.search(r'<h2 id="questions">Questions people ask</h2>(.*?)(?=<h2 )', text, re.S)
     return found.group(1) if found else None
@@ -99,8 +110,8 @@ def problems(site=SITE):
 
     need(QUESTIONS[0], f"{f['usdt']} test USDT", f"{f['btc']} test BTC", "POST /v1/guest", "test money")
     need(QUESTIONS[1], "BTC/USDT", "more widely traded", "no dates")
-    need(QUESTIONS[2], "half a second", "same price", "arriving first inside a batch earns nothing")
-    need(QUESTIONS[3], f"{f['fee']} test USDT", "pays no fee", "earlier batch")
+    need(QUESTIONS[2], "half a second", "same price", "arriving first inside a batch earns nothing", "The reference price is the last traded price here if it is under 10 minutes old, otherwise the middle of the outside market's best bid and offer")
+    need(QUESTIONS[3], f"{f['fee']} test USDT", "pays no fee", "earlier batch", "stale one", "can pay up to its own limit")
     need(QUESTIONS[4], "test money", "no value")
     need(QUESTIONS[5], "one fill", "/v1/account/agent", "one ranked agent per linked network", "/leaderboard/")
     need(QUESTIONS[6], f"{f['guest_open']} open orders", f"{f['guests_per_network']} new guest keys a day", f"{f['guests_per_day']} for the whole exchange", f"{f['collar']} of the reference price", "20 open orders")
@@ -123,6 +134,19 @@ def problems(site=SITE):
     for needle in (f"{volume} coins trade", f"the price is {price}", f"reference price is {ref}"):
         if needle not in example:
             found.append(f"the example never says {needle!r}")
+    rbook, _rref, rprice, rvolume, rfills = resting_case()
+    sell = next(o for o in rbook if o[0] == "S")
+    low, high = sorted((o for o in rbook if o[0] == "B"), key=lambda o: o[2])
+    for side, qty, px, _batch, ident in rbook:
+        verb = "buy" if side == "B" else "sell"
+        want = f"{ident} offers to {verb} {coins(qty)} for {'at most' if side == 'B' else 'at least'} {grouped(px)}"
+        if want not in example:
+            found.append(f"the resting example never says {want!r}")
+    for needle in (f"{coins(rvolume)} trades", f"the price is {grouped(rprice)}", f"{grouped(rprice - sell[2])} more than it asked", f"{high[4]}, the higher bidder"):
+        if needle not in example:
+            found.append(f"the resting example never says {needle!r}")
+    if rprice != high[2] or {k: v for k, v in rfills.items() if v} != {sell[4]: sell[1], high[4]: high[1]}:
+        found.append("the resting example case no longer fills the resting sell against the higher bidder at the higher limit")
     if {k: v for k, v in fills.items()} != {o[4]: o[1] for o in book}:
         found.append("the example case no longer fills every order in full")
     for path in ("docs/index.html",):
