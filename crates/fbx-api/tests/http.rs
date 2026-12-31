@@ -22015,7 +22015,8 @@ fn to_the_next_minute_seal(clock: &ManualClock, feed: &FixedFeed) -> UtcMicros {
     let now = clock.now_utc().get();
     let seal = (now / every + 1) * every;
     feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
-    clock.advance(Duration::from_micros(seal + 1_000 - now));
+    let jump = (seal + 1_000 - now).max(micros_of(fbx_budget::TICK) + 1_000);
+    clock.advance(Duration::from_micros(jump));
     UtcMicros::new(seal)
 }
 
