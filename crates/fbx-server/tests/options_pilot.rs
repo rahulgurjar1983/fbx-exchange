@@ -1148,10 +1148,10 @@ async fn a_spot_batch_sealed_in_a_format_3_generation_names_rule_version_3_and_c
         .expect("a snapshot with a sealed batch");
     writer = fixture.restart(writer, second).await;
     assert!(writer.restored_from().is_some());
-    writer
-        .outcome(second, 0)
-        .await
-        .expect("a restored writer clears the batch");
+    assert!(
+        !writer.engine().is_sealed(),
+        "the restored writer cleared the sealed batch at start-up"
+    );
     writer = fixture.restart(writer, second).await;
     let records = fixture.records().await;
     let upgraded = records
