@@ -1945,7 +1945,7 @@ impl App {
         });
     }
 
-    /// Sets the origin published in the exchange's OpenAPI description.
+    /// Sets the origin published in the exchange's `OpenAPI` description.
     pub fn configure_public_origin(&self, origin: String) {
         let _ = self.state.public_origin.set(origin);
     }

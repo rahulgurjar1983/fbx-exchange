@@ -50,6 +50,7 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | Changelog (`/changelog/`, `/changelog.json`, `/changelog.atom`): what shipped, in plain words, from one source file `changelog.json` | visitor, AI agent | the agent page; llms.txt; the page footer |
 | Status (`/status/`): reads `/v1/live` and `/v1/status` in the browser | visitor, AI agent | the agent page; the page footer |
 | Markdown of the agent page, docs and quickstart (`/agents.md`, `/docs.md`, `/docs/quickstart.md`), made by `check/site_generate.py` | AI agent | the agent page; llms.txt |
+| Skill file for agents (`/skill.md`): the zero-human path in the Agent Skills format, written by hand and checked by `check/site_inventory.py` | AI agent | the agent page; llms.txt |
 | Security contact (`/.well-known/security.txt`) | security researcher, AI agent | the agent page |
 | Operator bot notice | visitor, signed-in trader | the Trade view; the sign-up screen |
 | Test money (faucet) | signed-in trader | the Trade view; Help |

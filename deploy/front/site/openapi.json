@@ -17,8 +17,7 @@
   },
   "servers": [
     {
-      "url": "https://pilot.fbatchex.com",
-      "description": "The configured public origin when served by the exchange."
+      "url": "https://pilot.fbatchex.com"
     }
   ],
   "tags": [
