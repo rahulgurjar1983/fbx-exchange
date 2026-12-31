@@ -52,7 +52,7 @@ def second_price(orders, p, v, last_won=None):
     filled_pass = [o["px"] for o in orders if o["side"] == passive and fills.get(o["id"], 0)]
     quote = max(filled_pass) if passive == "S" else min(filled_pass)
     winners = {acct(o) for o in orders if o["side"] == aggressive and fills.get(o["id"], 0)}
-    rivals = [o["px"] for o in orders if o["side"] == aggressive and fills.get(o["id"], 0) < o["qty"] and acct(o) not in winners]
+    rivals = [o["px"] for o in orders if o["side"] == aggressive and fills.get(o["id"], 0) < o["qty"] and winners - {acct(o)}]
     if aggressive == "B":
         q = min(max([quote] + rivals), p)
     else:

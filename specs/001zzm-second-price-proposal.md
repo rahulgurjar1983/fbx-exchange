@@ -31,25 +31,38 @@ pays its own limit. Four findings:
    sides, the price is `c`, as today.
     - Aggressive buys, resting sells: the price is the larger of (a) the highest limit among
       the sells that fill, and (b) the highest limit among the buys that fill less than their
-      size and belong to an account that has no filled buy lot in this batch. If there is no
-      such buy, the price is (a).
+      size, except a buy whose own account is the only account with a filled buy lot. If there
+      is no such buy, the price is (a).
     - Aggressive sells, resting buys: the price is the smaller of (a) the lowest limit among
       the buys that fill, and (b) the lowest limit among the sells that fill less than their
-      size and belong to an account that has no filled sell lot in this batch. If there is no
-      such sell, the price is (a).
+      size, except a sell whose own account is the only account with a filled sell lot. If
+      there is no such sell, the price is (a).
+    - In words: each winner pays the best competing offer from another account. If several
+      accounts win, the price is the highest such offer for buys (the lowest for sells), so
+      each winner's price is at least that.
     - The price is never worse for the aggressor than `c`. Volume, eligibility, priority
       (rule 8), allocation (rule 10) and rotation (rule 11) do not change: at this price the
       same orders fill the same lots (`check/second_price_compare.py` asserts this on every
       case). One price still holds for the batch, and no order trades worse than its limit.
     - When no resting order fills, or the candidates stay tied, steps 3 to 5 decide as today.
 
-Why "an account that has no filled lot": an order from the winner's own account is not a
-competitor. If it counted, a large taker with a part-filled order would set its own price at
-its own limit again (case 28 below) and the rule would give nothing.
+Why the exception: an account's own part-filled order is not a competitor. If it counted, a
+large taker would set its own price at its own limit (case 30 below) and the rule would give
+nothing. But another account's part-filled order is a competitor, even if that account also
+filled some lots. Example (case 23): a resting sell of 10 at 100.10 and three accounts that each
+bid 10 at their true value 101. They share the 10 lots 4/3/3, so all three have a filled lot.
+A first draft ignored every account with a filled lot, found no rival and priced the batch at
+100.10, which gave the maker no protection. Now each winner faces the other two, and the batch
+clears at 101.
+
+Same 10 lots, other mixes: two at 101 and one at 100.50 clear at 101 (the two share, each is
+the other's rival; case 24). One at 101 and one at 100.50 clear at 100.50 (the loser's bid;
+case 25).
 
 Gap found while writing it: "the account of the lowest-limit filled buy" is not well defined,
-because several accounts can fill at the same lowest limit. The wording above (any account with
-a filled lot on that side) is exact in every case.
+because several accounts can fill at the same lowest limit; so the exception is stated per
+order and per account, as above. The price cannot exceed today's: an under-filled buy never
+has a limit above the marginal filled buy, and the price is capped at today's anyway.
 
 ## What the table shows
 
@@ -170,42 +183,57 @@ prices in the case's own units; rest = order from an earlier batch; (x) = accoun
     current:  price 100.10, volume 10, fills M=10 s1=4 s2=3 s3=3
     proposed: price 100.10, volume 10, fills M=10 s1=4 s2=3 s3=3
     change:   no change
-[23] ladder alone: 9@110 plus 1@100.10
+[23] three snipers at their true value 101
+    book:     rest M(M) sell 10@100.10; s1(s1) buy 10@101.00; s2(s2) buy 10@101.00; s3(s3) buy 10@101.00
+    current:  price 101.00, volume 10, fills M=10 s1=4 s2=3 s3=3
+    proposed: price 101.00, volume 10, fills M=10 s1=4 s2=3 s3=3
+    change:   no change
+[24] two snipers at 101 and one at 100.50
+    book:     rest M(M) sell 10@100.10; s1(s1) buy 10@101.00; s2(s2) buy 10@101.00; s3(s3) buy 10@100.50
+    current:  price 101.00, volume 10, fills M=10 s1=5 s2=5
+    proposed: price 101.00, volume 10, fills M=10 s1=5 s2=5
+    change:   no change
+[25] one sniper 10@101 and one 10@100.50
+    book:     rest M(M) sell 10@100.10; s1(s1) buy 10@101.00; s2(s2) buy 10@100.50
+    current:  price 101.00, volume 10, fills M=10 s1=10
+    proposed: price 100.50, volume 10, fills M=10 s1=10
+    change:   M loses 5.00, s1 gains 5.00
+[26] ladder alone: 9@110 plus 1@100.10
     book:     rest M(M) sell 10@100.10; a1(A) buy 9@110.00; a2(A) buy 1@100.10
     current:  price 100.10, volume 10, fills M=10 a1=9 a2=1
     proposed: price 100.10, volume 10, fills M=10 a1=9 a2=1
     change:   no change
-[24] ladder against an honest 10@100.90
+[27] ladder against an honest 10@100.90
     book:     rest M(M) sell 10@100.10; a1(A) buy 9@110.00; a2(A) buy 1@100.10; b(B) buy 10@100.90
     current:  price 100.90, volume 10, fills M=10 a1=9 b=1
-    proposed: price 100.10, volume 10, fills M=10 a1=9 b=1
-    change:   A gains 7.20, B gains 0.80, M loses 8.00
-[25] maker shill, newcomer present: M sells 10@100.10, M2 bids 1@100.90, newcomer bids 10@101
+    proposed: price 100.90, volume 10, fills M=10 a1=9 b=1
+    change:   no change
+[28] maker shill, newcomer present: M sells 10@100.10, M2 bids 1@100.90, newcomer bids 10@101
     book:     rest M(M) sell 10@100.10; shill(M2) buy 1@100.90; new(new) buy 10@101.00
     current:  price 101.00, volume 10, fills M=10 new=10
     proposed: price 100.90, volume 10, fills M=10 new=10
     change:   M loses 1.00, new gains 1.00
-[26] maker shill, newcomer absent
+[29] maker shill, newcomer absent
     book:     rest M(M) sell 10@100.10; shill(M2) buy 1@100.90
     current:  price 100.90, volume 1, fills M=1 shill=1
     proposed: price 100.10, volume 1, fills M=1 shill=1
     change:   M loses 0.80, M2 gains 0.80
-[27] large taker: sell 5@100 rests, buy 10@105
+[30] large taker: sell 5@100 rests, buy 10@105
     book:     rest M(M) sell 5@100; T(T) buy 10@105
     current:  price 105, volume 5, fills M=5 T=5
     proposed: price 100, volume 5, fills M=5 T=5
     change:   M loses 25.00, T gains 25.00
-[28] large taker splits in one account: 5@105 and 5@104
+[31] large taker splits in one account: 5@105 and 5@104
     book:     rest M(M) sell 5@100; T1(T) buy 5@105; T2(T) buy 5@104
     current:  price 105, volume 5, fills M=5 T1=5
     proposed: price 100, volume 5, fills M=5 T1=5
     change:   M loses 25.00, T gains 25.00
-[29] large taker splits over two accounts: 5@105 and 5@104
+[32] large taker splits over two accounts: 5@105 and 5@104
     book:     rest M(M) sell 5@100; T1(T) buy 5@105; T2(U) buy 5@104
     current:  price 105, volume 5, fills M=5 T1=5
     proposed: price 104, volume 5, fills M=5 T1=5
     change:   M loses 5.00, T gains 5.00
-[30] mirror: resting buy 5@100, new sells 5@95 and 5@96 (two accounts)
+[33] mirror: resting buy 5@100, new sells 5@95 and 5@96 (two accounts)
     book:     rest M(M) buy 5@100; A(A) sell 5@95; C(C) sell 5@96
     current:  price 95, volume 5, fills M=5 A=5
     proposed: price 96, volume 5, fills M=5 A=5
@@ -213,8 +241,8 @@ prices in the case's own units; rest = order from an earlier batch; (x) = accoun
 
 random run: seed 20261231, 4000 batches of 2 to 7 orders, prices 96 to 104, sizes 1 to 6, 4 accounts
   cleared batches: 2858
-  price differs: 1015 (35.5% of cleared batches)
-  size of the difference in ticks: smallest 1, mean 2.69, largest 8
+  price differs: 905 (31.7% of cleared batches)
+  size of the difference in ticks: smallest 1, mean 2.71, largest 8
   checks that held on every batch: same volume, same fills, no fill worse than its limit, rule 8 priority,
   result independent of input order, the price moves only towards the aggressor (buyer pays less, seller gets more)
 ```
@@ -223,10 +251,11 @@ random run: seed 20261231, 4000 batches of 2 to 7 orders, prices 96 to 104, size
 
 - The owner's example (case 14): the resting seller at 50,000 now sells at 50,000, not 50,500.
   The buyer at 50,500 keeps 500 of improvement instead of handing it to the seller.
-- The newcomer (cases 17, 18): pays 100.10 for a 100.10 quote, whether it bids 101 or 110.
+- Three snipers at their true value 101 (case 23) still clear at 101: the competition between
+  them sets the price, as the owner wants; the maker is protected. The newcomer (cases 17, 18): pays 100.10 for a 100.10 quote, whether it bids 101 or 110.
 - The cliff (case 15): the batch clears at 99, the price of the last seller it needed, not 101.
 - Pure transfer (case 19): A and B alone can no longer move 10 per lot; the price is 100.
-- A single large taker (case 27): pays the quote, 100, not its own limit 105.
+- A single large taker (case 30): pays the quote, 100, not its own limit 105.
 - Several levels (case 6): everyone pays 103, the highest quote needed, not the limit 105.
 - In the random run, the proposed price is never worse than today's for the aggressor.
 
@@ -242,25 +271,28 @@ random run: seed 20261231, 4000 batches of 2 to 7 orders, prices 96 to 104, size
 
 ## Weaknesses found
 
-1. A maker's second account can place a losing "shill" bid (cases 25, 26). M rests a sell of
+1. A maker's second account can place a losing "shill" bid (cases 28, 29). M rests a sell of
    10 at 100.10. A newcomer bids 10 at 101. Without a shill the newcomer pays 100.10. M's
    second account M2 bids 1 at 100.90 in the same batch. The shill loses to the newcomer, but
    its limit is now the best bid beaten, so the newcomer pays 100.90 and M earns 0.80 on each
    of 10 lots, 8.00 in all. The shill costs M nothing: if the newcomer is absent, M2 buys one
-   lot from M at 100.10 (case 26), M's own price. Limit on the damage: the newcomer never pays
+   lot from M at 100.10 (case 29), M's own price. Limit on the damage: the newcomer never pays
    more than today's price (101 here). So the shill can take back the gain, never more.
-2. A large taker splitting its order (cases 27 to 29). Alone, a buyer of 10 at 105 against a
+2. A large taker splitting its order (cases 30 to 32). Alone, a buyer of 10 at 105 against a
    quote of 5 at 100 pays 100. If it splits into 5 at 105 and 5 at 104 in one account, it
    still pays 100 (its own second order is not a competitor). If it uses two accounts, the
-   second account's 5 at 104 sets the price at 104: the taker pays 4 more per lot for
-   nothing. Nobody gains from this except a maker who owns the second account.
+   second account's 5 at 104 is another account's loser and sets the price at 104. Honest
+   reading: this is the same rule that makes three snipers compete, so it cannot be removed
+   without also removing that. Nobody gains from the split except a maker who owns the
+   second account.
 3. Excluding the taker's own losing orders is right, but it only works for one account.
+   The rule cannot tell two accounts of one owner from two strangers.
    Splitting across accounts is the same shill as in weakness 1. We cannot see account
    ownership, so this cannot be closed by the rule; only capped (never above today's price).
 4. Passing money still works with three accounts (case 20). A rests a sell at 100, B buys 10 at
    110, A2 bids 10 at 109: the price is 109. It needs one more account than before and moves
    9 per lot, not 10.
-5. A lone sniper who bids exactly the quote pays the quote (cases 21, 22). That is fair, and
+5. A lone sniper who bids exactly the quote pays the quote (cases 21 to 25). That is fair, and
    it is the same under both rules; the proposal does not change it. Three snipers share the
    lots by rule 10 and also pay 100.10.
 
@@ -269,8 +301,8 @@ random run: seed 20261231, 4000 batches of 2 to 7 orders, prices 96 to 104, size
 Pinned seed, 4,000 small batches (2 to 7 orders, prices 96 to 104, 4 accounts). On every
 batch the proposed rule gave the same volume and the same fills as today's, no fill worse than
 its limit, rule 8 priority, and the same result for any order of input. The price differed in
-1,015 of 2,858 cleared batches (35.5%); the difference was 1 to 8 ticks, mean 2.69, and always
-towards the aggressor. The `check/second_price_compare.py` output above ends with these lines.
+905 of 2,858 cleared batches (31.7%); the difference was 1 to 8 ticks, mean 2.71, and always
+towards the aggressor. The output above ends with these lines.
 
 ## Questions for the owner
 
@@ -280,7 +312,8 @@ towards the aggressor. The `check/second_price_compare.py` output above ends wit
    weakness small. It holds in the rule as written.
 3. Count a resting buy that fails to fill as a rival, or only new orders? Recommendation:
    count all (simpler; a resting bid is a real competing offer).
-4. Exclude every account that has a filled lot? Recommendation: yes (exact, no ambiguity).
+4. Exempt only the sole winning account's own part-filled orders (so rival accounts count even
+   when they also filled lots)? Recommendation: yes; it keeps true-value bidding safe (case 23).
 5. Resting orders on both sides: keep today's price? Recommendation: yes; it is rare and
    no side is clearly the aggressor.
 6. How to pay makers now? The proposal removes the improvement they get today.
