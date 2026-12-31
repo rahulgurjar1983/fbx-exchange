@@ -1882,7 +1882,8 @@ impl Series {
         let length = u64::try_from(entries.len()).map_err(WriterError::unexpected)?;
         let position = fill
             .header
-            .checked_add(length)
+            .checked_add(1)
+            .and_then(|first| first.checked_add(length))
             .ok_or_else(|| WriterError::unexpected("option opening position sequence"))?;
         let side = if order.effect == OptionEffect::OpenLong {
             OptionSide::Long
