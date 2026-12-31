@@ -59,7 +59,8 @@ include_header() {
     sed -i "s#<a href=\"$here\">#<a href=\"$here\" aria-current=\"page\">#g" "$part"
     case "$rel" in
       terms/index.html)
-        sed -i -e 's#<span class="pill-test" id="money" hidden></span>#<span class="pill-test" id="money">TEST MONEY</span>#' -e 's# data-challenge-link hidden>#>#' "$part"
+        sed -i -e 's#<span class="pill-test" id="money" hidden></span>#<span class="pill-test" id="money">TEST MONEY</span>#' \
+          -e 's# data-challenge-link hidden>#>#' -e 's# data-agent-link hidden>#>#' "$part"
         ;;
     esac
   fi
