@@ -94,5 +94,58 @@ def main():
     print("PASS: visitor counts span UTC days, deduplicate browsers, split bots, retain only safe labels and write one private daily line")
 
 
+def machine():
+    import subprocess
+    import sys
+    api = runpy.run_path(str(SCRIPT))
+    fetches = (
+        ("/llms.txt", "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)", "8.8.4.4", "GPTBot"),
+        ("/llms-full.txt?token=private-query", "ClaudeBot/1.0", "8.8.4.5", "ClaudeBot"),
+        ("/agents/", "Mozilla/5.0 PerplexityBot/1.0", "8.8.4.6", "PerplexityBot"),
+        ("/agents/index.html", "CCBot/2.0 (https://commoncrawl.org/faq/)", "8.8.4.7", "CCBot"),
+        ("/openapi.json", "python-requests/2.31.0", "8.8.4.8", "python-requests"),
+        ("/api-index.json", "curl/8.5.0", "8.8.4.9", "curl"),
+        ("/robots.txt", "Mozilla/5.0 (compatible; Google-Extended)", "8.8.4.10", "Google-Extended"),
+        ("/sitemap.xml", "mcp-client/0.3 private-agent-string", "8.8.4.11", "MCP client"),
+        ("/.well-known/api-catalog", "", "8.8.4.12", "none"),
+        ("/llms.txt", "Mozilla/5.0 (X11; Linux x86_64) Firefox/130.0", "8.8.4.13", "browser"),
+        ("/llms.txt", "Mozilla/5.0 Googlebot/2.1", "8.8.4.14", "Googlebot"),
+        ("/llms.txt", "curl/8.5.0", "10.1.2.3", "(ours)"),
+        ("/llms.txt", "curl/8.5.0", "127.0.0.1", "(ours)"),
+        ("/llms.txt", "curl/8.5.0", "fd00::7", "(ours)"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = root / "visitors.sqlite"
+        counts = api["Counts"](db, at(30, 0))
+        for path, agent, address, _family in fetches:
+            counts.observe(at(30, 1), path, address, agent, "")
+        counts.observe(at(30, 1), "/nothing-here", "8.8.4.4", "curl/8.5.0", "")
+        counts.db.close()
+        got = sorted(api["machine_rows"](db, at(30, 0), at(30, 2)))
+        want = {}
+        for path, _agent, _address, family in fetches:
+            key = ("2026-12-30", path.split("?")[0].replace("/agents/index.html", "/agents/"), family)
+            want[key] = want.get(key, 0) + 1
+        assert got == sorted((*key, n) for key, n in want.items()), got
+        assert api["machine_rows"](db, at(30, 2), at(30, 3)) == []
+        empty = root / "access.log"
+        empty.write_text("")
+        for name in ("started", "verified", "totp", "accounts", "journal", "visitor-events"):
+            (root / name).write_text("")
+        report = api["report"](db, empty, root, at(30, 0), at(30, 2))
+        assert report["total"]["page"] == {}, report
+        assert set(report["total"]) == set(api["DIMENSIONS"]), report
+        stored = db.read_bytes()
+        for private in ("8.8.4", "10.1.2.3", "private-query", "private-agent-string", "Firefox", "mcp-client"):
+            assert private.encode() not in stored, private
+        shown = subprocess.run([sys.executable, "-I", str(SCRIPT), "machine", str(at(30, 0)), str(at(30, 2)),
+                                "--database", str(db)], capture_output=True, text=True, check=True).stdout.splitlines()
+        assert "2026-12-30|/llms.txt|GPTBot|1" in shown and "2026-12-30|/llms.txt|(ours)|3" in shown, shown
+        assert not any("8.8.4" in line for line in shown), shown
+    print("PASS: the visitor counter counts each machine-readable file by client family, keeps our own networks apart and stores no address or agent text")
+
+
 if __name__ == "__main__":
     main()
+    machine()

@@ -49,6 +49,11 @@ case "$1" in
       esac
     done
     case "$sql" in
+      *"FROM guest_account"*) cat "$FAKE_FIXTURES/guests.tsv" ;;
+      *"FROM leaderboard_profile"*) cat "$FAKE_FIXTURES/operators.tsv" ;;
+      *"FROM competition_network"*) cat "$FAKE_FIXTURES/networks.tsv" ;;
+      *"value ~"*) cat "$FAKE_FIXTURES/smoke.tsv" ;;
+      *"FROM journal"*"GROUP BY"*) cat "$FAKE_FIXTURES/agents_journal.tsv" ;;
       *"FROM page_error"*) cat "$FAKE_FIXTURES/page_errors.tsv" ;;
       *"FROM identities"*) cat "$FAKE_FIXTURES/identities.tsv" ;;
       *"identity_verifiable_addresses"*) cat "$FAKE_FIXTURES/verified.tsv" ;;
@@ -133,6 +138,70 @@ EXCHANGE_LOG = "\n".join([
     "not json",
     '{"kind":"answer","route":"/v1/orders","method":"POST","status":400,"code":"body","account":"44444444444444444444444444444444","extra":"secret-body-ignore"}',
 ]) + "\n"
+
+AGENT_FIXTURES = {
+    "guests.tsv": [
+        "01000000000000000000000000000001|active|t||01000000-0000-0000-0000-000000000001",
+        "02000000000000000000000000000002|active|f||02000000-0000-0000-0000-000000000002",
+        "03000000000000000000000000000003|active|t||03000000-0000-0000-0000-000000000003",
+        "04000000000000000000000000000004|upgraded|f|99999999-9999-9999-9999-999999999990|04000000-0000-0000-0000-000000000004",
+        "05000000000000000000000000000005|active|t||05000000-0000-0000-0000-000000000005",
+        "06000000000000000000000000000006|active|t||06000000-0000-0000-0000-000000000006",
+        "07000000000000000000000000000007|active|f||07000000-0000-0000-0000-000000000007",
+        "08000000000000000000000000000008|active|t|88888888-8888-8888-8888-888888888880|08000000-0000-0000-0000-000000000008",
+    ],
+    "operators.tsv": ["05000000000000000000000000000005"],
+    "networks.tsv": [
+        "01000000-0000-0000-0000-000000000001|203.0.113.0/24",
+        "02000000-0000-0000-0000-000000000002|2001:db8:5::/48",
+        "03000000-0000-0000-0000-000000000003|203.0.113.0/24",
+        "06000000-0000-0000-0000-000000000006|10.2.3.0/24",
+        "07000000-0000-0000-0000-000000000007|198.51.100.0/24",
+        "08000000-0000-0000-0000-000000000008|203.0.113.0/24",
+    ],
+    "smoke.tsv": ["88888888-8888-8888-8888-888888888880"],
+    "agents_journal.tsv": [
+        "account_opened|01000000000000000000000000000001|2026-12-28|1",
+        "order_accepted|01000000000000000000000000000001|2026-12-28|2",
+        "fill|01000000000000000000000000000001|2026-12-28|1",
+        "order_accepted|01000000000000000000000000000001|2026-12-29|1",
+        "account_opened|02000000000000000000000000000002|2026-12-28|1",
+        "order_accepted|02000000000000000000000000000002|2026-12-28|1",
+        "account_opened|03000000000000000000000000000003|2026-12-29|1",
+        "account_opened|04000000000000000000000000000004|2026-12-29|1",
+        "order_accepted|04000000000000000000000000000004|2026-12-29|1",
+        "fill|04000000000000000000000000000004|2026-12-29|1",
+        "account_opened|05000000000000000000000000000005|2026-12-29|1",
+        "order_accepted|05000000000000000000000000000005|2026-12-29|9",
+        "fill|05000000000000000000000000000005|2026-12-29|4",
+        "account_opened|06000000000000000000000000000006|2026-12-29|1",
+        "order_accepted|06000000000000000000000000000006|2026-12-29|1",
+        "account_opened|07000000000000000000000000000007|2026-12-28|1",
+        "account_opened|08000000000000000000000000000008|2026-12-29|1",
+        "account_opened|ffffffffffffffffffffffffffffffff|2026-12-29|1",
+        "order_accepted|ffffffffffffffffffffffffffffffff|2026-12-29|5",
+    ],
+}
+
+AGENT_EXCHANGE_LOG = "\n".join([
+    '2026-12-29T09:00:00.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":429,"code":"guest_rate"}',
+    '2026-12-29T09:00:01.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":429,"code":"guest_rate"}',
+    '2026-12-29T09:00:02.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":429,"code":"rate"}',
+    '2026-12-29T09:00:03.100000000Z {"kind":"answer","route":"/v1/guest/browser","method":"POST","status":429,"code":"guest_rate"}',
+    '2026-12-28T09:00:04.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":409,"code":"faucet_closed"}',
+    '2026-12-29T09:00:05.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":200,"code":null}',
+    '2026-12-29T09:00:06.100000000Z {"kind":"answer","route":"/v1/guest/upgrade","method":"POST","status":429,"code":"guest_rate"}',
+    '2026-12-29T09:00:07.100000000Z {"kind":"answer","route":"/v1/orders","method":"POST","status":429,"code":"guest_rate"}',
+    '{"kind":"answer","route":"/v1/guest","method":"POST","status":429,"code":"guest_rate"}',
+    "not json",
+]) + "\n"
+OURS_FILE = "# our own networks\n198.51.100.0/24\n"
+MACHINE_FETCHES = (
+    ("/llms.txt", "Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/gptbot)", "8.8.4.4"),
+    ("/llms.txt", "python-requests/2.31.0", "8.8.4.5"),
+    ("/openapi.json", "python-requests/2.31.0", "8.8.4.5"),
+    ("/llms.txt", "curl/8.5.0", "10.1.2.3"),
+)
 FRONT_LOG = '{"status":502}\n{"status":200}\n{"status":503}\n{"msg":"x"}\n'
 
 
@@ -166,8 +235,8 @@ class Op:
         self.ssh_log.touch()
         self.docker_log.touch()
 
-    def run(self, *args):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_SSH_LOG": str(self.ssh_log),
+    def run(self, *args, env=None):
+        env = {**os.environ, **(env or {}), "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_SSH_LOG": str(self.ssh_log),
                "FAKE_DOCKER_LOG": str(self.docker_log), "FAKE_FIXTURES": str(self.fixtures), "FAKE_LOGS": str(self.logs),
                "FBX_PILOT_CONFIG": str(self.config), "FBX_DEPLOY_DIR": str(self.deploy), "FBX_PROJECT": "fbx"}
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=120, check=False,
@@ -292,13 +361,94 @@ def check_errors(op):
 
 def check_refusals(op):
     before_ssh = len(op.ssh_log.read_text().splitlines())
-    for args in (("funnel", "0"), ("funnel", "abc"), ("funnel", "721"), ("errors", "0"), ("errors", "1000"), ("errors", "x")):
+    for args in (("funnel", "0"), ("funnel", "abc"), ("funnel", "721"), ("errors", "0"), ("errors", "1000"), ("errors", "x"), ("agents", "0"), ("agents", "721"), ("agents", "x")):
         r = op.run(*args)
         if r.returncode == 0 or "usage" not in r.stderr:
             fail(f"{args} exited {r.returncode}: {r.stderr[-200:]}")
     if len(op.ssh_log.read_text().splitlines()) != before_ssh:
         fail("a refused hour count reached the host")
     print("PASS: funnel and errors refuse a bad hour count before the host")
+
+
+def check_agents(op):
+    import time
+    import runpy
+    api = runpy.run_path(str(ROOT / "deploy" / "aws" / "pilot-visitors.py"))
+    shutil.copy(ROOT / "deploy" / "aws" / "pilot-visitors.py", op.deploy)
+    for name, lines in AGENT_FIXTURES.items():
+        (op.fixtures / name).write_text("\n".join(lines) + "\n")
+    (op.logs / "exchange.log").write_text(AGENT_EXCHANGE_LOG)
+    ours = op.tmp / "ours-networks"
+    ours.write_text(OURS_FILE)
+    counter = op.tmp / "visitors.sqlite"
+    seen = int(time.time()) - 3600
+    counts = api["Counts"](counter, seen)
+    for path, agent, address in MACHINE_FETCHES:
+        counts.observe(seen, path, address, agent, "")
+    counts.db.close()
+    today = time.strftime("%Y-%m-%d", time.gmtime(seen))
+    r = op.run("agents", "5", env={"FBX_OURS_NETWORKS": str(ours), "FBX_VISITOR_DATABASE": str(counter)})
+    if r.returncode != 0:
+        fail(f"agents exited {r.returncode}: {r.stderr[-400:]}")
+    lines = compact(r.stdout)
+    if not any(line.startswith("Agent funnel, last 5 h") for line in lines):
+        fail(f"agents has no heading: {lines[:5]}")
+    group = None
+    tables = {"outside": {}, "ours": {}}
+    for line in lines:
+        if line in ("outside:", "ours:"):
+            group = line[:-1]
+            continue
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}|total) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", line)
+        if m and group:
+            tables[group][m.group(1)] = [int(n) for n in m.groups()[1:]]
+    want = {
+        "outside": {"2026-12-28": [1, 1, 2, 1, 1, 0], "2026-12-29": [1, 1, 1, 1, 0, 1], "total": [2, 2, 3, 2, 1, 1]},
+        "ours": {"2026-12-28": [0, 1, 0, 0, 0, 0], "2026-12-29": [3, 0, 2, 1, 0, 0], "total": [3, 1, 2, 1, 0, 0]},
+    }
+    if tables != want:
+        fail(f"agents tables are {tables}, not {want}: {lines}")
+    refused = set()
+    for line in lines:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}) (API|browser) (\d{3}) (\S+) (\d+)$", line)
+        if m:
+            refused.add(m.groups())
+    want_refused = {("2026-12-29", "API", "429", "guest_rate", "2"), ("2026-12-29", "API", "429", "rate", "1"),
+                    ("2026-12-29", "browser", "429", "guest_rate", "1"), ("2026-12-28", "API", "409", "faucet_closed", "1")}
+    if refused != want_refused:
+        fail(f"agents refusals are {sorted(refused)}, not {sorted(want_refused)}: {lines}")
+    files = set()
+    for line in lines:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}) (/\S*) (\S+) (\d+)$", line)
+        if m and m.group(2) in ("/llms.txt", "/openapi.json"):
+            files.add(m.groups())
+    want_files = {(today, "/llms.txt", "GPTBot", "1"), (today, "/llms.txt", "python-requests", "1"),
+                  (today, "/openapi.json", "python-requests", "1")}
+    if files != want_files:
+        fail(f"agents machine files are {sorted(files)}, not {sorted(want_files)}: {lines}")
+    if "ours excluded 1" not in lines:
+        fail(f"agents does not say how many machine fetches were ours: {lines}")
+    if not any(line.startswith("distinct API keys used per day by client family: not recorded") for line in lines):
+        fail(f"agents does not say distinct keys by family are not recorded: {lines}")
+    docker = op.docker_log.read_text()
+    if "interval '5 hours'" not in docker or "default_transaction_read_only=on" not in docker:
+        fail("agents 5 did not ask the database read-only for a five-hour window")
+    for secret in ("01000000000000000000000000000001", "01000000-0000-0000-0000-000000000001", "203.0.113", "10.2.3",
+                   "198.51.100", "8.8.4", "10.1.2.3", "2001:db8", "smoke-", "@", "example.test", "Mozilla", "python-requests/2"):
+        if secret in r.stdout or secret in r.stderr:
+            fail(f"agents printed {secret!r}")
+    if re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", r.stdout):
+        fail("agents printed an address")
+    print("PASS: agents counts guest keys, orders, fills, return days and upgrades ours versus outside, refusals by reason, machine-file fetches by client family, with no ids or addresses")
+
+
+def check_front_counts_machine_files():
+    text = (ROOT / "deploy" / "aws" / "Caddyfile.pilot.j2").read_text()
+    for path in ("/llms.txt", "/llms-full.txt", "/agents/", "/openapi.json", "/api-index.json", "/robots.txt",
+                 "/sitemap.xml", "/.well-known/api-catalog"):
+        if not re.search(rf"^\s+{re.escape(path)} {re.escape(path)}$", text, re.M):
+            fail(f"the front proxy does not send {path} to the visitor counter")
+    print("PASS: the front proxy sends every machine-readable file to the visitor counter")
 
 
 def main():
@@ -310,7 +460,9 @@ def main():
         check_refusals(op)
         check_funnel(op)
         check_errors(op)
-    print("PASS: pilot-ops funnel and errors read the fixtures with no address or email")
+        check_agents(op)
+        check_front_counts_machine_files()
+    print("PASS: pilot-ops funnel, errors and agents read the fixtures with no address or email")
 
 
 if __name__ == "__main__":
