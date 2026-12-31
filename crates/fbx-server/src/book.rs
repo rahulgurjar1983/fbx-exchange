@@ -3187,8 +3187,17 @@ impl Book {
                 commitment,
             },
         )?;
-        let before = self.markets();
         self.sealed_rule = PriceRule::for_version(rule_version);
+        self.open_next_batch(format3, batch);
+        self.sealed = Some(batch);
+        self.reference = reference;
+        self.last_scheduled = Some(scheduled);
+        self.recovered_at = None;
+        Ok(batch)
+    }
+
+    fn open_next_batch(&mut self, format3: bool, sealed: Position) {
+        let before = self.markets();
         if let Some(ledgers) = self.ledgers.as_mut() {
             self.open_version = if format3 {
                 RULE_VERSION_3
@@ -3198,13 +3207,8 @@ impl Book {
             self.engine.set_config(ledgers.open_batch());
         }
         if self.markets() != before {
-            self.markets_at = Some(batch);
+            self.markets_at = Some(sealed);
         }
-        self.sealed = Some(batch);
-        self.reference = reference;
-        self.last_scheduled = Some(scheduled);
-        self.recovered_at = None;
-        Ok(batch)
     }
 
     fn commitment(
