@@ -178,6 +178,52 @@ impl Chain {
         Ok((chain, record))
     }
 
+    /// Starts format 3 from this format-2 head and pins the already opened settlement account.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the generation does not change, the inherited terms do not allow the pilot,
+    /// or the upgrade record cannot be encoded.
+    pub fn upgrade_options(
+        &self,
+        generation: Generation,
+        time: UtcMicros,
+        terms: &Custody,
+        settlement_house: AccountId,
+    ) -> Result<(Self, Record), JournalError> {
+        if self.format != RecordFormat::Two
+            || generation == self.head.position.generation()
+            || !terms.rails().is_empty()
+            || !terms
+                .faucet_assets()
+                .is_some_and(|assets| assets.contains(&crate::Asset::Usdt))
+            || settlement_house.get().to_be_bytes()[0] == 0xff
+        {
+            return Err(JournalError::new(
+                "record format 3 requires a new generation, rail-free USDT faucet terms and a trading settlement account",
+                self.head.position,
+            ));
+        }
+        let parent = self.head;
+        let mut chain = Self {
+            head: Checkpoint::new(
+                Position::new(generation, parent.position.seq()),
+                parent.hash,
+            ),
+            format: RecordFormat::Three,
+            snapshot: self.snapshot,
+        };
+        let record = chain.push(
+            time,
+            None,
+            Body::OptionsUpgrade {
+                parent,
+                settlement_house,
+            },
+        )?;
+        Ok((chain, record))
+    }
+
     /// Starts a new generation after a primary-region recovery (spec 1 Records 3).
     ///
     /// Its first record is the recovery record, at the sequence number after `parent` and

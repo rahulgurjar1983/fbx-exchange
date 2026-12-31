@@ -1225,8 +1225,10 @@ dependencies = [
  "bitcoin",
  "bs58",
  "ed25519-dalek",
+ "fbx-budget",
  "fbx-core",
  "num-bigint",
+ "puremp",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1267,6 +1269,7 @@ dependencies = [
  "fbx-journal",
  "fbx-operator",
  "fbx-test-db",
+ "fbx-verifier",
  "num-bigint",
  "rand 0.9.5",
  "serde",
@@ -2264,6 +2267,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "puremp"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3698413782ae565394ef2ea001b69eee4d4e8cd3236f00c3eb02d81df8e11c6f"
 
 [[package]]
 name = "quinn"

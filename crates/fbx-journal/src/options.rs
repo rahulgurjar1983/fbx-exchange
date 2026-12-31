@@ -11,10 +11,10 @@ use crate::record::format_time;
 use crate::{BOOK, ETH_BOOK, UtcMicros};
 
 const MAX_PRICE_USDT: u64 = 1_000_000_000_000;
-const MAX_PRICE_CENTS: u128 = 100_000_000_000_000;
+pub(crate) const MAX_PRICE_CENTS: u128 = 100_000_000_000_000;
 const MAX_PREMIUM_TICKS: u128 = 100_000_000_000;
 const MAX_ACCOUNT_LOTS: u128 = 8;
-const COVER_SATS: u128 = 100_000;
+pub(crate) const COVER_SATS: u128 = 100_000;
 
 /// The immutable wire name of a spot or option book.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +57,43 @@ pub struct SeriesId {
 }
 
 impl SeriesId {
+    /// Names a daily call with a whole-USDT strike.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the timestamp or strike is outside the series name's domain.
+    pub fn call(expiry: UtcMicros, strike_usdt: u128) -> Result<Self, JournalError> {
+        let date = format_time(expiry)?;
+        let part = |start, end| {
+            date.get(start..end)
+                .ok_or_else(|| JournalError::new("invalid expiry", &date))
+        };
+        let book: Self = format!(
+            "btc-{}{}{}-{}{}-{strike_usdt}-c",
+            part(0, 4)?,
+            part(5, 7)?,
+            part(8, 10)?,
+            part(11, 13)?,
+            part(14, 16)?,
+        )
+        .parse()?;
+        if book.expiry() != expiry {
+            return Err(JournalError::new("expiry is not a UTC minute", date));
+        }
+        Ok(book)
+    }
+
+    /// The strike named in the series ID, in cents per BTC.
+    #[must_use]
+    pub fn strike_cents(&self) -> u128 {
+        self.name
+            .split('-')
+            .nth(3)
+            .and_then(|strike| strike.parse::<u128>().ok())
+            .and_then(|strike| strike.checked_mul(100))
+            .unwrap_or_default()
+    }
+
     /// The canonical series name.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -263,7 +300,7 @@ pub enum OptionSource {
 }
 
 /// How an opening short is covered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 pub enum OptionCover {
     /// BTC cover.
@@ -287,7 +324,7 @@ pub enum OptionOrderChange {
 }
 
 /// The position effect chosen on order entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionEffect {
     /// Buy a new long lot.
@@ -301,7 +338,7 @@ pub enum OptionEffect {
 }
 
 /// The side of an option position.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionSide {
     /// Holder.
@@ -321,7 +358,7 @@ pub enum OptionLotAction {
 }
 
 /// How long an option order lives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionTimeInForce {
     /// Good until cancelled.
@@ -331,7 +368,7 @@ pub enum OptionTimeInForce {
 }
 
 /// An asset used by option balances.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OptionAsset {
     /// Bitcoin, counted in satoshis.
@@ -357,7 +394,7 @@ pub enum OptionFixingFailure {
 }
 
 /// Why a consecutive range of eligible option slots could not seal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionSkipReason {
     /// Clock fault.
@@ -1129,7 +1166,7 @@ fn valid_failures(step: u8, failures: &[OptionFixingFailure]) -> bool {
         })
 }
 
-fn positive_decimal(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn positive_decimal(value: &str) -> Option<(&str, &str)> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     let valid = !whole.is_empty()
         && fraction.len() <= 12

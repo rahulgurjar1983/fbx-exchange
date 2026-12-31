@@ -395,6 +395,29 @@ pub const HOST_BACKUP_ARCHIVE_BOUND: Duration = ms(1_200_000);
 pub const RECORD_RETENTION: Duration = ms(220_752_000_000);
 /// A day for interpreting S3 default retention.
 pub const RETENTION_DAY: Duration = ms(86_400_000);
+
+/// Interval between option index samples.
+pub const OPTION_SAMPLE_PERIOD: Duration = ms(60_000);
+/// Largest provider age at an option sample slot.
+pub const OPTION_QUOTE_AGE: Duration = ms(10_000);
+/// Oldest anchor for a single-source fallback.
+pub const OPTION_SINGLE_SOURCE_ANCHOR_AGE: Duration = ms(3_600_000);
+/// Oldest anchor for the last-good fixing at expiry.
+pub const OPTION_EXPIRY_ANCHOR_AGE: Duration = ms(7_200_000);
+/// Age after which the terminal fallback is due even before the delayed deadline.
+pub const OPTION_TERMINAL_ANCHOR_AGE: Duration = ms(86_400_000);
+/// Latest option fixing evaluation measured from expiry.
+pub const OPTION_FIXING_DELAY: Duration = ms(21_600_000);
+/// ACT/365 year used by option mark model version 1.
+pub const OPTION_MODEL_YEAR: Duration = ms(31_536_000_000);
+/// Schedule period for one S1 option seal group.
+pub const OPTION_SEAL_PERIOD: Duration = ms(10_000);
+/// Time before 08:00 UTC at which the option series freezes.
+pub const OPTION_CUTOFF_BEFORE_EXPIRY: Duration = ms(1_800_000);
+/// UTC offset within the day at which a daily option expires.
+pub const OPTION_DAILY_EXPIRY: Duration = ms(28_800_000);
+/// Minimum time before expiry that remains when a daily option is listed.
+pub const OPTION_LISTING_LEAD: Duration = ms(3_600_000);
 /// The minimum default retention expressed in S3 years.
 pub const RECORD_RETENTION_YEARS: i32 = 7;
 /// S3 Replication Time Control threshold in minutes.

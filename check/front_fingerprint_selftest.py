@@ -116,7 +116,6 @@ def accepted(tmp):
 MARKED = {
     "docs/index.html": "/docs/",
     "docs/quickstart/index.html": "/docs/",
-    "agents/index.html": "/docs/",
     "leaderboard/index.html": "/leaderboard/",
     "market/index.html": "/market/",
     "terms/index.html": "/terms/",
@@ -125,6 +124,9 @@ PILL = '<span class="pill-test" id="money" hidden></span>'
 PILL_TERMS = '<span class="pill-test" id="money">TEST MONEY</span>'
 CHALLENGE = '<a href="/challenge/" data-challenge-link hidden>Challenge</a>'
 CHALLENGE_TERMS = '<a href="/challenge/">Challenge</a>'
+AGENT = '<a href="/agents/" data-agent-link hidden>Agent league</a>'
+AGENT_CURRENT = '<a href="/agents/" aria-current="page" data-agent-link hidden>Agent league</a>'
+AGENT_TERMS = '<a href="/agents/">Agent league</a>'
 
 
 def expected_header(front, relative):
@@ -135,10 +137,14 @@ def expected_header(front, relative):
         if header.count(link) != 2:
             fail(f"the shared header must carry {link} once in the Site navigation and once in the Menu")
         header = header.replace(link, f'<a href="{href}" aria-current="page">')
+    if relative == "agents/index.html":
+        if header.count(AGENT) != 2:
+            fail("Agent league must appear once in the Site navigation and once in the Menu")
+        header = header.replace(AGENT, AGENT_CURRENT)
     if relative == "terms/index.html":
-        if header.count(PILL) != 1 or header.count(CHALLENGE) != 2:
-            fail("the shared header must carry the hidden money pill once and the hidden Challenge link twice")
-        header = header.replace(PILL, PILL_TERMS).replace(CHALLENGE, CHALLENGE_TERMS)
+        if header.count(PILL) != 1 or header.count(CHALLENGE) != 2 or header.count(AGENT) != 2:
+            fail("the shared header must carry the hidden money pill once and the hidden Challenge and Agent league links twice")
+        header = header.replace(PILL, PILL_TERMS).replace(CHALLENGE, CHALLENGE_TERMS).replace(AGENT, AGENT_TERMS)
     return header
 
 

@@ -9,6 +9,16 @@
 	}
 }
 
+(page_headers) {
+	header {args[0]} {
+		Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-cache
+		defer
+	}
+}
+
 http://{{ pilot_domain }} {
 	redir https://{{ pilot_domain }}{uri} 308
 }
@@ -71,9 +81,10 @@ https://{{ pilot_domain }} {
 		respond 404
 	}
 	import cors.d/*.caddy
-	@api path /v1/* /auth /auth/*
+	@api path /v1/* /auth /auth/* /openapi.json
 	@reads method GET HEAD
 	handle @api {
+		import page_headers /openapi.json
 		route {
 			reverse_proxy @reads 127.0.0.1:8080 {
 				lb_try_duration 10s
@@ -85,7 +96,7 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle_errors {
-		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*')
+		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*', '/openapi.json')
 		handle @counter_down {
 			log_append counter_unavailable true
 			request_header -If-Match
@@ -97,7 +108,7 @@ https://{{ pilot_domain }} {
 				status 200
 			}
 		}
-		@lost path /v1/* /auth /auth/*
+		@lost path /v1/* /auth /auth/* /openapi.json
 		handle @lost {
 			header Content-Type application/json
 			header Retry-After 2
@@ -113,12 +124,7 @@ https://{{ pilot_domain }} {
 		header @markdown Content-Type "text/markdown; charset=utf-8"
 		@atom path /changelog.atom
 		header @atom Content-Type application/atom+xml
-		header {
-			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
-			X-Content-Type-Options nosniff
-			Referrer-Policy no-referrer
-			Cache-Control no-cache
-		}
+		import page_headers *
 		root * /srv/site
 		route {
 			reverse_proxy @view unix//config/visitors.sock {

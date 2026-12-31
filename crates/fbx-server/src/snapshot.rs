@@ -2,11 +2,12 @@ use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
     Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
-    SNAPSHOT_FORMATS,
+    SNAPSHOT_FORMATS, option_snapshot_encoding,
 };
 use sha2::{Digest, Sha256};
 
 use crate::book::Book;
+use crate::book::options::Options;
 use crate::encoding3;
 use crate::encoding4;
 use crate::error::WriterError;
@@ -15,6 +16,8 @@ use crate::restore4;
 
 /// The snapshot encoding this writer makes and can check (record format 1, section 8).
 pub const FORMAT: u32 = encoding3::FORMAT;
+
+pub(crate) const OPTIONS_ENCODING: u32 = option_snapshot_encoding();
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     require_legacy_book(book)?;
@@ -49,10 +52,78 @@ fn require_legacy_book(book: &Book) -> Result<(), WriterError> {
         .is_some()
     {
         return Err(WriterError::unexpected(
-            "the ETH book requires snapshot encoding 6",
+            "ETH book snapshots are not supported",
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodingSix {
+    format: u32,
+    options: Options,
+    spot: String,
+    spot_format: u32,
+}
+
+fn snapshot_hex(bytes: &[u8]) -> String {
+    let encoding4::Value::Text(hex) = encoding4::build::hex(bytes) else {
+        unreachable!("hex encoding is text");
+    };
+    hex
+}
+
+pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let options = book
+        .options
+        .as_ref()
+        .ok_or_else(|| WriterError::unexpected("encoding 6 needs option state"))?;
+    options
+        .check(book.engine.ledger())
+        .map_err(WriterError::unexpected)?;
+    let (spot, spot_format) = if book.pruned {
+        (encode_5(head, book)?, SNAPSHOT_FORMAT_5)
+    } else {
+        (encode_4(head, book)?, SNAPSHOT_FORMAT_2)
+    };
+    let envelope = EncodingSix {
+        format: OPTIONS_ENCODING,
+        options: options.clone(),
+        spot: snapshot_hex(&spot),
+        spot_format,
+    };
+    let sorted = serde_json::to_value(envelope).map_err(WriterError::unexpected)?;
+    serde_json::to_vec(&sorted).map_err(WriterError::unexpected)
+}
+
+fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
+    let envelope: EncodingSix = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let sorted = serde_json::to_value(&envelope).map_err(|error| error.to_string())?;
+    if envelope.format != OPTIONS_ENCODING
+        || serde_json::to_vec(&sorted).map_err(|error| error.to_string())? != bytes
+    {
+        return Err("noncanonical encoding 6".to_owned());
+    }
+    let spot = (0..envelope.spot.len())
+        .step_by(2)
+        .map(|start| {
+            envelope
+                .spot
+                .get(start..start.saturating_add(2))
+                .and_then(|bytes| u8::from_str_radix(bytes, 16).ok())
+                .ok_or_else(|| "invalid encoding 6 spot bytes".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if snapshot_hex(&spot) != envelope.spot {
+        return Err("noncanonical encoding 6 spot bytes".to_owned());
+    }
+    let state = match envelope.spot_format {
+        SNAPSHOT_FORMAT_2 => encoding4::decode(&spot)?,
+        SNAPSHOT_FORMAT_5 => encoding4::decode_5(&spot)?,
+        _ => return Err("invalid encoding 6 spot format".to_owned()),
+    };
+    Ok((state, envelope.options))
 }
 
 /// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than
@@ -323,7 +394,11 @@ pub(crate) async fn restore(
         else {
             continue;
         };
-        if format != FORMAT && format != SNAPSHOT_FORMAT_2 && format != SNAPSHOT_FORMAT_5 {
+        if format != FORMAT
+            && format != SNAPSHOT_FORMAT_2
+            && format != SNAPSHOT_FORMAT_5
+            && format != OPTIONS_ENCODING
+        {
             let why = if SNAPSHOT_FORMATS.contains(&format) {
                 format!(
                     "encoding {format} is passed over: this writer decodes only encoding {FORMAT}"
@@ -427,6 +502,34 @@ async fn load(
             Ok(state) => restore4::restore(db, &state).await?,
             Err(why) => Err(why),
         }
+    } else if format == OPTIONS_ENCODING {
+        match decode_6(&bytes) {
+            Ok((state, options)) => match restore4::restore_with_options(db, &state, true).await? {
+                Ok((head, mut book)) => {
+                    crate::writer::check(db, Threshold::Unit).await?;
+                    let upgraded = db
+                        .newest_of_kind("format_upgrade", 0, head.position.seq())
+                        .await?;
+                    if !upgraded.is_some_and(|record| {
+                        matches!(record.body, Body::OptionsUpgrade {
+                        settlement_house, ..
+                    } if settlement_house == options.house())
+                    }) || options.confirmed() != book.confirmed.last
+                    {
+                        return Ok(Err(
+                            "encoding 6 house or confirmation differs from its chain".to_owned(),
+                        ));
+                    }
+                    if let Err(why) = options.restore(&mut book.engine) {
+                        return Ok(Err(why));
+                    }
+                    book.options = Some(options);
+                    Ok((head, book))
+                }
+                Err(why) => Err(why),
+            },
+            Err(why) => Err(why),
+        }
     } else {
         encoding3::decode(&bytes).and_then(encoding3::Object::into_parts)
     };
@@ -481,6 +584,8 @@ fn undecodable(format: u32, bytes: &[u8]) -> Option<String> {
         encoding4::decode(bytes).err()
     } else if format == encoding4::FORMAT_5 {
         encoding4::decode_5(bytes).err()
+    } else if format == OPTIONS_ENCODING {
+        decode_6(bytes).err()
     } else {
         None
     }

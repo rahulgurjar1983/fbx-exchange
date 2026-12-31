@@ -579,6 +579,12 @@ impl Engine {
         &self.ledger
     }
 
+    /// Borrows the shared ledger for a writer-ordered transaction in another book.
+    #[must_use]
+    pub const fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
     /// Opens an account. Its rotation number becomes the id of the batch it opened in, set
     /// when that batch seals (rule 11).
     ///

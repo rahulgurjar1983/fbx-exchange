@@ -717,6 +717,7 @@ impl BookWire {
             .collect();
         Ok(Book {
             engine: Engine::from_state(config, state),
+            options: None,
             batches: self
                 .batches
                 .into_iter()
@@ -758,8 +759,12 @@ impl BookWire {
                 .filter_map(|b| book.batches.get(b).map(|p| (*b, Pos::of(*p))))
                 .collect(),
         };
+        let mut engine = book.engine.state();
+        if let Some(options) = &book.options {
+            options.project_spot(&mut engine)?;
+        }
         Ok(Self {
-            engine: EngineWire::from_state(book.engine.state())?,
+            engine: EngineWire::from_state(engine)?,
             batches,
             sealed: book.sealed.map(Pos::of),
             reference: book.reference.map(Price::ticks),

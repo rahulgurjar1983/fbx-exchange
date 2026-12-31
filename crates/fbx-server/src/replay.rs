@@ -328,7 +328,9 @@ impl Replaying {
         };
         let starts = matches!(
             r.body,
-            Body::FormatUpgrade { .. } | Body::RegionLossRecovery { .. }
+            Body::FormatUpgrade { .. }
+                | Body::OptionsUpgrade { .. }
+                | Body::RegionLossRecovery { .. }
         );
         if starts && self.used.contains(&r.position.generation()) {
             return Err(WriterError::replay(
@@ -340,7 +342,7 @@ impl Replaying {
             pace.pace(Op::ReplayChunk).await?;
             self.in_chunk = 0;
         }
-        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5)
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2 || format == SNAPSHOT_FORMAT_5 || format == snapshot::OPTIONS_ENCODING)
         {
             pace.pace(Op::Decode).await?;
             self.in_chunk = REPLAY_CHUNK;
@@ -435,8 +437,33 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
                 chain.upgrade_with(r.position.generation(), r.time, custody.clone(), opening),
             )
         }
+        Body::OptionsUpgrade {
+            parent,
+            settlement_house,
+        } => {
+            let terms = book
+                .ledgers
+                .as_ref()
+                .ok_or_else(|| {
+                    WriterError::replay(r.position, "record format 3 has no inherited terms")
+                })?
+                .terms();
+            if !book.engine.ledger().has_account(*settlement_house) {
+                return Err(WriterError::replay(
+                    r.position,
+                    "record format 3 settlement house is unopened",
+                ));
+            }
+            let next =
+                chain.upgrade_options(r.position.generation(), r.time, terms, *settlement_house);
+            let mut options = crate::book::options::Options::new(*settlement_house, r.time);
+            if let Some(last) = book.confirmed.last {
+                options.confirm(last);
+            }
+            book.options = Some(options);
+            (*parent, next)
+        }
         Body::Launch { .. }
-        | Body::OptionsUpgrade { .. }
         | Body::SpotUpgrade { .. }
         | Body::Option(_)
         | Body::EthSpot(_)
@@ -951,7 +978,7 @@ async fn confirm_again(
     pace: &mut impl Pace,
 ) -> Result<(), WriterError> {
     let refuse = |why: &str| WriterError::replay(at, why.to_owned());
-    if chain.format() != RecordFormat::Two {
+    if chain.format() == RecordFormat::One {
         return Err(refuse("a segment_confirmed outside record format 2"));
     }
     if last.generation() != segment.generation() {
@@ -978,7 +1005,7 @@ async fn confirm_again(
         .confirmed
         .unconfirmed
         .is_some_and(|o| segment.first() <= o.seq() && o.seq() <= last.seq());
-    if !holds_front {
+    if !holds_front && chain.format() == RecordFormat::Two {
         return Err(refuse(
             "its range does not hold the oldest unconfirmed outcome: it holds none, or skips one",
         ));
@@ -989,7 +1016,7 @@ async fn confirm_again(
         .ok_or_else(|| refuse("no journal to check its range against"))?;
     let first = db.record_at(segment.first()).await?;
     if !first.is_some_and(|f| {
-        f.position.generation() == segment.generation() && f.format == RecordFormat::Two
+        f.position.generation() == segment.generation() && f.format != RecordFormat::One
     }) {
         return Err(refuse(
             "its segment's first record is not of a record format 2 generation on the active chain",
@@ -1021,32 +1048,29 @@ async fn confirm_again(
 #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
-    if r.format == RecordFormat::Three {
-        return Err(WriterError::replay(
-            r.position,
-            "record format 3 requires an options writer",
-        ));
-    }
     match &r.body {
-        Body::OptionsUpgrade { .. }
-        | Body::SpotUpgrade { .. }
-        | Body::Option(_)
-        | Body::EthSpot(_) => {
+        Body::SpotUpgrade { .. } | Body::EthSpot(_) => {
             return Err(WriterError::replay(
                 r.position,
-                "an additional-book record before format 3",
+                "record format 3 ETH spot replay is not supported",
             ));
         }
+        Body::Option(event) => book.option_again(&mut tx, r, event)?,
         Body::Launch { .. } | Body::BookListed => {
             return Err(WriterError::replay(
                 r.position,
                 "a launch or a listing anywhere but the journal's first two records",
             ));
         }
-        Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. } => {
+        Body::RegionLossRecovery { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::OptionsUpgrade { .. } => {
             tx = start_again(book, chain, r)?;
         }
-        Body::SegmentConfirmed { .. } => {
+        Body::SegmentConfirmed { last, .. } => {
+            if let Some(options) = book.options.as_mut() {
+                options.confirm(*last);
+            }
             tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. }
@@ -1077,6 +1101,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 snapshot::FORMAT => snapshot::encode(head, book)?,
                 SNAPSHOT_FORMAT_2 => snapshot::encode_4(head, book)?,
                 SNAPSHOT_FORMAT_5 => snapshot::encode_5(head, book)?,
+                snapshot::OPTIONS_ENCODING => snapshot::encode_6(head, book)?,
                 other => {
                     return Err(WriterError::replay(
                         r.position,

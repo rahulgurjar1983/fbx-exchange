@@ -13,13 +13,13 @@ workspace = true
 [dependencies]
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 fbx-budget = { path = "../fbx-budget" }
+fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-fbx-core = { path = "../fbx-core" }
 fbx-io = { path = "../fbx-io" }
 fbx-test-db = { path = "../fbx-test-db" }
 hex = "0.4"

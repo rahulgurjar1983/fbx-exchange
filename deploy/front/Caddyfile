@@ -3,11 +3,22 @@
 	auto_https off
 }
 
+(page_headers) {
+	header {args[0]} {
+		Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-cache
+		defer
+	}
+}
+
 :8081 {
 	import cors.d/public-reads.caddy
-	@api path /v1/* /auth /auth/*
+	@api path /v1/* /auth /auth/* /openapi.json
 	@reads method GET HEAD
 	handle @api {
+		import page_headers /openapi.json
 		route {
 			reverse_proxy @reads 127.0.0.1:8080 {
 				lb_try_duration 10s
@@ -19,7 +30,7 @@
 		}
 	}
 	handle_errors {
-		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*')
+		@counter_down expression ({http.error.status_code} in [502, 504]) && ({method} == "GET") && !path('/v1/*', '/auth', '/auth/*', '/openapi.json')
 		handle @counter_down {
 			log_append counter_unavailable true
 			request_header -If-Match
@@ -31,7 +42,7 @@
 				status 200
 			}
 		}
-		@lost path /v1/* /auth /auth/*
+		@lost path /v1/* /auth /auth/* /openapi.json
 		handle @lost {
 			header Content-Type application/json
 			header Retry-After 2
@@ -47,12 +58,7 @@
 		header @atom Content-Type application/atom+xml
 		@catalog path /.well-known/api-catalog
 		header @catalog Content-Type application/linkset+json
-		header {
-			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
-			X-Content-Type-Options nosniff
-			Referrer-Policy no-referrer
-			Cache-Control no-cache
-		}
+		import page_headers *
 		root * /srv/site
 		file_server
 	}
