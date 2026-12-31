@@ -3642,7 +3642,7 @@ def check_format_3(path):
     if "lines" in doc:
         problems = f3_journal_problems(doc["lines"])
         report(not problems, f"its journal of {len(doc['lines'])} lines is valid: {'; '.join(problems[:3]) or 'ok'}")
-    for journal in doc.get("journals", []):
+    for journal in doc.get("chains", []):
         problems = f3_journal_problems(journal["lines"])
         report(bool(problems) != journal["valid"], f"journal {journal['name']!r} is {'accepted' if journal['valid'] else 'refused'} ({journal['rule']}): {'; '.join(problems[:2]) or 'no problem found'}")
     for key in ("accepted", "fixings", "wide_amounts"):
