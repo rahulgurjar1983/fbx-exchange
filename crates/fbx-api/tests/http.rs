@@ -19283,6 +19283,7 @@ async fn archived_to_the_head(s: &Server, clock: &Arc<ManualClock>) {
         }),
     )
     .await;
+    s.app.beat_at_for_test(clock.monotonic()).await;
 }
 
 async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
@@ -23678,7 +23679,6 @@ async fn aligned_band_traders(
 
 async fn align_to_a_seal(s: &Server, clock: &Arc<ManualClock>, feed: &FixedFeed) {
     archived_to_the_head(s, clock).await;
-    s.app.beat_at_for_test(clock.monotonic()).await;
     let admin = connect(&s.parts.journal_admin).await;
     let before = outcomes_and_clears(&admin).await.0;
     let aligned = to_the_next_minute_seal(clock, feed);
