@@ -74,6 +74,10 @@ type Restored = Result<Result<(Checkpoint, Book), String>, WriterError>;
 /// position it covers. `Ok(Err(why))` passes the object over; `Err` (a lease, database or
 /// storage failure) fails the start.
 pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
+    restore_with_options(db, v, false).await
+}
+
+pub(crate) async fn restore_with_options(db: &mut JournalDb, v: &Value, options: bool) -> Restored {
     let (head, mut book) = match parts(v) {
         Ok(p) => p,
         Err(why) => return Ok(Err(why)),
@@ -164,7 +168,7 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     if let Err(why) = balances_at(db, through, &book).await? {
         return Ok(Err(why));
     }
-    if let Err(why) = baseline_and_fees(db, &first, through, &book).await? {
+    if let Err(why) = baseline_and_fees(db, &first, through, &book, options).await? {
         return Ok(Err(why));
     }
     Ok(Ok((head, book)))
@@ -173,9 +177,22 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
 /// The generation's first record at or before `through`: the newest `format_upgrade`, else the
 /// format-2 launch. A recovery keeps its parent's format and terms, so this is the record whose
 /// terms are in force.
-async fn first_record(db: &JournalDb, through: u64) -> Result<Option<Record>, WriterError> {
+async fn first_record(db: &mut JournalDb, through: u64) -> Result<Option<Record>, WriterError> {
     if let Some(upgrade) = db.newest_of_kind("format_upgrade", 0, through).await? {
-        return Ok(Some(upgrade));
+        if !matches!(upgrade.body, Body::OptionsUpgrade { .. }) {
+            return Ok(Some(upgrade));
+        }
+        check(db, Threshold::Unit).await?;
+        if let Some(parent) = db
+            .newest_of_kind(
+                "format_upgrade",
+                0,
+                upgrade.position.seq().saturating_sub(1),
+            )
+            .await?
+        {
+            return Ok(Some(parent));
+        }
     }
     Ok(db.oldest_of_kind("launch", 0, through).await?)
 }
@@ -528,6 +545,7 @@ async fn baseline_and_fees(
     first: &Record,
     through: u64,
     book: &Book,
+    options: bool,
 ) -> Result<Result<(), String>, WriterError> {
     let Some(ledgers) = book.ledgers.as_ref() else {
         return Ok(Err("no custody state".to_owned()));
@@ -571,16 +589,32 @@ async fn baseline_and_fees(
         }
     }
     check(db, Threshold::Unit).await?;
-    let journal = match db
-        .newest_balance(ledger_id(Ledger::Fees, Asset::Usdt), "USDT", through)
-        .await?
-    {
+    let fees = ledger_id(Ledger::Fees, Asset::Usdt);
+    let balance = db.newest_balance(fees, "USDT", through).await?;
+    let journal = match balance.as_ref() {
         Some(Record {
             body: Body::CustodyBalance(b),
             ..
         }) => u128::try_from(b.available).ok(),
         Some(_) => None,
         None => Some(opening.fees.get(Asset::Usdt)),
+    };
+    let journal = if options {
+        let after = balance.as_ref().map_or(0, |record| record.position.seq());
+        check(db, Threshold::Unit).await?;
+        let option_balance = db
+            .newest_option_balance(fees, "USDT", after, through)
+            .await?;
+        if let Some(record) = option_balance
+            && let Body::Option(event) = record.body
+            && let fbx_journal::OptionEvent::Balance { available, .. } = *event
+        {
+            Some(available)
+        } else {
+            journal
+        }
+    } else {
+        journal
     };
     if journal != Some(book.engine.fee_account()) {
         return Ok(Err(

@@ -436,6 +436,7 @@ graph LR
   c3 --> c4
   c3 -.->|tests| c3
   c3 -.->|tests| c7
+  c4 --> c1
   c4 --> c2
   c5 --> c2
   c5 --> c4
@@ -446,9 +447,10 @@ graph LR
   c6 -.->|tests| c3
   c6 -.->|tests| c5
   c6 -.->|tests| c7
+  c6 -.->|tests| c8
   c8 --> c1
+  c8 --> c2
   c8 --> c4
-  c8 -.->|tests| c2
   c8 -.->|tests| c3
   c8 -.->|tests| c7
 ```

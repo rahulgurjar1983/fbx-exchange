@@ -18,7 +18,7 @@ mod rotation;
 mod types;
 
 pub use error::ClearError;
-pub use ledger::Ledger;
+pub use ledger::{Asset as LedgerAsset, Ledger};
 pub use outcome::{Batch, Clear, Collar, HoldReason, Outcome, clear};
 pub use price::curves;
 pub use rotation::Rotation;

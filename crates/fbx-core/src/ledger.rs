@@ -18,8 +18,11 @@ pub struct Funds {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Asset {
+/// An asset held in the common trading ledger.
+pub enum Asset {
+    /// Satoshis.
     Btc,
+    /// Micro-USDT.
     Usdt,
 }
 
@@ -146,23 +149,23 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn credit(
-        &mut self,
-        account: AccountId,
-        asset: Asset,
-        amount: u128,
-    ) -> Result<(), Reject> {
+    /// Credits available funds from another side of a book transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the account is unknown or the credit would overflow.
+    pub fn credit(&mut self, account: AccountId, asset: Asset, amount: u128) -> Result<(), Reject> {
         let (available, _) = asset.balances(self.funds_mut(account)?);
         *available = available.checked_add(amount).ok_or(Reject::Funds)?;
         Ok(())
     }
 
-    pub(crate) fn take(
-        &mut self,
-        account: AccountId,
-        asset: Asset,
-        amount: u128,
-    ) -> Result<u128, Reject> {
+    /// Debits up to the amount requested from available funds.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the account is unknown.
+    pub fn take(&mut self, account: AccountId, asset: Asset, amount: u128) -> Result<u128, Reject> {
         let (available, _) = asset.balances(self.funds_mut(account)?);
         let taken = amount.min(*available);
         *available = available.saturating_sub(taken);
@@ -180,7 +183,12 @@ impl Ledger {
         reserve(&mut funds, asset, amount.ok_or(Reject::Funds)?).ok_or(Reject::Funds)
     }
 
-    pub(crate) fn reserve(
+    /// Moves available funds to reserves owned by the calling book.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the account is unknown or its available funds are insufficient.
+    pub fn reserve(
         &mut self,
         account: AccountId,
         asset: Asset,
@@ -189,7 +197,10 @@ impl Ledger {
         reserve(self.funds_mut(account)?, asset, amount).ok_or(Reject::Funds)
     }
 
-    pub(crate) fn spend_reserved(
+    /// Spends funds from a book's reserve, refunding part of that amount to available funds.
+    ///
+    /// Returns `None` when the account or funds cannot cover the operation.
+    pub fn spend_reserved(
         &mut self,
         account: AccountId,
         asset: Asset,
@@ -220,7 +231,10 @@ impl Ledger {
         Some(())
     }
 
-    pub(crate) fn pay_fee(&mut self, account: AccountId, side: Side, fee: u128) -> Option<()> {
+    /// Posts a fee from a buyer's reserve or a seller's available proceeds.
+    ///
+    /// Returns `None` when the account or funds cannot cover the operation.
+    pub fn pay_fee(&mut self, account: AccountId, side: Side, fee: u128) -> Option<()> {
         let total = self.fee_account.checked_add(fee)?;
         let funds = self.funds_mut(account).ok()?;
         let source = match side {

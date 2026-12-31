@@ -1471,7 +1471,7 @@ async fn written_and_restored(records: &[Record], what: &str) {
         .unwrap_or_else(|e| panic!("{what} replays: {e}"));
     crate::snapshot::encode_4(chain.head(), &book)
         .unwrap_or_else(|e| panic!("the writer snapshots {what}: {e}"));
-    let restored = restored_then(records, records.len())
+    let restored = Box::pin(restored_then(records, records.len()))
         .await
         .unwrap_or_else(|why| panic!("the restore takes {what}: {why}"));
     assert_eq!(
@@ -3404,7 +3404,7 @@ async fn an_old_form_snapshot_that_restores_today_still_restores() {
         }),
         "a live resolution on an Ethereum rail consumed a house nonce"
     );
-    let restored = restored_then(&records, cut)
+    let restored = Box::pin(restored_then(&records, cut))
         .await
         .unwrap_or_else(|why| panic!("the old-form snapshot restores: {why}"));
     let (head, full) = crate::replay::replay(&records, &mut Free)
@@ -3519,7 +3519,8 @@ async fn scan_reads(records: &[Record]) -> (BTreeMap<String, usize>, i64, usize)
 async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() {
     let chunk = fbx_budget::REPLAY_CHUNK;
     for cycles in [1, 1_100] {
-        let (kinds, rows, statements) = scan_reads(&sweep_cycles(cycles, 0).records).await;
+        let (kinds, rows, statements) =
+            Box::pin(scan_reads(&sweep_cycles(cycles, 0).records)).await;
         let absent = 44_usize
             .checked_sub(kinds.len())
             .expect("every custody kind is one the scan reads");
@@ -3549,8 +3550,9 @@ async fn a_restore_over_a_long_custody_history_reads_each_custody_record_once() 
             "{cycles} cycles: the statements are the scan's {pages} pages and the three others"
         );
     }
-    let (few_kinds, few, few_statements) = scan_reads(&sweep_cycles(10, 0).records).await;
-    let (many_kinds, many, many_statements) = scan_reads(&sweep_cycles(10, 400).records).await;
+    let (few_kinds, few, few_statements) = Box::pin(scan_reads(&sweep_cycles(10, 0).records)).await;
+    let (many_kinds, many, many_statements) =
+        Box::pin(scan_reads(&sweep_cycles(10, 400).records)).await;
     assert_eq!(
         few_kinds, many_kinds,
         "the two journals hold the same custody records"
@@ -3621,7 +3623,7 @@ async fn a_restore_at_every_cut_of_the_house_journeys_equals_full_replay() {
                 );
                 continue;
             }
-            let back = restored_then(&records, cut)
+            let back = Box::pin(restored_then(&records, cut))
                 .await
                 .unwrap_or_else(|why| panic!("journal {journal} cut {cut}: {why}"));
             assert_eq!(
@@ -3648,7 +3650,7 @@ async fn a_restored_writer_refuses_a_repeated_house_client_id() {
     let cut = s.records.len();
     s.sweep(1, SEAT_1, 1);
     refused_with(&s.records, CLIENT).await;
-    let why = restored_then(&s.records, cut)
+    let why = Box::pin(restored_then(&s.records, cut))
         .await
         .expect_err("the restored writer refuses the repeated client id");
     assert!(why.contains(CLIENT), "{why}");
@@ -3666,7 +3668,7 @@ async fn a_restored_writer_refuses_a_consumed_seat_nonce() {
     let second = s.sweep(2, SEAT_1, 1);
     s.send_sweep(&second, SEAT_KEY, 0);
     refused_with(&s.records, CONSUMED).await;
-    let why = restored_then(&s.records, cut)
+    let why = Box::pin(restored_then(&s.records, cut))
         .await
         .expect_err("the restored writer refuses the consumed nonce");
     assert!(why.contains(CONSUMED), "{why}");
@@ -3694,7 +3696,7 @@ async fn a_resolution_at_and_below_its_bound_restores_as_full_replay() {
     );
     let cut = s.records.len();
     s.reopen_withdrawal(&withdrawal, 1, 1, at_bound.fee());
-    let restored = restored_then(&s.records, cut)
+    let restored = Box::pin(restored_then(&s.records, cut))
         .await
         .expect("the restore takes the resolution at its bound");
     let (head, full) = crate::replay::replay(&s.records, &mut Free)
@@ -3718,7 +3720,7 @@ async fn a_resolution_at_and_below_its_bound_restores_as_full_replay() {
         "a resolution below its bound",
     ))
     .await;
-    let restored = restored_then(&below.records, cut)
+    let restored = Box::pin(restored_then(&below.records, cut))
         .await
         .expect("the restore takes the resolution below its bound");
     let (head, full) = crate::replay::replay(&below.records, &mut Free)

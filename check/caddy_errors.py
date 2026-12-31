@@ -54,6 +54,9 @@ def same_proxy_rules():
         if block(front, opener, FRONT.name) != block(pilot, opener, PILOT.name):
             fail(f"deploy/front/Caddyfile and deploy/aws/Caddyfile.pilot.j2 differ in '{opener}'")
     for path, text in ((FRONT, front), (PILOT, pilot)):
+        api = re.findall(r"(?m)^\s*@api path ([^\n]+)$", text)
+        if len(api) != 1 or "/openapi.json" in api[0].split():
+            fail(f"{path.name} must serve /openapi.json from the front's files")
         if not re.search(r"(?m)^\s*@[A-Za-z0-9_]+\s+method GET HEAD\s*$", text):
             fail(f"{path.name} has no GET and HEAD method matcher for the read retry")
         if len(re.findall(r"(?m)^\s*lb_try_duration 10s\s*$", text)) != 1:
@@ -255,6 +258,12 @@ def main():
         down = Upstream(answer=True)
         caddy = Caddy(binary, work, down.address)
         try:
+            status, headers, body = caddy.ask("GET", "/openapi.json")
+            cache = headers.get("Cache-Control")
+            matches = body == (FRONT.parent / "site" / "openapi.json").read_bytes()
+            if (status, cache, matches) != (200, "no-cache", True):
+                fail(f"/openapi.json while the exchange was down: status {status}, Cache-Control {cache!r}, static document matched: {matches}")
+            print("PASS: the front serves the OpenAPI document while the exchange is down")
             for method, path in [("POST", "/v1/orders"), ("DELETE", "/v1/orders/7"), ("GET", "/v1/markets"), ("GET", "/auth/sessions/whoami")]:
                 lost(caddy.ask(method, path), wait, f"{method} {path} to a closed port")
             if down.seen:

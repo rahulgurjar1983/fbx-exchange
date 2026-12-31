@@ -161,6 +161,17 @@ def home(path):
     return next((t for t in TOOLING if under(path, [t])), None)
 
 
+def dependency_names(tables, kinds, inherited):
+    names = set()
+    for table in tables:
+        for kind in kinds:
+            for alias, spec in table.get(kind, {}).items():
+                if isinstance(spec, dict) and spec.get("workspace"):
+                    spec = inherited[alias]
+                names.add(spec.get("package", alias) if isinstance(spec, dict) else alias)
+    return names
+
+
 class Tree:
     def __init__(self, root=ROOT):
         self.root, self.listed, self.blobs, self.sets, self.said, self.engines = root, {}, {}, {}, {}, {}
@@ -231,11 +242,20 @@ class Tree:
         try:
             packages = tomllib.loads(lock or "")["package"]
             local = {p["name"]: [d.split(" ")[0] for d in p.get("dependencies", [])] for p in packages if "source" not in p}
+            workspace = tomllib.loads(self.text(sha, "Cargo.toml") or "")["workspace"]
+            inherited = workspace.get("dependencies", {})
             dirs = {}
+            test_only = {}
             for path in entries:
                 parts = path.split("/")
                 if len(parts) == 3 and parts[0] == "crates" and parts[2] == "Cargo.toml":
-                    dirs[tomllib.loads(self.text(sha, path) or "")["package"]["name"]] = "/".join(parts[:2])
+                    manifest = tomllib.loads(self.text(sha, path) or "")
+                    name = manifest["package"]["name"]
+                    dirs[name] = "/".join(parts[:2])
+                    tables = [manifest, *manifest.get("target", {}).values()]
+                    build = dependency_names(tables, ("dependencies", "build-dependencies"), inherited)
+                    dev = dependency_names(tables, ("dev-dependencies",), inherited)
+                    test_only[name] = dev - build
         except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
             return None, "Cargo.lock or a crate's Cargo.toml cannot be read, so every crate is an input"
         if not roots or any(r not in local for r in roots) or set(dirs) != set(local):
@@ -245,10 +265,10 @@ class Tree:
             name = queue.pop()
             if name in local and name not in closure:
                 closure.add(name)
-                queue += local[name]
+                queue.extend(dep for dep in local[name] if dep not in test_only[name])
         outside = [dirs[n] for n in sorted(local) if n not in closure]
         manifests = {f"{d}/Cargo.toml" for d in outside}
-        return {p for p in entries if under(p, outside) and p not in manifests}, f"the exchange image builds {roots}, whose Cargo.lock closure leaves out {outside}"
+        return {p for p in entries if under(p, outside) and p not in manifests}, f"the exchange image builds {roots}, whose production dependency closure leaves out {outside}"
 
     def inputs(self, sha):
         if sha in self.sets:

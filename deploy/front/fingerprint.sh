@@ -55,11 +55,12 @@ include_header() {
   if [ "$1" != "$page" ]; then
     rel="${1#"$site"/}"
     here="/${rel%index.html}"
-    [ "$here" != "/docs/quickstart/" ] && [ "$here" != "/agents/" ] || here="/docs/"
-    sed -i "s#<a href=\"$here\">#<a href=\"$here\" aria-current=\"page\">#g" "$part"
+    [ "$here" != "/docs/quickstart/" ] || here="/docs/"
+    sed -i -E "s#<a href=\"$here\"( data-agent-link hidden)?>#<a href=\"$here\" aria-current=\"page\"\\1>#g" "$part"
     case "$rel" in
       terms/index.html)
-        sed -i -e 's#<span class="pill-test" id="money" hidden></span>#<span class="pill-test" id="money">TEST MONEY</span>#' -e 's# data-challenge-link hidden>#>#' "$part"
+        sed -i -e 's#<span class="pill-test" id="money" hidden></span>#<span class="pill-test" id="money">TEST MONEY</span>#' \
+          -e 's# data-challenge-link hidden>#>#' -e 's# data-agent-link hidden>#>#' "$part"
         ;;
     esac
   fi

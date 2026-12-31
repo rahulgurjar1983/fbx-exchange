@@ -14,11 +14,15 @@ use fbx_io::{
 };
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
-    Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
-    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason, UtcMicros,
+    Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, OptionSkipReason, OptionSource,
+    PilotEvent, PilotKind, Position, ProofAttempt, RULE_VERSION_2, Record, RecordFormat,
+    RecordHash, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5, SegmentKey, SkipReason,
+    UtcMicros,
 };
 
+use crate::book::options::{
+    OptionAnswer, OptionMoves, OptionOpenOrder, OptionPlace, OptionView, Options,
+};
 use crate::book::{Admission, Book, BookView, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::{Reason, WriterError};
 use crate::ledgers::{
@@ -637,13 +641,14 @@ impl Writer {
         };
         writer.renew_now().await?;
         writer.found = writer.head();
-        if writer.chain.format() == RecordFormat::Two {
+        if writer.chain.format() != RecordFormat::One {
             writer.check_confirmations().await?;
             writer.catch_up().await?;
         }
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
+        writer.recover_options(now).await?;
         Ok(writer)
     }
 
@@ -790,7 +795,7 @@ impl Writer {
         self.running()?;
         in_range(&request, reference)?;
         if let Request::OpenAccount(account) = request
-            && self.chain.format() == RecordFormat::Two
+            && self.chain.format() != RecordFormat::One
             && fbx_journal::is_ledger(account)
             && !self.engine().has_account(account)
         {
@@ -868,7 +873,10 @@ impl Writer {
         self.book.check_scheduled(scheduled)?;
         let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
-        let batch = self.book.seal(&mut tx, scheduled, reference)?;
+        let batch = match self.book.seal(&mut tx, scheduled, reference) {
+            Ok(batch) => batch,
+            Err(error) => return Err(self.stop.unlatch_refused(latch, error)),
+        };
         self.commit(tx).await?;
         self.stop.unlatch(latch);
         Ok(batch)
@@ -901,6 +909,254 @@ impl Writer {
         Ok(settled)
     }
 
+    async fn recover_options(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+        if self
+            .book
+            .options
+            .as_ref()
+            .is_some_and(Options::pending_seal)
+        {
+            self.option_complete(now).await?;
+        } else {
+            self.drain_option_cancels(now).await?;
+        }
+        if let Some((first, last)) = self
+            .book
+            .options
+            .as_ref()
+            .and_then(|options| options.missed_slots(now))
+        {
+            self.option_skip(first, last, OptionSkipReason::Restart, now)
+                .await?;
+        }
+        while self
+            .book
+            .options
+            .as_ref()
+            .is_some_and(|options| options.next_sample() < now)
+        {
+            self.option_transaction(now, |options, tx, _| {
+                for _ in 0..fbx_budget::RECORDS_PAGE {
+                    let slot = options.next_sample();
+                    if slot >= now {
+                        break;
+                    }
+                    options.sample(
+                        tx,
+                        slot,
+                        true,
+                        [OptionSource::Missing, OptionSource::Missing],
+                    )?;
+                }
+                Ok(((), Vec::new()))
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Records a scheduled option midpoint and any listing and mark derived from it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the slot is wrong, the observations are malformed or the writer cannot commit.
+    pub async fn option_sample(
+        &mut self,
+        slot: UtcMicros,
+        now: UtcMicros,
+        healthy: bool,
+        sources: [OptionSource; 2],
+    ) -> Result<(), WriterError> {
+        self.option_transaction(now, |options, tx, _| {
+            options.sample(tx, slot, healthy, sources)?;
+            Ok(((), Vec::new()))
+        })
+        .await
+    }
+
+    /// Places an option order, taking its hold from the common ledger.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no option generation, the account or series is unknown, or the writer
+    /// cannot commit.
+    pub async fn option_place(
+        &mut self,
+        ask: OptionPlace,
+        now: UtcMicros,
+    ) -> Result<OptionAnswer, WriterError> {
+        self.option_transaction(now, |options, tx, ledger| options.place(tx, ledger, &ask))
+            .await
+    }
+
+    /// Seals the option book after the writer's older durable work and due spot work.
+    ///
+    /// # Errors
+    ///
+    /// Fails if spot has a pending outcome, the option seal is ineligible, or the writer cannot commit.
+    pub async fn option_seal(
+        &mut self,
+        scheduled: UtcMicros,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        if !self.book.option_seal_ready(scheduled) {
+            return Err(WriterError::refused(
+                "finish due spot work before the option seal",
+            ));
+        }
+        self.option_transaction(now, |options, tx, _| {
+            Ok((options.seal(tx, scheduled)?, Vec::new()))
+        })
+        .await
+    }
+
+    /// Records a consecutive range of occupied option slots missed for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the range is outside the next occupied slots or cannot be committed.
+    pub async fn option_skip(
+        &mut self,
+        first: UtcMicros,
+        last: UtcMicros,
+        reason: OptionSkipReason,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.option_transaction(now, |options, tx, _| {
+            Ok((options.skip(tx, first, last, reason)?, Vec::new()))
+        })
+        .await
+    }
+
+    /// Completes the option outcome and applies its queued cancels in writer order.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no option batch is sealed or the writer cannot finish its durable work.
+    pub async fn option_complete(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
+        let at = self.option_transaction(now, Options::complete).await?;
+        self.drain_option_cancels(now).await?;
+        Ok(at)
+    }
+
+    async fn drain_option_cancels(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+        while self.book.options.as_ref().is_some_and(Options::draining) {
+            self.option_transaction(now, |options, tx, ledger| {
+                Ok((options.drain_one(tx, ledger)?, Vec::new()))
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Cancels an owned option order immediately or queues it behind its seal.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unknown or foreign order, or if the writer cannot commit.
+    pub async fn option_cancel(
+        &mut self,
+        account: AccountId,
+        order: u64,
+        now: UtcMicros,
+    ) -> Result<OptionAnswer, WriterError> {
+        self.option_transaction(now, |options, tx, ledger| {
+            Ok((options.cancel(tx, ledger, account, order)?, Vec::new()))
+        })
+        .await
+    }
+
+    /// Expires option order holds at cutoff and freezes surviving positions.
+    ///
+    /// # Errors
+    ///
+    /// Fails before cutoff, while a sealed option result waits, or when the writer cannot commit.
+    pub async fn option_cutoff(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
+        self.option_transaction(now, |options, tx, ledger| {
+            Ok((options.cutoff(tx, ledger)?, Vec::new()))
+        })
+        .await
+    }
+
+    /// Commits the first eligible fixing from already committed sample evidence.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the writer cannot commit.
+    pub async fn option_fix(&mut self, now: UtcMicros) -> Result<Option<Position>, WriterError> {
+        self.option_transaction(now, |options, tx, _| Ok((options.fix(tx)?, Vec::new())))
+            .await
+    }
+
+    /// Commits all covered call exercise, conversion and release rows together.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the series still awaits its freeze or fixing, or the writer cannot commit.
+    pub async fn option_settle(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
+        if self.book.is_sealed() {
+            return Err(WriterError::refused(
+                "finish durable spot work before option settlement",
+            ));
+        }
+        self.option_transaction(now, Options::settle).await
+    }
+
+    /// Archives a settled option series after its whole group has been confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the writer cannot commit.
+    pub async fn option_archive(
+        &mut self,
+        now: UtcMicros,
+    ) -> Result<Option<Position>, WriterError> {
+        self.option_transaction(now, |options, tx, _| Ok((options.archive(tx)?, Vec::new())))
+            .await
+    }
+
+    /// Returns the option publication cut, if the writer holds a listed series.
+    #[must_use]
+    pub fn option_view(&self) -> Option<OptionView> {
+        self.book.options.as_ref().and_then(Options::view)
+    }
+
+    /// Returns the active option orders owned by the specified trading account.
+    #[must_use]
+    pub fn option_orders(&self, account: AccountId) -> Vec<OptionOpenOrder> {
+        self.book
+            .options
+            .as_ref()
+            .map_or_else(Vec::new, |options| options.open_orders(account))
+    }
+
+    async fn option_transaction<T>(
+        &mut self,
+        now: UtcMicros,
+        work: impl FnOnce(
+            &mut Options,
+            &mut Tx,
+            &mut fbx_core::Ledger,
+        ) -> Result<(T, OptionMoves), WriterError>,
+    ) -> Result<T, WriterError> {
+        self.running()?;
+        let options = self
+            .book
+            .options
+            .as_mut()
+            .ok_or_else(|| WriterError::refused("options are not active"))?;
+        let latch = self.stop.latch();
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let (answer, moves) = match work(options, &mut tx, self.book.engine.ledger_mut()) {
+            Ok(answer) => answer,
+            Err(error) => return Err(self.stop.unlatch_refused(latch, error)),
+        };
+        self.book.option_moves(moves)?;
+        self.commit(tx).await?;
+        self.stop.unlatch(latch);
+        Ok(answer)
+    }
+
     /// Puts the records not yet in the bucket there and returns the last acknowledged one. A
     /// put that fails is retried with the same bytes on the next call.
     ///
@@ -927,8 +1183,14 @@ impl Writer {
         if let Some(pending) = self.pending {
             self.confirm(pending).await?;
         }
-        let mut stops = |built: &fbx_io::Built| built.holds_outcome();
         loop {
+            let options = self.book.options.as_ref();
+            let mut stops = |built: &fbx_io::Built| {
+                built.holds_outcome()
+                    || options.is_some_and(|options| {
+                        options.completed_by(built.segment().key().first(), built.segment().last())
+                    })
+            };
             let result = self
                 .archiver
                 .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
@@ -1172,7 +1434,29 @@ impl Writer {
                     .db
                     .oldest_of_kind("outcome", key.first().saturating_sub(1), last)
                     .await?;
-                if outcome.is_some_and(|r| r.format == RecordFormat::Two) {
+                let option = if self.book.options.is_some() && outcome.is_none() {
+                    check(&mut self.db, Threshold::Unit).await?;
+                    let first = key.first().saturating_sub(1);
+                    let outcome = self
+                        .db
+                        .oldest_of_kind("option_outcome", first, last)
+                        .await?;
+                    check(&mut self.db, Threshold::Unit).await?;
+                    let settlement = self
+                        .db
+                        .oldest_of_kind("option_settlement", first, last)
+                        .await?;
+                    outcome.is_some()
+                        || settlement.is_some()
+                        || self
+                            .book
+                            .options
+                            .as_ref()
+                            .is_some_and(|options| options.completed_by(key.first(), last))
+                } else {
+                    false
+                };
+                if outcome.is_some_and(|r| r.format != RecordFormat::One) || option {
                     let segment = Stopped {
                         key,
                         last: Position::new(key.generation(), last),
@@ -1246,6 +1530,9 @@ impl Writer {
             last: Some(segment.last),
             unconfirmed: next,
         };
+        if let Some(options) = self.book.options.as_mut() {
+            options.confirm(segment.last);
+        }
         self.pending = None;
         self.stop.unlatch(latch);
         Ok(())
@@ -1465,8 +1752,16 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.running()?;
         let head = self.chain.head();
-        let switch = self.book.ledgers.is_some() && !self.book.pruned && self.pruned_snapshots;
-        let (bytes, format) = if self.book.ledgers.is_some() {
+        let switch = self.chain.format() == RecordFormat::Two
+            && self.book.ledgers.is_some()
+            && !self.book.pruned
+            && self.pruned_snapshots;
+        let (bytes, format) = if self.chain.format() == RecordFormat::Three {
+            (
+                snapshot::encode_6(head, &self.book)?,
+                snapshot::OPTIONS_ENCODING,
+            )
+        } else if self.book.ledgers.is_some() {
             if self.book.pruned || switch {
                 (snapshot::encode_5(head, &self.book)?, SNAPSHOT_FORMAT_5)
             } else {

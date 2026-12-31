@@ -12,6 +12,7 @@ mod restore4;
 mod snapshot;
 mod writer;
 
+pub use book::options::{OptionAnswer, OptionOpenOrder, OptionPlace, OptionReply, OptionView};
 pub use book::{BookView, Final, RestingOrder, Resume, Settled};
 pub use error::{Reason, WriterError};
 pub use ledgers::{
