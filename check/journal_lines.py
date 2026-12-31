@@ -3288,7 +3288,7 @@ F3_LOTS_MAX = 8
 F3_COVER_SATS = 100_000
 F3_ETH_LISTING = {
     "base": "ETH", "book": "ETH-USDT", "collar_bps": 1000, "lot": "100000000000000", "max_lots": 20000, "max_open_per_account": 20,
-    "max_price": 10_000_000, "max_value": "10000000000", "min_price": 1, "quote": "USDT", "rule_version": 2, "taker_fee": "4000", "tick": 10000,
+    "max_price": 10_000_000, "max_value": "10000000000", "min_price": 1, "quote": "USDT", "taker_fee": "4000", "tick": 10000,
 }
 F3_UPGRADE_KEYS = {"from_format", "parent_gen", "parent_hash", "parent_seq", "settlement_house"}
 F3_ORDER_KEYS = {"book", "client_id", "cover", "effect", "limit_ticks", "lots", "mark_seq", "tif"}
@@ -3574,11 +3574,11 @@ def f3_record_problems(record, item):
         problems.append("a format-2 listing is BTC-USDT's")
     elif kind == "seal":
         book = body.get("book")
-        want = {"BTC-USDT": 3 if fmt == 3 else 2, "ETH-USDT": 2}.get(book)
+        want = {"BTC-USDT": 3 if fmt == 3 else 2, "ETH-USDT": 3}.get(book)
         if book == "ETH-USDT" and fmt != 3:
             problems.append("ETH-USDT exists only in record format 3")
         if want is None or body.get("rule_version") != want or type(body.get("rule_version")) is not int:
-            problems.append("a seal names the rule version of its book: 3 for BTC-USDT in format 3 and accepted only there, 2 in format 2, 2 for ETH-USDT")
+            problems.append("a seal names the rule version of its book: 3 for every spot book of format 3 and accepted only there, 2 in format 2")
     elif kind == "snapshot" and fmt == 3 and body.get("format") != 6:
         problems.append("a format-3 snapshot names encoding 6")
     elif body.get("book") == "ETH-USDT" and fmt != 3:
