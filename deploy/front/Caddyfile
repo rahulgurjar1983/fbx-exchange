@@ -3,11 +3,22 @@
 	auto_https off
 }
 
+(page_headers) {
+	header {args[0]} {
+		Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-cache
+		defer
+	}
+}
+
 :8081 {
 	import cors.d/public-reads.caddy
 	@api path /v1/* /auth /auth/* /openapi.json
 	@reads method GET HEAD
 	handle @api {
+		import page_headers /openapi.json
 		route {
 			reverse_proxy @reads 127.0.0.1:8080 {
 				lb_try_duration 10s
@@ -47,12 +58,7 @@
 		header @atom Content-Type application/atom+xml
 		@catalog path /.well-known/api-catalog
 		header @catalog Content-Type application/linkset+json
-		header {
-			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
-			X-Content-Type-Options nosniff
-			Referrer-Policy no-referrer
-			Cache-Control no-cache
-		}
+		import page_headers *
 		root * /srv/site
 		file_server
 	}

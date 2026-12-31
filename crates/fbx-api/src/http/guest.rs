@@ -8,7 +8,7 @@ use axum::response::Response;
 use fbx_core::AccountId;
 use fbx_server::Request;
 use serde_json::json;
-use tokio_postgres::{Client, error::SqlState};
+use tokio_postgres::{Client, Transaction, error::SqlState};
 
 use crate::keys::{KeyError, Keys, Scope};
 use crate::signing;
@@ -67,6 +67,62 @@ fn idle_seconds() -> i64 {
     i64::try_from(fbx_budget::GUEST_IDLE.as_secs()).unwrap_or(i64::MAX)
 }
 
+async fn reserve_guest_slots(
+    tx: &Transaction<'_>,
+    client: IpAddr,
+    unit: &str,
+    api: bool,
+) -> Result<bool, KeyError> {
+    let wide = wide_unit(client).map(|ip| ip.to_string());
+    let mut limits = if api {
+        vec![
+            ("api_day", "", "day", fbx_budget::API_GUESTS_PER_DAY),
+            (
+                "api_unit_day",
+                unit,
+                "day",
+                fbx_budget::API_GUESTS_PER_UNIT_DAY,
+            ),
+        ]
+    } else {
+        vec![
+            ("day", "", "day", fbx_budget::GUESTS_PER_DAY),
+            ("unit_hour", unit, "hour", fbx_budget::GUESTS_PER_UNIT_HOUR),
+            ("unit_day", unit, "day", fbx_budget::GUESTS_PER_UNIT_DAY),
+        ]
+    };
+    if let Some(wide) = wide.as_deref() {
+        if api {
+            limits.push((
+                "api_wide_day",
+                wide,
+                "day",
+                fbx_budget::API_GUESTS_PER_WIDE_DAY,
+            ));
+        } else {
+            limits.extend([
+                ("wide_hour", wide, "hour", fbx_budget::GUESTS_PER_WIDE_HOUR),
+                ("wide_day", wide, "day", fbx_budget::GUESTS_PER_WIDE_DAY),
+            ]);
+        }
+    }
+    for (kind, subject, window, ceiling) in limits {
+        let taken = tx
+            .execute(
+                "INSERT INTO guest_quota (kind, subject, window_start, n) \
+             VALUES ($1, $2, date_trunc($3, now(), 'UTC'), 1) \
+             ON CONFLICT (kind, subject, window_start) DO UPDATE SET n = guest_quota.n + 1 \
+             WHERE guest_quota.n < $4",
+                &[&kind, &subject, &window, &ceiling],
+            )
+            .await?;
+        if taken == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Keys {
     async fn create_guest(
         &self,
@@ -81,64 +137,10 @@ impl Keys {
         )
         .await?;
         let unit = address_unit(client).to_string();
-        let wide = wide_unit(client).map(|ip| ip.to_string());
         let api = cookie.is_none();
-        let mut limits = if api {
-            vec![
-                ("api_day", "", "day", fbx_budget::API_GUESTS_PER_DAY),
-                (
-                    "api_unit_day",
-                    unit.as_str(),
-                    "day",
-                    fbx_budget::API_GUESTS_PER_UNIT_DAY,
-                ),
-            ]
-        } else {
-            vec![
-                ("day", "", "day", fbx_budget::GUESTS_PER_DAY),
-                (
-                    "unit_hour",
-                    unit.as_str(),
-                    "hour",
-                    fbx_budget::GUESTS_PER_UNIT_HOUR,
-                ),
-                (
-                    "unit_day",
-                    unit.as_str(),
-                    "day",
-                    fbx_budget::GUESTS_PER_UNIT_DAY,
-                ),
-            ]
-        };
-        if let Some(wide) = wide.as_deref() {
-            if api {
-                limits.push((
-                    "api_wide_day",
-                    wide,
-                    "day",
-                    fbx_budget::API_GUESTS_PER_WIDE_DAY,
-                ));
-            } else {
-                limits.extend([
-                    ("wide_hour", wide, "hour", fbx_budget::GUESTS_PER_WIDE_HOUR),
-                    ("wide_day", wide, "day", fbx_budget::GUESTS_PER_WIDE_DAY),
-                ]);
-            }
-        }
-        for (kind, subject, window, ceiling) in limits {
-            let taken = tx
-                .execute(
-                    "INSERT INTO guest_quota (kind, subject, window_start, n) \
-                 VALUES ($1, $2, date_trunc($3, now(), 'UTC'), 1) \
-                 ON CONFLICT (kind, subject, window_start) DO UPDATE SET n = guest_quota.n + 1 \
-                 WHERE guest_quota.n < $4",
-                    &[&kind, &subject, &window, &ceiling],
-                )
-                .await?;
-            if taken == 0 {
-                tx.rollback().await?;
-                return Ok(None);
-            }
+        if !reserve_guest_slots(&tx, client, &unit, api).await? {
+            tx.rollback().await?;
+            return Ok(None);
         }
         let raw = signing::hex(&rand::rng().random::<[u8; 16]>());
         let identity = format!(
