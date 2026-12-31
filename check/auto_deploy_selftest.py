@@ -395,7 +395,7 @@ class Rig:
             (aws / "pilot-rollout.sh").write_text(WRAPPER.format(name="pilot-rollout.sh"))
             self.release = self.commit("the rollout script stands in for the pilot")
             if real_change is None:
-                self.put("docs/auto-deploy-integration.md", "A docs-only change for the integration case.\n")
+                self.put(".gitignore", (self.seed / ".gitignore").read_text() + "target-docs-only-change\n")
             else:
                 real_change(self.seed)
         else:
@@ -2171,7 +2171,7 @@ def a_merge_during_a_rollout_does_not_stop_it_at_w8(tmp):
     for conclusion in ("failure", "cancelled", "success"):
         r = Rig(tmp / f"merge-during-{conclusion}", real=True)
         evidenced(r)
-        r.put("docs/merged-during-the-rollout.md", "A docs-only merge.\n")
+        r.put(".gitignore", (r.seed / ".gitignore").read_text() + "target-docs-only-merge\n")
         r.g(r.seed, "add", "-A")
         r.g(r.seed, "commit", "-q", "-m", "a twin of the commit being rolled out")
         r.touch("merge-during-rollout.json", json.dumps({
