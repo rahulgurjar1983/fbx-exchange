@@ -4845,11 +4845,30 @@ fn markets_consistent(state: &Value) -> Result<(), String> {
 /// Encodes a state, refusing one that breaks any rule of the schema, as the oracle does: the
 /// types first, then the book's, the custody state's, the limits' and the market limits' rules.
 pub(crate) fn encode_state(v: &Value) -> Enc {
+    refuse_rule_version_3(v)?;
     encode_state_as(v, FORMAT, &Unread)
+}
+
+/// [`encode_state`] for the spot state inside an encoding-6 object, whose open batch may be rule
+/// version 3 (record format 2, section 9, rule version 3).
+pub(crate) fn encode_state_in_options(v: &Value) -> Enc {
+    encode_state_as(v, FORMAT, &Unread)
+}
+
+/// [`encode_state_5`] for the spot state inside an encoding-6 object.
+pub(crate) fn encode_state_5_in_options(v: &Value) -> Enc {
+    encode_state_as(v, FORMAT_5, &Unread)
+}
+
+fn refuse_rule_version_3(v: &Value) -> Result<(), String> {
+    need(number(get(v, "rule_version")) != 3, || {
+        "rule_version: 3 is a record-format-3 batch's, found outside encoding 6".to_owned()
+    })
 }
 
 /// [`encode_state`] in encoding 5: the same rules, with `book.batches` projected to K.
 pub(crate) fn encode_state_5(v: &Value) -> Enc {
+    refuse_rule_version_3(v)?;
     encode_state_as(v, FORMAT_5, &Unread)
 }
 

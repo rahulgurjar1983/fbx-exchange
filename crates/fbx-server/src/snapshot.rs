@@ -43,6 +43,16 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
 }
 
+fn encode_4_in_options(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state_in_options(&state).map_err(WriterError::unexpected)
+}
+
+fn encode_5_in_options(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state_5(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state_5_in_options(&state).map_err(WriterError::unexpected)
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodingSix {
@@ -68,9 +78,9 @@ pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
         .check(book.engine.ledger())
         .map_err(WriterError::unexpected)?;
     let (spot, spot_format) = if book.pruned {
-        (encode_5(head, book)?, SNAPSHOT_FORMAT_5)
+        (encode_5_in_options(head, book)?, SNAPSHOT_FORMAT_5)
     } else {
-        (encode_4(head, book)?, SNAPSHOT_FORMAT_2)
+        (encode_4_in_options(head, book)?, SNAPSHOT_FORMAT_2)
     };
     let envelope = EncodingSix {
         format: OPTIONS_ENCODING,
