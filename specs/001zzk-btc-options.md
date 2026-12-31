@@ -1029,3 +1029,51 @@ disposable storage. Compare full replay and snapshot-plus-tail over the same jou
 re-run the journey with each section 8 wrong build. Use MPFR's rounding rules as the reference
 and the pinned puremp float primitives for the writer implementation.
 [MPFR reference](https://mpfr.org/mpfr-current/mpfr.html)
+
+## 12. The format switch
+
+Class A (it changes what the live writer writes once the setting is on). This section builds only
+the code, behind a setting that is off. It raises no reader floor and grants no append function:
+those belong to the readers-first release.
+
+51. **The setting.** `format3_switch`, true or false, absent means false. It lives beside the
+    exchange's other per-exchange settings: an optional key of `deploy/aws/pilot-settings.json`,
+    handed by the rollout to the play as `format3_switch`, written to the host's settings as
+    `FBX_FORMAT3_SWITCH=true` (nothing when false) and read by the exchange at start like
+    `FBX_PRUNED_SNAPSHOTS`. Any other value refuses the start. Turning it on is a blocking
+    release stop named `format-switch`; this section does not turn it on.
+52. **When it acts.** Only a start that finds a record format 2 head with the setting on.
+    Set on a format 3 head it does nothing. Set off, a format 3 head starts as it is: the
+    setting is not a way back. Off or absent, a format 2 start writes exactly what it writes today.
+53. **Order.** The start restores, replays, confirms segments and completes any sealed batch
+    (every start already does). Only then does the switch run, so a pending seal is drained first
+    and no batch sealed under rule version 2 is settled in the new generation.
+54. **Preflight.** Before any write, five checks, in this order: `head-format` (a format 2
+    generation), `terms` (no rail and the USDT faucet enabled: a faucet-only test exchange),
+    `pending-seal` (no batch sealed without its outcome), `reader-floor` (the database's
+    `schema_floor` exists, the writer can read it and holds a release above 27) and
+    `append-grant` (the writer may execute `fbx_append_format_3_s1`). The first failure prints
+    one line, `format switch refused: <check>: <reason>; starting on record format 2`, and the
+    start goes on in format 2. No record is written and the start does not exit, so the next
+    start tries again. The writer's role must be able to read `schema_floor`; the readers-first
+    release grants it, and until then the check refuses by name.
+55. **Records.** In this order: an ordinary `account_opened` for the settlement house, the
+    keyless trading account `AccountId` of the 16 bytes `fbx-settle-house` (skipped when the
+    account is open); the `format_upgrade` (`OptionsUpgrade`) alone in its own transaction,
+    in a new random generation, pinning that account; then a snapshot, encoding 6, before the
+    start serves. The account is funded later by the faucet, not by this step.
+56. **Crash safety.** The upgrade is one atomic append. A process that dies after it and before the
+    snapshot restarts from the format 2 snapshot, replays the upgrade and comes up on the
+    format 3 generation; nothing is written twice.
+57. **What a trader sees.** Every batch sealed after the switch names rule version 3 and is priced by
+    second price (spec 1zzm). Open orders carry over with their priority. Balances do not change.
+    The generation id changes: a signed request with the old id gets the documented 401
+    `generation` once and re-reads `GET /v1/markets`.
+58. **One way.** The old binary stops at the reader floor; nothing deletes a record. Fix forward.
+59. **What it does not do.** It lists no option series, lists no extra market and enables no route.
+    The option state stays dormant and a start writes no option record (rule 49).
+60. **Operators.** `pilot-ops.sh health` prints the head generation's record format and the rule
+    version of the last seal, read-only.
+
+Format-3 amendments: none. Every fact the switch needs is on the chain: the house id is in the
+upgrade record and its account opening is an ordinary record before it.
