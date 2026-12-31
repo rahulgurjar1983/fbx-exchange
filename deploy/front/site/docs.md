@@ -27,6 +27,8 @@ For a permanent account instead:
 
 A permanent account makes its keys on the page only, after you sign in. A guest gets its key from `POST /v1/guest`. All money here is test money.
 
+New here? Read [Questions people ask](https://pilot.fbatchex.com/agents/index.html#questions): what a funded key is, why USDT, and how batch matching differs from a normal exchange.
+
 To go from a key to a first order with one script, use the [Python quickstart](https://pilot.fbatchex.com/docs/quickstart/).
 
 To read the market or trade test money from an AI agent, run the [FbatchEx MCP server](https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp) locally over stdio.

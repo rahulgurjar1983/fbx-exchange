@@ -61,9 +61,11 @@ EVENT_VIEWS = {
 STAGES = ("sign-up accepted", "email code verified", "authenticator enrolled", "account opened",
           "test money claimed", "first order", "first fill")
 JOURNAL_STAGES = dict(zip(("account_opened", "faucet_credit", "order_accepted", "fill"), STAGES[3:]))
-DIMENSIONS = ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "funnel", "stops", "coverage")
+DIMENSIONS = ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "funnel", "stops", "coverage", "ours")
 ACCESS = Path("/opt/fbx/caddy/config/front-access.log")
 DATABASE = ACCESS.with_name("visitors.sqlite")
+OURS_FILE = Path(os.environ.get("FBX_OURS_NETWORKS", "/opt/fbx/ours-networks"))
+SPLIT = "machine-split"
 
 
 def agent_family(agent):
@@ -75,8 +77,36 @@ def agent_family(agent):
     return "known-bot" if BOT.search(agent) else "browser" if agent.startswith("Mozilla/") else "other"
 
 
-def is_ours(address):
-    return any(address.version == net.version and address in net for net in OURS)
+class OursNetworks:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.stamp = False
+        self.nets = OURS
+
+    def listed(self):
+        try:
+            info = self.path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            stamp = None
+        if stamp != self.stamp:
+            self.stamp = stamp
+            nets = list(OURS)
+            try:
+                lines = self.path.read_text().splitlines() if stamp else ()
+            except (OSError, ValueError):
+                lines = ()
+            for line in lines:
+                if line.strip() and not line.startswith("#"):
+                    try:
+                        nets.append(ipaddress.ip_network(line.strip()))
+                    except ValueError:
+                        pass
+            self.nets = tuple(nets)
+        return self.nets
+
+    def __contains__(self, address):
+        return any(address.version == net.version and address in net for net in self.listed())
 
 
 def utc_day(epoch):
@@ -108,7 +138,8 @@ def campaign(query):
 
 
 class Counts:
-    def __init__(self, path, now):
+    def __init__(self, path, now, ours=None):
+        self.ours = OursNetworks(OURS_FILE if ours is None else ours)
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -144,6 +175,7 @@ class Counts:
                 self.labels[dimension].add(label)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO counts VALUES (?, 'coverage', 'counter-hours', 1)", (hour,))
+            self.db.execute("INSERT OR IGNORE INTO counts VALUES (?, ?, 'ours-file', 1)", (hour, SPLIT))
             if restart:
                 self.add(hour, "coverage", "counter-restarts")
         self.prune(now)
@@ -168,10 +200,14 @@ class Counts:
         self.tick(now)
         if machine is not None:
             with self.db:
-                if is_ours(address):
+                if address in self.ours:
                     self.add(self.hour, "machine-ours", machine)
                 else:
                     self.add(self.hour, "machine", f"{machine} {agent_family(agent)}")
+            return
+        if address in self.ours:
+            with self.db:
+                self.add(self.hour, "ours", "page views")
             return
         client = "known-bot" if BOT.search(agent) else "browser"
         token = hashlib.blake2b(bytes([address.version]) + address.packed + agent.encode(),
@@ -269,8 +305,8 @@ def machine_rows(database, start, end):
     try:
         found = Counter()
         for hour, dimension, label, n in db.execute(
-                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0 AND dimension LIKE 'machine%'",
-                (start, end)):
+                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0 AND dimension LIKE 'machine%' AND dimension != ?",
+                (start, end, SPLIT)):
             if dimension == "machine-ours":
                 found[(utc_day(hour), label, "(ours)")] += n
             else:
@@ -279,6 +315,22 @@ def machine_rows(database, start, end):
     finally:
         db.close()
     return sorted((*key, n) for key, n in found.items())
+
+
+def split_from(database):
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return db.execute("SELECT min(hour) FROM counts WHERE dimension = ?", (SPLIT,)).fetchone()[0]
+    finally:
+        db.close()
+
+
+def split_line(database):
+    hour = split_from(database)
+    if hour is None:
+        return "ours networks file: not applied by any counted hour yet; only private and loopback addresses are ours"
+    return (f"ours split counted from {dt.datetime.fromtimestamp(hour, dt.timezone.utc):%Y-%m-%d %H:%M} UTC "
+            "(the ours-networks file, private and loopback addresses); earlier hours treated only private and loopback addresses as ours")
 
 
 def rows(work, name):
@@ -333,13 +385,13 @@ def report(database, access, work, start, end):
     for day in days.values():
         for dimension in DIMENSIONS:
             total[dimension].update(day[dimension])
-    return {"days": days, "total": total}
+    return {"days": days, "total": total, "split": split_line(database)}
 
 
 def show(data):
     days = {**data["days"], "total": data["total"]}
-    for dimension in ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "coverage"):
-        print(f"\n{dimension} (UTC):")
+    for dimension in ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "coverage", "ours"):
+        print(f"\nours excluded from every count above (UTC):" if dimension == "ours" else f"\n{dimension} (UTC):")
         for date, counts in days.items():
             values = ", ".join(f"{label} {n}" for label, n in sorted(counts[dimension].items()))
             print(f"  {date}  {values or 'none'}")
@@ -356,12 +408,13 @@ def show(data):
             print(f"{'':27}  {'stopped':<12} " + " ".join(f"{day['stops'][label]:>10}" for day in days.values()))
     for step in ("email", "code", "authenticator"):
         print(f"{step:<27}  {'left form':<12} " + " ".join(f"{day['stops'][step]:>10}" for day in days.values()))
+    print(data["split"])
     print("Distinct totals sum UTC days. A counter restart within a day can count returning visitors again.")
 
 
 def keep_day(path, day, line):
     payload = json.loads(line)
-    if payload.get("day") != day or any(not isinstance(payload.get(key), dict) for key in DIMENSIONS):
+    if payload.get("day") != day or any(not isinstance(payload.get(key), dict) for key in DIMENSIONS if key != "ours"):
         raise ValueError("the host did not give the requested daily report")
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a+") as record:
@@ -405,6 +458,7 @@ def main():
         elif args.command == "machine":
             for day, path, family, n in machine_rows(args.database, args.start, args.end):
                 print(f"{day}|{path}|{family}|{n}")
+            print(f"split|{split_from(args.database) or ''}")
         elif args.command == "keep-day":
             keep_day(args.record, args.day, sys.stdin.readline())
         else:

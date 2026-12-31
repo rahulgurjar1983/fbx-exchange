@@ -201,6 +201,8 @@ MACHINE_FETCHES = (
     ("/llms.txt", "python-requests/2.31.0", "8.8.4.5"),
     ("/openapi.json", "python-requests/2.31.0", "8.8.4.5"),
     ("/llms.txt", "curl/8.5.0", "10.1.2.3"),
+    ("/llms.txt", "curl/8.5.0", "198.51.100.9"),
+    ("/openapi.json", "curl/8.5.0", "198.51.100.9"),
 )
 FRONT_LOG = '{"status":502}\n{"status":200}\n{"status":503}\n{"msg":"x"}\n'
 
@@ -382,7 +384,7 @@ def check_agents(op):
     ours.write_text(OURS_FILE)
     counter = op.tmp / "visitors.sqlite"
     seen = int(time.time()) - 3600
-    counts = api["Counts"](counter, seen)
+    counts = api["Counts"](counter, seen, ours=ours)
     for path, agent, address in MACHINE_FETCHES:
         counts.observe(seen, path, address, agent, "")
     counts.db.close()
@@ -426,8 +428,11 @@ def check_agents(op):
                   (today, "/openapi.json", "python-requests", "1")}
     if files != want_files:
         fail(f"agents machine files are {sorted(files)}, not {sorted(want_files)}: {lines}")
-    if "ours excluded 1" not in lines:
+    if "ours excluded 3" not in lines:
         fail(f"agents does not say how many machine fetches were ours: {lines}")
+    hour = time.strftime("%Y-%m-%d %H:00", time.gmtime(seen // 3600 * 3600))
+    if f"ours split counted from {hour} UTC" not in " ".join(lines):
+        fail(f"agents does not say from which hour ours are split: {lines}")
     if not any(line.startswith("distinct API keys used per day by client family: not recorded") for line in lines):
         fail(f"agents does not say distinct keys by family are not recorded: {lines}")
     docker = op.docker_log.read_text()
