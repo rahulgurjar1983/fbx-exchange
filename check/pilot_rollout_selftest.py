@@ -2316,9 +2316,9 @@ def roll_u10_tidies_the_host_after_the_smoke_and_never_fails_for_it(rig):
     if rc != 0 or len(got) != 1 or sorted(got[0].split()) != sorted(previous):
         problems.append(f"after the smoke U10 should prune with the five images the release replaced as the ones to keep: {rc} {got} {(out + err)[-200:]}")
     bound = re.search(r"^pub const HOST_BACKUP_ARCHIVE_BOUND: Duration = ms\(([0-9_]+)\);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
-    want = f"r 7 3 {int(bound.group(1).replace('_', '')) // 1000}" if bound else "no bound in fbx-budget"
+    want = f"r 2 10 3 6 15728640 {int(bound.group(1).replace('_', '')) // 1000}" if bound else "no bound in fbx-budget"
     if f.hostscript_args("archive") != [want]:
-        problems.append(f"U10 should archive with the rollout id, 7 days, 3 directories and the budget's seconds: {f.hostscript_args('archive')} wanted {want}")
+        problems.append(f"U10 should archive with the rollout id, 2 days, the newest 10 kept, 3 or 6 directories, the 15 GB switch and the budget's seconds: {f.hostscript_args('archive')} wanted {want}")
     order = f.ssh_names()
     if "prune" in order and "archive" in order and order.index("prune") > order.index("archive"):
         problems.append(f"images are pruned before backups are archived: {order}")
@@ -2668,7 +2668,7 @@ def roll_host_script_arguments(rig):
     for line in lines:
         parts = line.split(" ", 2)
         name, args = parts[1], (parts[2] if len(parts) > 2 else "").split()
-        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "prune": None, "archive": [["r", "7", "3", "1200"]], "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
+        want = {"facts": [["r"]], "chain": None, "backup": [["r", "run"]], "prepull": None, "prune": None, "archive": [["r", "2", "10", "3", "6", "15728640", "1200"]], "lock": [["take", "rollout-r"], ["drop", "rollout-r"]]}.get(name, [[]])
         if name == "chain":
             ok = len(args) == 1 and args[0].isdigit()
         elif name == "prepull":
