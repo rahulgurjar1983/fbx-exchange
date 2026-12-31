@@ -12,7 +12,7 @@ OPTIONS = json.loads(oracle.LINES_FORMAT_3.read_text())
 
 
 def journal(name):
-    return next(j for j in SHAPE["journals"] if j["name"].startswith(name))["lines"]
+    return next(j for j in SHAPE["chains"] if j["name"].startswith(name))["lines"]
 
 
 def rebuild(records):

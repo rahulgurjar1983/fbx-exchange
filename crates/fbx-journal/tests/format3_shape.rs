@@ -47,7 +47,7 @@ fn the_retired_start_record_and_every_altered_listing_are_refused() {
 fn every_valid_journal_walks_to_its_end_in_one_format_3_generation() {
     let fixture = vectors();
     let mut walked_any = 0;
-    for journal in fixture["journals"].as_array().expect("journals") {
+    for journal in fixture["chains"].as_array().expect("journals") {
         if journal["valid"] != Value::Bool(true) {
             continue;
         }

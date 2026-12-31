@@ -17,7 +17,7 @@
    "hash": "56535fee4f389a8ea66f61a4a7760a39ea44389dc592327e08a8bd82e5b3d5e9"
   }
  ],
- "journals": [
+ "chains": [
   {
    "name": "the state right after the switch lists no option series and no extra book",
    "valid": true,
