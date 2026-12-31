@@ -80,21 +80,28 @@ while read -r _ name; do
 done <<<"$rows"
 
 permission='AccessDenied|not authorized|Forbidden|UnauthorizedOperation|InvalidAccessKeyId|ExpiredToken|Unable to locate credentials|(^|[^0-9])403([^0-9]|$)'
-done_count=0
+free_before="$(df -Pk "$root" | awk 'NR == 2 {print $4}')"
+todo=""
 while read -r newest name; do
   [ -n "$name" ] || continue
-  [ "$done_count" -lt "$max" ] || break
   [ "$newest" -lt "$limit" ] || continue
   [ "$name" != "fbx-$id" ] && [ "$name" != "$replaced" ] || continue
   case "$newest_names" in *" $name "*) continue ;; esac
   [[ "$name" =~ ^fbx-[A-Za-z0-9._-]+$ ]] || continue
+  todo="$todo$newest $name"$'\n'
+done <<<"$rows"
+qualify="$(grep -c . <<<"$todo")"
+done_count=0
+while read -r newest name <&3; do
+  [ -n "$name" ] || continue
+  [ "$done_count" -lt "$max" ] || break
   left=$((bound - ($(date +%s) - start)))
   if [ "$left" -le 0 ]; then
     echo "ARCHIVE skipped: the time limit of $bound s is used up"
     break
   fi
   rc=0
-  timeout -k 5 "$left" bash -o pipefail -c "$ship_script" _ "$name" "$bucket" "$region" "$root" "$work" || rc=$?
+  timeout -k 5 "$left" bash -o pipefail -c "$ship_script" _ "$name" "$bucket" "$region" "$root" "$work" < /dev/null || rc=$?
   if [ "$rc" != 0 ]; then
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then echo "ARCHIVE fail $name: the time limit of $bound s ran out while packing; the directory stays"
     elif grep -qE "$permission" "$work/aws.err" 2>/dev/null; then echo "ARCHIVE skipped: no permission to put under $prefix/ ($(tail -n 1 "$work/aws.err"))"
@@ -110,7 +117,7 @@ while read -r newest name; do
   left=$((bound - ($(date +%s) - start)))
   rc=0
   if [ "$left" -gt 0 ]; then
-    timeout -k 5 "$left" bash -o pipefail -c "$fetch_script" _ "$name" "$bucket" "$region" "$work" || rc=$?
+    timeout -k 5 "$left" bash -o pipefail -c "$fetch_script" _ "$name" "$bucket" "$region" "$work" < /dev/null || rc=$?
   else
     rc=124
   fi
@@ -138,6 +145,8 @@ while read -r newest name; do
     echo "ARCHIVE fail $name: the local directory could not be removed"
     break
   fi
-done <<<"$rows"
+done 3<<<"$todo"
 [ "$done_count" -gt 0 ] || echo "ARCHIVE none moved"
+free_after="$(df -Pk "$root" | awk 'NR == 2 {print $4}')"
+echo "ARCHIVE done: $done_count archived, $((qualify - done_count)) left that qualify, free $free_before KB before, $free_after KB after"
 finish

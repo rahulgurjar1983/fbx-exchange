@@ -73,6 +73,7 @@ if [ "$1" = run ]; then
   image="$1"; shift
   [ ! -e "$FAKE_DOCKER/run-fails" ] || { echo "docker: Error response from daemon: pull access denied for $image" >&2; exit 125; }
   [ "$image" = "public.ecr.aws/aws-cli/aws-cli:2.22.0" ] || { echo "Unable to find image '$image' locally" >&2; exit 125; }
+  if [ "$1 $2" = "s3 cp" ] && [ "$3" != - ]; then cat > /dev/null; fi
   exec "$FAKE_BIN/aws-stand-in" "$@"
 fi
 case "$1 $2" in
@@ -374,6 +375,35 @@ def archive_takes_more_while_the_backups_are_big(tmp):
     check("the_batch_is_three_and_six_while_the_local_backups_pass_the_switch", problems)
 
 
+def archive_goes_on_after_a_download_that_reads_stdin(tmp):
+    problems = []
+    h = Host(tmp / "stdin")
+    for i in range(1, 6):
+        h.make_backup(f"fbx-o{i}", 20 + i)
+    h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
+    rc, out, err = h.run(HOST / "archive.sh", "live", "2", "0", "3", "6", "1000000000", "600")
+    if rc != 0 or out.count("ARCHIVE removed") != 3:
+        problems.append(f"three qualifying backups should all be archived though each download reads its stdin: {out.count('ARCHIVE removed')} {(out + err)[-300:]}")
+    done = [l for l in out.splitlines() if l.startswith("ARCHIVE done:")]
+    if len(done) != 1 or not re.fullmatch(r"ARCHIVE done: 3 archived, 2 left that qualify, free [0-9]+ KB before, [0-9]+ KB after", done[0]):
+        problems.append(f"the step should end with one summary line: {done}")
+    h = Host(tmp / "summary-none")
+    h.make_backup("fbx-live", 1)
+    rc, out, err = h.run(HOST / "archive.sh", "live", "2", "10", "3", "6", "1000000000", "600")
+    if not [l for l in out.splitlines() if l.startswith("ARCHIVE done: 0 archived, 0 left that qualify")]:
+        problems.append(f"a run that moves nothing still prints its summary: {out[-200:]}")
+    h = Host(tmp / "summary-fail")
+    h.make_backup("fbx-o1", 30)
+    h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
+    (h.s3 / "corrupt").write_text("flip")
+    rc, out, err = h.run(HOST / "archive.sh", "live", "2", "0", "3", "6", "1000000000", "600")
+    if not [l for l in out.splitlines() if l.startswith("ARCHIVE done: 0 archived, 1 left that qualify")] or not (h.backups / "fbx-o1").is_dir():
+        problems.append(f"a failed run says so in its summary and keeps the directory: {out[-300:]}")
+    check("a_download_that_reads_stdin_does_not_end_the_loop_and_a_summary_always_prints", problems)
+
+
 def archive_cannot_delete_from_the_bucket(tmp):
     problems = []
     body = (HOST / "archive.sh").read_text()
@@ -537,7 +567,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         for test in (archive_packs_verifies_and_removes, archive_never_touches_young_live_or_replaced_backups, archive_failures_leave_the_directory_alone,
-                     archive_follows_the_two_day_and_newest_ten_rule, archive_takes_more_while_the_backups_are_big, archive_cannot_delete_from_the_bucket, disk_names_what_fills_the_disk, prune_removes_only_what_nothing_needs,
+                     archive_follows_the_two_day_and_newest_ten_rule, archive_takes_more_while_the_backups_are_big, archive_goes_on_after_a_download_that_reads_stdin, archive_cannot_delete_from_the_bucket, disk_names_what_fills_the_disk, prune_removes_only_what_nothing_needs,
                      ops_prints_the_backups_and_lists_both_places, runbook_restore_commands_fetch_and_verify,
                      budget_names_the_bound_and_the_runbook_the_decision):
             test(tmp)
