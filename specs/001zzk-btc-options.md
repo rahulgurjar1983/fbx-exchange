@@ -963,7 +963,7 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
 49. **A generation with no series writes no option records at start.** At each start the
     writer completes a pending option seal, drains option cancels and writes `missing`
     samples for every elapsed sample slot (rule 5). In a format-3 generation that never
-    listed a series, funded the house or recorded a sample, none of this applies and the
+    listed a series or recorded a sample (funding the house changes nothing here), none of this applies and the
     start appends zero option records, whatever time has passed. Once a sample, a series or
     an answer exists, the start recovers as before. Vector: a format-3 generation with no
     series, restarted ten minutes after its upgrade, has the same head before and after.
