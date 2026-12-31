@@ -19,6 +19,7 @@ use crate::kinds::{self, Asset, Credit, RecordedOutcome};
 use crate::options::{BookId, OptionEvent};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
+use crate::spot::{ETH_BOOK, EthSpotRecord};
 
 /// The largest integer a record may hold, so every JSON reader reads it exactly.
 pub const MAX_JSON_INT: u64 = (1 << 53) - 1;
@@ -101,6 +102,13 @@ pub enum Body {
     },
     /// An option-specific record of format 3.
     Option(Box<OptionEvent>),
+    /// A rail-free spot generation inheriting the terms of its format-2 parent.
+    SpotUpgrade {
+        /// The cut from which the format-3 generation continues.
+        parent: Checkpoint,
+    },
+    /// An auction record of the format-3 ETH/USDT book.
+    EthSpot(EthSpotRecord),
     /// The book the launch lists, right after the launch in the same transaction: under record
     /// format 1 always BTC-USDT with section 5's terms, which its line carries.
     BookListed,
@@ -468,6 +476,16 @@ struct OptionsUpgradeWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SpotUpgradeWire {
+    from_format: u64,
+    parent_gen: String,
+    parent_hash: String,
+    parent_seq: u64,
+    purpose: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecordWire {
     account: Option<String>,
     body: Value,
@@ -490,7 +508,9 @@ impl Body {
             Self::Launch { .. }
             | Self::FormatUpgrade { .. }
             | Self::OptionsUpgrade { .. }
+            | Self::SpotUpgrade { .. }
             | Self::Option(_)
+            | Self::EthSpot(_)
             | Self::BookListed
             | Self::CustodyBalance(_)
             | Self::SegmentConfirmed { .. }
@@ -518,14 +538,17 @@ impl Body {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         if let Some(kind) = kinds::kind(self) {
             return kind;
         }
         match self {
             Self::Launch { .. } => "launch",
-            Self::FormatUpgrade { .. } | Self::OptionsUpgrade { .. } => "format_upgrade",
+            Self::FormatUpgrade { .. } | Self::OptionsUpgrade { .. } | Self::SpotUpgrade { .. } => {
+                "format_upgrade"
+            }
             Self::Option(event) => event.kind(),
+            Self::EthSpot(event) => event.body().kind(),
             Self::BookListed => "book_listed",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
@@ -555,12 +578,27 @@ impl Body {
     }
 
     fn to_value(&self, format: RecordFormat) -> Result<Value, JournalError> {
-        let mut value = self.to_value_without_book(format)?;
-        if kinds::names_the_book(self.kind()) {
-            value
+        let (body, book, end) = if let Self::EthSpot(event) = self {
+            (event.body(), Some(ETH_BOOK), event.last_seq())
+        } else {
+            (
+                self,
+                kinds::names_the_book(self.kind()).then_some(kinds::BOOK),
+                None,
+            )
+        };
+        if book == Some(ETH_BOOK) && matches!(body, Self::BookListed) {
+            return Ok(EthSpotRecord::listing());
+        }
+        let mut value = body.to_value_without_book(format)?;
+        if let Some(book) = book {
+            let fields = value
                 .as_object_mut()
-                .ok_or_else(|| JournalError::new("a body is not an object", self.kind()))?
-                .insert("book".to_owned(), Value::String(kinds::BOOK.to_owned()));
+                .ok_or_else(|| JournalError::new("a body is not an object", self.kind()))?;
+            fields.insert("book".to_owned(), Value::String(book.to_owned()));
+            if let Some(end) = end {
+                fields.insert("last_seq".to_owned(), end.into());
+            }
         }
         Ok(value)
     }
@@ -629,6 +667,13 @@ impl Body {
                 settlement_house: format!("{:032x}", settlement_house.get()),
             }),
             Self::Option(event) => event.body_value(),
+            Self::SpotUpgrade { parent } => to_value(&SpotUpgradeWire {
+                from_format: RecordFormat::Two.number(),
+                parent_gen: format!("{:032x}", parent.position.generation().get()),
+                parent_hash: parent.hash.to_string(),
+                parent_seq: parent.position.seq(),
+                purpose: "spot_markets".to_owned(),
+            }),
             Self::BookListed => Ok(listing(format)),
             Self::ClockSample {
                 offset_ns,
@@ -665,7 +710,8 @@ impl Body {
                 last,
                 clock_error_ns,
             } => Ok(segment_confirmed_value(segment, *last, *clock_error_ns)),
-            Self::AccountOpened
+            Self::EthSpot(_)
+            | Self::AccountOpened
             | Self::FaucetCredit { .. }
             | Self::OrderAccepted { .. }
             | Self::OrderRejected { .. }
@@ -695,7 +741,11 @@ impl Body {
         match kind {
             "launch" => Some(Self::launch_from_value(value.clone(), format)),
             "format_upgrade" if format == RecordFormat::Three => {
-                Some(Self::options_upgrade_from_value(value.clone()))
+                Some(if value.get("purpose").is_some() {
+                    Self::spot_upgrade_from_value(value.clone())
+                } else {
+                    Self::options_upgrade_from_value(value.clone())
+                })
             }
             "format_upgrade" => Some(Self::upgrade_from_value(value.clone())),
             _ => None,
@@ -750,6 +800,22 @@ impl Body {
         Ok(Self::Launch {
             rule_version: w.rule_version,
             custody: Some(custody),
+        })
+    }
+
+    fn spot_upgrade_from_value(value: Value) -> Result<Self, JournalError> {
+        let wire: SpotUpgradeWire = from_value(value)?;
+        if wire.purpose != "spot_markets" || wire.from_format != RecordFormat::Two.number() {
+            return Err(JournalError::new("wrong spot upgrade terms", wire.purpose));
+        }
+        Ok(Self::SpotUpgrade {
+            parent: Checkpoint::new(
+                Position::new(
+                    Generation::new(parse_hex128(&wire.parent_gen)?),
+                    wire.parent_seq,
+                ),
+                wire.parent_hash.parse()?,
+            ),
         })
     }
 
@@ -827,6 +893,11 @@ impl Body {
         if kind.starts_with("option_") {
             return OptionEvent::from_body(kind, value).map(|event| Self::Option(Box::new(event)));
         }
+        if format == RecordFormat::Three
+            && value.get("book").and_then(Value::as_str) == Some(ETH_BOOK)
+        {
+            return Self::eth_from_value(kind, value);
+        }
         if kinds::names_the_book(kind) {
             let book = value
                 .as_object_mut()
@@ -838,6 +909,39 @@ impl Body {
                 return Err(JournalError::new("a book that is not listed", book));
             }
         }
+        Self::from_value_without_book(kind, value, format)
+    }
+
+    fn eth_from_value(kind: &str, mut value: Value) -> Result<Self, JournalError> {
+        if kind == "book_listed" {
+            if value != EthSpotRecord::listing() {
+                return Err(JournalError::new(
+                    "an ETH listing with different terms",
+                    value,
+                ));
+            }
+            return EthSpotRecord::new(Self::BookListed, None).map(Self::EthSpot);
+        }
+        let fields = value
+            .as_object_mut()
+            .ok_or_else(|| JournalError::new("a body is not an object", kind))?;
+        fields.remove("book");
+        let end = fields
+            .remove("last_seq")
+            .map(|end| {
+                end.as_u64()
+                    .ok_or_else(|| JournalError::new("wrong ETH transaction end", end))
+            })
+            .transpose()?;
+        let body = Self::from_value_without_book(kind, value, RecordFormat::Three)?;
+        EthSpotRecord::new(body, end).map(Self::EthSpot)
+    }
+
+    fn from_value_without_book(
+        kind: &str,
+        value: Value,
+        format: RecordFormat,
+    ) -> Result<Self, JournalError> {
         if format != RecordFormat::One && kind == "balance" {
             return CustodyBalance::from_value(&value).map(Self::CustodyBalance);
         }
@@ -920,7 +1024,7 @@ pub enum RecordFormat {
     One,
     /// Record format 2 (`specs/001c-record-format-2.md`): custody.
     Two,
-    /// Record format 3 (plan 1zzk): typed book IDs and option records.
+    /// Record format 3 (plans 1zzk and 1zzl): typed book IDs and additional books.
     Three,
 }
 
@@ -978,7 +1082,12 @@ impl Record {
     pub fn to_line(&self) -> Result<String, JournalError> {
         self.check_generation_rules()?;
         self.check_format()?;
-        kinds::check_kinds(&self.body, self.format)?;
+        let body = if let Body::EthSpot(event) = &self.body {
+            event.body()
+        } else {
+            &self.body
+        };
+        kinds::check_kinds(body, self.format)?;
         self.check_custody()?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
@@ -1002,6 +1111,9 @@ impl Record {
         if let Body::Option(event) = &self.body {
             return event.series().cloned().map(BookId::Option);
         }
+        if matches!(&self.body, Body::EthSpot(_)) {
+            return Some(BookId::EthSpot);
+        }
         (kinds::names_the_book(self.body.kind())
             || matches!(&self.body, Body::CustodyBalance(balance) if balance.book)
             || matches!(self.body, Body::BookListed))
@@ -1018,6 +1130,24 @@ impl Record {
                 "a settlement house must be a trading account",
                 self.position,
             )),
+            Body::EthSpot(event) => {
+                if self.account.is_some_and(is_ledger) {
+                    return Err(JournalError::new(
+                        "an ETH auction record needs a trading account",
+                        self.position,
+                    ));
+                }
+                event.check(self.account.is_some(), self.position.seq())
+            }
+            Body::FaucetCredit { credits, .. }
+                if credits.iter().any(|credit| credit.asset == Asset::Eth)
+                    && self.account.is_none_or(is_ledger) =>
+            {
+                Err(JournalError::new(
+                    "a paper ETH claim needs a trading account",
+                    self.position,
+                ))
+            }
             Body::CustodyBalance(balance) => balance.check(self.account),
             Body::SegmentConfirmed { last, .. } if self.account.is_some() || last.seq() == 0 => {
                 Err(JournalError::new(
@@ -1042,6 +1172,7 @@ impl Record {
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
+            | Body::SpotUpgrade { .. }
             | Body::BookListed
             | Body::SegmentConfirmed { .. }
             | Body::ClockSample { .. }
@@ -1070,6 +1201,13 @@ impl Record {
 
     fn check_format(&self) -> Result<(), JournalError> {
         match (&self.body, self.format) {
+            (
+                Body::SpotUpgrade { .. } | Body::EthSpot(_),
+                RecordFormat::One | RecordFormat::Two,
+            ) => Err(JournalError::new(
+                "an ETH book or spot upgrade requires record format 3",
+                self.position,
+            )),
             (
                 Body::Option(_) | Body::OptionsUpgrade { .. },
                 RecordFormat::One | RecordFormat::Two,
@@ -1163,10 +1301,17 @@ impl Record {
                     self.position,
                 ))
             }
-            Body::OptionsUpgrade { parent, .. } if parent.position.seq() == 0 => Err(
-                JournalError::new("format 3 requires a format-2 parent", self.position),
-            ),
-            Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent, .. }
+            Body::OptionsUpgrade { parent, .. } | Body::SpotUpgrade { parent }
+                if parent.position.seq() == 0 =>
+            {
+                Err(JournalError::new(
+                    "format 3 requires a format-2 parent",
+                    self.position,
+                ))
+            }
+            Body::FormatUpgrade { parent, .. }
+            | Body::OptionsUpgrade { parent, .. }
+            | Body::SpotUpgrade { parent }
                 if parent.position.generation() == self.position.generation()
                     || parent.position.seq().checked_add(1) != Some(self.position.seq())
                     || self.prev != parent.hash =>
@@ -1179,7 +1324,9 @@ impl Record {
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
+            | Body::SpotUpgrade { .. }
             | Body::Option(_)
+            | Body::EthSpot(_)
             | Body::BookListed
             | Body::Custody(_)
             | Body::CustodyBalance(_)
@@ -1215,6 +1362,7 @@ impl Record {
                 | Body::RegionLossRecovery { .. }
                 | Body::FormatUpgrade { .. }
                 | Body::OptionsUpgrade { .. }
+                | Body::SpotUpgrade { .. }
         )
     }
 

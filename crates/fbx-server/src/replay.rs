@@ -437,7 +437,9 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
         }
         Body::Launch { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -1026,10 +1028,13 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         ));
     }
     match &r.body {
-        Body::OptionsUpgrade { .. } | Body::Option(_) => {
+        Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
+        | Body::Option(_)
+        | Body::EthSpot(_) => {
             return Err(WriterError::replay(
                 r.position,
-                "an option record before format 3",
+                "an additional-book record before format 3",
             ));
         }
         Body::Launch { .. } | Body::BookListed => {
@@ -1291,7 +1296,9 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)

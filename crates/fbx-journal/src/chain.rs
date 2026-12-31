@@ -147,6 +147,37 @@ impl Chain {
         Ok((chain, record))
     }
 
+    /// Builds the format-3 generation that will carry more spot books.
+    ///
+    /// The caller must verify rail-free faucet terms at the parent before using the generation.
+    ///
+    /// # Errors
+    ///
+    /// Fails unless the parent is format 2 and the new generation is distinct and encodable.
+    pub fn upgrade_spot(
+        &self,
+        generation: Generation,
+        time: UtcMicros,
+    ) -> Result<(Self, Record), JournalError> {
+        let parent = self.head;
+        if self.format != RecordFormat::Two || parent.position.generation() == generation {
+            return Err(JournalError::new(
+                "a spot upgrade needs a new generation and a format-2 parent",
+                parent.position,
+            ));
+        }
+        let mut chain = Self {
+            head: Checkpoint::new(
+                Position::new(generation, parent.position.seq()),
+                parent.hash,
+            ),
+            format: RecordFormat::Three,
+            snapshot: self.snapshot,
+        };
+        let record = chain.push(time, None, Body::SpotUpgrade { parent })?;
+        Ok((chain, record))
+    }
+
     /// Starts a new generation after a primary-region recovery (spec 1 Records 3).
     ///
     /// Its first record is the recovery record, at the sequence number after `parent` and
@@ -202,6 +233,7 @@ impl Chain {
                 | Body::RegionLossRecovery { .. }
                 | Body::FormatUpgrade { .. }
                 | Body::OptionsUpgrade { .. }
+                | Body::SpotUpgrade { .. }
         ) {
             return Err(JournalError::new(
                 "launch, recovery and upgrade records come only from their constructors",

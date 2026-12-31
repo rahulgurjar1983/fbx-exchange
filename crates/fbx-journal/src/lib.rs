@@ -15,6 +15,7 @@ mod options;
 mod position;
 mod record;
 mod segment;
+mod spot;
 mod transaction;
 mod walk;
 
@@ -57,6 +58,7 @@ pub use record::{
     format_1_listing, listing,
 };
 pub use segment::{Segment, SegmentKey};
+pub use spot::{ETH_BOOK, EthSpotRecord};
 pub use transaction::{
     BitcoinInput, BitcoinOutput, BitcoinShape, BitcoinTransaction, EthereumTransaction,
     bitcoin_script_address, bitcoin_script_address_on, bitcoin_shape, bitcoin_transaction,

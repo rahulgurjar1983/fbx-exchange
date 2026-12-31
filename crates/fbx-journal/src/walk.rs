@@ -148,11 +148,12 @@ impl<'a> Store<'a> {
                         .map(|k| k.generation())
                         .collect::<BTreeSet<_>>(),
                 )),
-                Body::FormatUpgrade { parent, .. } | Body::OptionsUpgrade { parent, .. } => {
-                    Some((*parent, BTreeSet::new()))
-                }
+                Body::FormatUpgrade { parent, .. }
+                | Body::OptionsUpgrade { parent, .. }
+                | Body::SpotUpgrade { parent } => Some((*parent, BTreeSet::new())),
                 Body::Launch { .. }
                 | Body::Option(_)
+                | Body::EthSpot(_)
                 | Body::BookListed
                 | Body::Custody(_)
                 | Body::CustodyBalance(_)
@@ -275,6 +276,7 @@ fn rails_set_by(record: &Record) -> Option<Vec<String>> {
             Some(custody.rails().iter().map(|r| r.id.clone()).collect())
         }
         Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -284,6 +286,7 @@ fn rails_set_by(record: &Record) -> Option<Vec<String>> {
         | Body::SealSkipped { .. }
         | Body::RegionLossRecovery { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::AccountOpened
         | Body::FaucetCredit { .. }
         | Body::OrderAccepted { .. }
@@ -329,8 +332,10 @@ fn follows(
     record.prev == end.hash
         && !starts_wrongly(record, end)
         && in_format(record, format)
-        && (!matches!(record.body, Body::OptionsUpgrade { .. })
-            || rails.is_none_or(<[_]>::is_empty))
+        && (!matches!(
+            record.body,
+            Body::OptionsUpgrade { .. } | Body::SpotUpgrade { .. } | Body::EthSpot(_)
+        ) || rails.is_none_or(<[_]>::is_empty))
         && on_its_rails(record, rails)
         && !older_encoding_after_switch(record, snapshot)
 }
@@ -349,8 +354,9 @@ fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
     match &record.body {
         Body::Launch { .. } => true,
         Body::FormatUpgrade { .. } => format == Some(RecordFormat::One),
-        Body::OptionsUpgrade { .. } => format == Some(RecordFormat::Two),
+        Body::OptionsUpgrade { .. } | Body::SpotUpgrade { .. } => format == Some(RecordFormat::Two),
         Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -397,8 +403,9 @@ impl Store<'_> {
             if let Some(rails) = rails_set_by(&first) {
                 return Some(rails);
             }
-            let (Body::RegionLossRecovery { parent, .. } | Body::OptionsUpgrade { parent, .. }) =
-                first.body
+            let (Body::RegionLossRecovery { parent, .. }
+            | Body::OptionsUpgrade { parent, .. }
+            | Body::SpotUpgrade { parent }) = first.body
             else {
                 return None;
             };
@@ -430,10 +437,12 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
         Body::Launch { .. } => !launch_due,
         Body::RegionLossRecovery { parent, .. }
         | Body::FormatUpgrade { parent, .. }
-        | Body::OptionsUpgrade { parent, .. } => {
+        | Body::OptionsUpgrade { parent, .. }
+        | Body::SpotUpgrade { parent } => {
             *parent != end || record.position.generation() == end.position.generation()
         }
         Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)

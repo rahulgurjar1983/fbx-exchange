@@ -92,7 +92,9 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
         Body::FormatUpgrade { custody, .. } => (custody.clone(), true),
         Body::Launch { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -274,7 +276,9 @@ async fn scan(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
+            | Body::SpotUpgrade { .. }
             | Body::Option(_)
+            | Body::EthSpot(_)
             | Body::BookListed
             | Body::CustodyBalance(_)
             | Body::SegmentConfirmed { .. }
@@ -321,7 +325,9 @@ fn markets_of(r: &Record) -> Option<(MarketLimits, &fbx_journal::Limits)> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -433,7 +439,9 @@ async fn confirmed_at(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
+            | Body::SpotUpgrade { .. }
             | Body::Option(_)
+            | Body::EthSpot(_)
             | Body::BookListed
             | Body::Custody(_)
             | Body::CustodyBalance(_)
@@ -536,7 +544,9 @@ async fn baseline_and_fees(
         Body::FormatUpgrade { opening, .. } => *opening,
         Body::Launch { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -612,7 +622,9 @@ async fn newest(
             Body::Launch { .. }
             | Body::FormatUpgrade { .. }
             | Body::OptionsUpgrade { .. }
+            | Body::SpotUpgrade { .. }
             | Body::Option(_)
+            | Body::EthSpot(_)
             | Body::BookListed
             | Body::Custody(_)
             | Body::SegmentConfirmed { .. }
