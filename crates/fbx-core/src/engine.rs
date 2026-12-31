@@ -51,9 +51,7 @@ impl SpotMarket {
     fn held(self, side: Side, price: Price, lots: Lots) -> Held {
         match (side, self) {
             (Side::Buy, _) => Held::Usdt(cost(price, lots).unwrap_or(u128::MAX)),
-            (Side::Sell, Self::BtcUsdt) => {
-                Held::Btc(lots.get().checked_mul(LOT_SATS).unwrap_or(u64::MAX))
-            }
+            (Side::Sell, Self::BtcUsdt) => Held::Btc(lots.get().saturating_mul(LOT_SATS)),
             (Side::Sell, Self::EthUsdt) => Held::Eth(self.base_amount(lots).unwrap_or(u128::MAX)),
         }
     }
@@ -914,7 +912,7 @@ impl Engine {
     /// format 2, section 9: a batch opened under new market limits checks its orders against
     /// them).
     pub const fn set_config(&mut self, config: EngineConfig) {
-        self.spot.set_config(config)
+        self.spot.set_config(config);
     }
 
     /// The rotation state (rule 11).
@@ -1335,6 +1333,11 @@ impl MarketEngine<'_> {
         }
     }
 
+    /// Modifies an order in this market using the same rules as [`Engine::modify`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a modify names all its fields and its position"
+    )]
     pub fn modify(
         &mut self,
         account: AccountId,
