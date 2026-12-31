@@ -194,7 +194,9 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -229,6 +231,17 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
 /// again.
 fn faucet_credits_allowed(credits: &[Credit], format: RecordFormat) -> Result<bool, JournalError> {
     let all = format_1_credits()?;
+    if format == RecordFormat::Three {
+        let [btc, usdt] = all;
+        let eth = Credit {
+            asset: Asset::Eth,
+            amount: u64::try_from(fbx_core::engine::ETH_FAUCET_WEI)
+                .map_err(|e| JournalError::new("the ETH credit out of range", e))?,
+        };
+        if credits == [btc, eth, usdt] {
+            return Ok(true);
+        }
+    }
     Ok(match format {
         RecordFormat::One => credits[..] == all,
         RecordFormat::Two | RecordFormat::Three => {
@@ -351,7 +364,9 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -440,7 +455,9 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -552,7 +569,9 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -626,7 +645,9 @@ fn order_value(body: &Body) -> Option<Value> {
         Body::Launch { .. }
         | Body::FormatUpgrade { .. }
         | Body::OptionsUpgrade { .. }
+        | Body::SpotUpgrade { .. }
         | Body::Option(_)
+        | Body::EthSpot(_)
         | Body::BookListed
         | Body::Custody(_)
         | Body::CustodyBalance(_)
@@ -670,7 +691,7 @@ pub(crate) fn from_value(
                 Ok(Body::FaucetCredit {
                     day: u32::try_from(number(f, "day")?)
                         .map_err(|e| JournalError::new("day out of range", e))?,
-                    credits: credits(f)?,
+                    credits: credits(f, format)?,
                 })
             }),
             "order_accepted" | "order_rejected" | "order_cancelled" | "order_modified"
@@ -952,7 +973,7 @@ pub(crate) fn fields<'a>(
     Ok(map)
 }
 
-fn credits(f: &Map<String, Value>) -> Result<Vec<Credit>, JournalError> {
+fn credits(f: &Map<String, Value>, format: RecordFormat) -> Result<Vec<Credit>, JournalError> {
     f.get("credits")
         .and_then(Value::as_array)
         .ok_or(JournalError::new("not a list", "credits"))?
@@ -962,6 +983,7 @@ fn credits(f: &Map<String, Value>) -> Result<Vec<Credit>, JournalError> {
             Ok(Credit {
                 asset: match text(c, "asset")? {
                     "BTC" => Asset::Btc,
+                    "ETH" if format == RecordFormat::Three => Asset::Eth,
                     "USDT" => Asset::Usdt,
                     other => return Err(JournalError::new("unknown asset", other)),
                 },

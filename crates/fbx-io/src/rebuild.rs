@@ -267,6 +267,7 @@ fn holds_outcome(job: &Job, records: &[Record], stopped: &dyn Fn() -> bool) -> O
                     fbx_journal::OptionEvent::Outcome { .. } | fbx_journal::OptionEvent::Settlement { .. }
                 )
             )
+            || matches!(&record.body, Body::EthSpot(event) if event.last_seq().is_some())
         {
             holds = true;
         }
