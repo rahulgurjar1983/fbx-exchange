@@ -1331,7 +1331,7 @@ async fn recovery_restores_parent_inventory_and_flags() {
         .await
         .expect("the whole journal replays");
     let full = state(full_chain.head(), &full_book).expect("the whole journal's state");
-    let (chain, book) = restored_and_replayed(&records, 58, 59).await;
+    let (chain, book) = Box::pin(restored_and_replayed(&records, 58, 59)).await;
     let recovered = state(chain.head(), &book).expect("the recovery's state");
     let suspended = wallet(&recovered, "USDT/ethereum", WALLET);
     assert_eq!(
@@ -2452,13 +2452,18 @@ async fn a_snapshot_and_restore_of_a_money_authorization_equals_replay() {
     );
     assert_eq!(field(authorization, "fence"), &Value::Int(1));
     let before = records.len().saturating_sub(1);
-    let (chain, book) = restored_and_replayed(&records, before, records.len()).await;
+    let (chain, book) = Box::pin(restored_and_replayed(&records, before, records.len())).await;
     assert_eq!(
         state(chain.head(), &book).expect("the restored state"),
         full,
         "a snapshot before the authorization replays the new body to the replay's state"
     );
-    let (chain, book) = restored_and_replayed(&records, records.len(), records.len()).await;
+    let (chain, book) = Box::pin(restored_and_replayed(
+        &records,
+        records.len(),
+        records.len(),
+    ))
+    .await;
     let restored = state(chain.head(), &book).expect("the restored state");
     assert_eq!(
         field(field(&restored, "pilot"), "authorizations"),

@@ -584,7 +584,7 @@ async fn a_snapshot_restore_keeps_deposit_daily() {
             vec![100_000_000],
             "the cut holds the day's first credit"
         );
-        let (head, book, cut_book) = restored_at(&records, cut, what).await;
+        let (head, book, cut_book) = Box::pin(restored_at(&records, cut, what)).await;
         assert_eq!(
             book.ledgers
                 .as_ref()

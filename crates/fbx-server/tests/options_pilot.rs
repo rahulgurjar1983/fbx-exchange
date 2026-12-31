@@ -257,11 +257,11 @@ async fn a_funded_pilot_shares_cover_cancels_restarts_and_pays_once() {
         tif: OptionTimeInForce::Gtc,
     };
     let reference = Some(Price::new(10_000_000));
-    let spot = writer
+    let spot_answer = writer
         .handle(sell(SELLER, 1, 995), slot, reference)
         .await
         .expect("spot offer");
-    assert!(matches!(spot.answer.reply, Reply::Accepted { .. }));
+    assert!(matches!(spot_answer.answer.reply, Reply::Accepted { .. }));
     assert!(matches!(
         writer
             .option_place(
@@ -323,11 +323,11 @@ async fn a_funded_pilot_shares_cover_cancels_restarts_and_pays_once() {
         accepted
     );
     assert_eq!(writer.head(), committed);
-    let spot = writer
+    let spot_answer = writer
         .handle(sell(SELLER, 2, 995), slot, reference)
         .await
         .expect("spot refusal");
-    assert!(!matches!(spot.answer.reply, Reply::Accepted { .. }));
+    assert!(!matches!(spot_answer.answer.reply, Reply::Accepted { .. }));
     writer
         .option_place(place(BUYER, 1, OptionEffect::OpenLong, None, 1), slot)
         .await
