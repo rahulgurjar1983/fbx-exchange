@@ -37,6 +37,8 @@ def served(run):
     desc = json.loads(got["/openapi.json"])
     if desc.get("openapi") != "3.1.0":
         b.fail(f"/openapi.json says openapi {desc.get('openapi')!r}")
+    if desc.get("servers") != [{"url": b.BASE}]:
+        b.fail(f"/openapi.json lists {desc.get('servers')!r}, expected the public origin {b.BASE}")
     run.close(ctx)
     b.passed("openapi.json, llms.txt and the docs page are served by the front with the page's CSP, nosniff and no-cache, and /docs lands on /docs/")
     return desc
