@@ -136,7 +136,7 @@ L2. **The listing record.** A spot book other than BTC/USDT enters a format-3 ge
 
     Vector. `crates/fbx-journal/tests/record_lines_format3_shape.json`, line 4: the ETH
     listing after the upgrade, hash
-    `56535fee4f389a8ea66f61a4a7760a39ea44389dc592327e08a8bd82e5b3d5e9`. Refused: the same
+    `fecb9ffa1725fa93d9c4218fbc5552e5bfcf35998a187be703b51d32c0865c93`. Refused: the same
     record in format 2, with another base, with `tick` 1, with `max_lots` 20,001 or with an
     account.
 
