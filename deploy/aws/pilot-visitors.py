@@ -28,7 +28,7 @@ PAGES = {
 }
 MACHINE = {
     "/llms.txt": "/llms.txt", "/llms-full.txt": "/llms-full.txt", "/agents/": "/agents/",
-    "/agents/index.html": "/agents/", "/openapi.json": "/openapi.json", "/api-index.json": "/api-index.json",
+    "/agents/index.html": "/agents/", "/skill.md": "/skill.md", "/openapi.json": "/openapi.json", "/api-index.json": "/api-index.json",
     "/robots.txt": "/robots.txt", "/sitemap.xml": "/sitemap.xml", "/.well-known/api-catalog": "/.well-known/api-catalog",
 }
 FAMILIES = (

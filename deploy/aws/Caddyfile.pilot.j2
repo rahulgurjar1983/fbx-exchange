@@ -45,6 +45,7 @@ https://{{ pilot_domain }} {
 		/llms-full.txt /llms-full.txt
 		/agents/ /agents/
 		/agents/index.html /agents/
+		/skill.md /skill.md
 		/openapi.json /openapi.json
 		/api-index.json /api-index.json
 		/robots.txt /robots.txt
@@ -108,7 +109,7 @@ https://{{ pilot_domain }} {
 		header @text Content-Type "text/plain; charset=utf-8"
 		@catalog path /.well-known/api-catalog
 		header @catalog Content-Type application/linkset+json
-		@markdown path /agents.md /docs.md /docs/quickstart.md
+		@markdown path /agents.md /docs.md /docs/quickstart.md /skill.md
 		header @markdown Content-Type "text/markdown; charset=utf-8"
 		@atom path /changelog.atom
 		header @atom Content-Type application/atom+xml
