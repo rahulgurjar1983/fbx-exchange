@@ -931,7 +931,7 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
 47. **An empty format-3 generation is valid.** Right after the switch a generation holds no
     option series and no spot book beyond BTC/USDT. It is valid, replays to the state the
     parent left plus the pinned house, takes snapshots, and seals batches at rule version 3.
-    Nothing in it requires an `option_*` record or a listing. Journal 1 of the vector file is
+    Nothing in it requires an `option_*` record or a listing. Chain 1 of the vector file is
     the upgrade followed by one BTC/USDT `seal` naming rule version 3. A `seal` naming rule
     version 3 is accepted only in a format-3 generation (record format 2, section 9); the
     same seal in the format-2 generation of that file is refused, and so is a format-3

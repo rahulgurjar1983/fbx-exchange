@@ -144,7 +144,7 @@ L3. **Listed once, before use.** A book is listed at most once in a generation, 
     claim that pays its asset) comes before its listing. A format-3 generation with no
     listing is valid (plan 1zzk, rule 47). Replay of the listing enables the book in the
     engine with its terms; replay of a second listing, or of a record of an unlisted book, is
-    refused. Vector: journals 2 to 5 of the same file: ETH listed then ordered (valid), listed
+    refused. Vector: chains 2 to 5 of the same file: ETH listed then ordered (valid), listed
     twice, an order before the listing, a seal before the listing (each refused).
 
 L4. **Snapshots hold each listed book.** Encoding 6's `books` member (plan 1zzk, rule 48)
