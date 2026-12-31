@@ -25345,6 +25345,206 @@ async fn agent_league_api_guest_daily_limits_name_the_retry_and_sign_up() {
     );
 }
 
+async fn set_guest_quota(identity: &Client, kind: &str, subject: &str, n: i32) {
+    identity
+        .execute(
+            "INSERT INTO guest_quota (kind, subject, window_start, n) \
+         VALUES ($1, $2, date_trunc(CASE WHEN $1 LIKE '%hour' THEN 'hour' ELSE 'day' END, now(), 'UTC'), $3) \
+         ON CONFLICT (kind, subject, window_start) DO UPDATE SET n = EXCLUDED.n",
+            &[&kind, &subject, &n],
+        )
+        .await
+        .expect("set a guest allowance counter");
+}
+
+fn page_origin(write: &[(&'static str, String)]) -> (&'static str, String) {
+    write
+        .iter()
+        .find(|(name, _)| *name == "origin")
+        .expect("page origin")
+        .clone()
+}
+
+async fn browser_guest_from(
+    s: &Server,
+    origin: &(&'static str, String),
+    network: Option<&str>,
+) -> (u16, Value) {
+    let mut headers = vec![origin.clone()];
+    if let Some(network) = network {
+        headers.push(("x-forwarded-for", network.to_owned()));
+    }
+    let (status, body) = s
+        .http
+        .send(s.addr, "POST", "/v1/guest/browser", &headers, Vec::new())
+        .await;
+    let answer = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (status, answer)
+}
+
+async fn api_guest_from(s: &Server, network: &str) -> (u16, Value) {
+    let (status, body) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/guest",
+            &[("x-forwarded-for", network.to_owned())],
+            Vec::new(),
+        )
+        .await;
+    let answer = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (status, answer)
+}
+
+#[tokio::test]
+async fn browser_guest_per_network_hourly_limit_refuses_the_next_guest() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(
+        &identity,
+        "unit_hour",
+        "127.0.0.1",
+        fbx_budget::GUESTS_PER_UNIT_HOUR - 1,
+    )
+    .await;
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(
+        answer["message"].as_str(),
+        Some("too many new guests from this network or exchange; try again later"),
+        "{answer}"
+    );
+    let (status, answer) = browser_guest_from(&s, &origin, Some("198.51.100.1")).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn browser_guest_daily_limit_holds_with_a_fresh_hour_and_is_per_network() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(
+        &identity,
+        "unit_day",
+        "127.0.0.1",
+        fbx_budget::GUESTS_PER_UNIT_DAY,
+    )
+    .await;
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    let (status, answer) = browser_guest_from(&s, &origin, Some("198.51.100.1")).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn browser_guest_global_ceiling_refuses_a_second_network() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(&identity, "day", "", fbx_budget::GUESTS_PER_DAY - 1).await;
+    let (status, answer) = browser_guest_from(&s, &origin, Some("198.51.100.1")).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = browser_guest_from(&s, &origin, Some("198.51.100.2")).await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+}
+
+#[tokio::test]
+async fn api_guest_per_network_boundary_passes_at_the_ceiling_and_refuses_the_next() {
+    let s = server().await;
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(
+        &identity,
+        "api_unit_day",
+        "127.0.0.1",
+        fbx_budget::API_GUESTS_PER_UNIT_DAY - 1,
+    )
+    .await;
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(answer["signup"], "/#signup");
+    assert!(
+        answer["retry_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with("T00:00:00Z")),
+        "{answer}"
+    );
+    let (status, answer) = api_guest_from(&s, "198.51.100.1").await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn api_guest_global_boundary_passes_at_the_ceiling_and_refuses_another_network() {
+    let s = server().await;
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(&identity, "api_day", "", fbx_budget::API_GUESTS_PER_DAY - 1).await;
+    let (status, answer) = api_guest_from(&s, "198.51.100.1").await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = api_guest_from(&s, "198.51.100.2").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(answer["signup"], "/#signup");
+    assert!(
+        answer["retry_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with("T00:00:00Z")),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn an_exhausted_api_allowance_leaves_browser_guests_possible() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(&identity, "api_unit_day", "127.0.0.1", i32::MAX).await;
+    set_guest_quota(&identity, "api_day", "", i32::MAX).await;
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn an_exhausted_browser_allowance_leaves_api_guests_possible() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(&identity, "unit_hour", "127.0.0.1", i32::MAX).await;
+    set_guest_quota(&identity, "unit_day", "127.0.0.1", i32::MAX).await;
+    set_guest_quota(&identity, "day", "", i32::MAX).await;
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn browser_guest_refused_by_the_network_faucet_quota_offers_sign_up() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "INSERT INTO competition_faucet (day, kind, subject, n) \
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 'network', '127.0.0.1', $1) \
+         ON CONFLICT (day, kind, subject) DO UPDATE SET n = EXCLUDED.n",
+            &[&i32::try_from(fbx_budget::FAUCET_PER_UNIT).expect("faucet limit")],
+        )
+        .await
+        .expect("the network has reached its daily faucet limit");
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (429, Some("faucet_rate"))
+    );
+    assert_eq!(answer["signup"].as_str(), Some("/#signup"), "{answer}");
+}
+
 #[tokio::test]
 async fn guest_board_lists_the_guest_and_groups_trades_with_a_linked_tester() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
