@@ -600,6 +600,49 @@ def main():
             if got[0] != want:
                 fails += 1
                 print(f"FAIL page evidence, {what}: {got}, want {want}")
+        OLD_EXCHANGE, OLD_PAGE, OLD_STACK = "a" * 40, "b" * 40, "c" * 40
+        SHIPPED_THEN = ["deploy/aws/pilot-visitors.py", "check/fbx_request.py", "deploy/aws/pilot-release", "deploy/aws/compose.pilot.yaml"]
+        INERT_NOW = [".github/workflows/ci.yml", "check/clearing_cases.py", "check/pilot_ops_report_selftest.py", "check/pilot_visitors_selftest.py",
+                     "check/site_faq.py", "deploy/aws/pilot-ops.sh", "specs/001zzl-more-markets.md", "docs/pilot-runbook.md"]
+        PAGE_CHANGE = ["deploy/front/site/app.js", "check/page_e2e/outage_browser.py"]
+        for what, since_exchange, since_stack, since_page, want in (
+                ("shipped files an earlier stack rollout already put on the host, in the range since the exchange's commit, beside a page-only change",
+                 SHIPPED_THEN + INERT_NOW + PAGE_CHANGE, INERT_NOW + PAGE_CHANGE, PAGE_CHANGE, "yes"),
+                ("the same with the page's own commit newer", SHIPPED_THEN + INERT_NOW + PAGE_CHANGE, INERT_NOW + PAGE_CHANGE, ["deploy/front/site/app.css"], "yes"),
+                ("a crate changed since the exchange's commit", ["crates/fbx-core/src/lib.rs"] + PAGE_CHANGE, PAGE_CHANGE, PAGE_CHANGE, "full"),
+                ("the exchange's Dockerfile changed since the exchange's commit", ["Dockerfile"], PAGE_CHANGE, PAGE_CHANGE, "full"),
+                ("the exchange's binary check changed since the exchange's commit", ["check/production_binary.sh"], PAGE_CHANGE, PAGE_CHANGE, "full"),
+                ("a front file that is not a page file changed since the page's commit", INERT_NOW, INERT_NOW, ["deploy/front/Caddyfile"], "full"),
+                ("the visitor counter script changed since the last stack rollout", INERT_NOW, INERT_NOW + ["deploy/aws/pilot-visitors.py"] + PAGE_CHANGE, PAGE_CHANGE, "full"),
+                ("the request helper the host runs changed since the last stack rollout", INERT_NOW, ["check/fbx_request.py"] + PAGE_CHANGE, PAGE_CHANGE, "full"),
+                ("the release pointer changed since the last stack rollout", INERT_NOW, ["deploy/aws/pilot-release"] + PAGE_CHANGE, PAGE_CHANGE, "full")):
+            total += 1
+            kept = ev.ancestor, ev.page_runs, ev.job_inputs, ev.job_ends, ev.changed
+            ev.ancestor, ev.job_inputs = lambda a, b: True, lambda sha: {}
+            ev.page_runs = lambda target: [{"id": 5, "event": "push", "head_sha": target, "conclusion": "success"}]
+            ev.job_ends = lambda r: {"page-walk": "success"}
+            ev.changed = lambda a, b, since={OLD_EXCHANGE: since_exchange, OLD_PAGE: since_page, OLD_STACK: since_stack}: (since[a], None)
+            got = ev.page_verdict(TARGET, [("exchange", OLD_EXCHANGE), ("page", OLD_PAGE), ("stack", OLD_STACK)])
+            ev.ancestor, ev.page_runs, ev.job_inputs, ev.job_ends, ev.changed = kept
+            if got[0] != want:
+                fails += 1
+                print(f"FAIL page_verdict_judges_the_exchange_by_its_image_inputs_the_page_by_its_files_and_the_host_files_since_the_last_stack_rollout, {what}: {got}, want {want}")
+        total += 1
+        play = "\n".join(f.read_text() for f in sorted((HERE.parent / "deploy" / "aws" / "ansible").glob("*.yml")))
+        shipped = sorted(f.relative_to(HERE.parent).as_posix() for f in (HERE.parent / "deploy" / "aws").iterdir() if f.is_file() and f.name in play)
+        shipped += ["check/fbx_request.py", "check/production_binary.sh", "deploy/aws/ansible/pilot.yml", "deploy/aws/rollout/host/page.sh", "deploy/aws/rollout/tasks.json",
+                    "deploy/aws/pilot-settings.json", "deploy/aws/pilot-release", "deploy/front/Caddyfile", "crates/fbx-core/src/lib.rs", "Dockerfile", "deploy/compose.yaml"]
+        inert_shipped = [n for n in shipped if ev.inert(n)]
+        if inert_shipped:
+            fails += 1
+            print(f"FAIL no_path_the_play_or_the_images_ship_is_inert: {inert_shipped}")
+        total += 1
+        wanted = [".github/workflows/ci.yml", "check/site_faq.py", "check/page_e2e/outage_browser.py", "specs/001zzl-more-markets.md", "docs/pilot-runbook.md",
+                  "README.md", "deploy/aws/pilot-ops.sh", "deploy/aws/auto-deploy.sh", "deploy/aws/page-release.sh"]
+        not_inert = [n for n in wanted if not ev.inert(n)]
+        if not_inert:
+            fails += 1
+            print(f"FAIL ci_check_spec_doc_and_operator_paths_are_inert: {not_inert}")
         for args in ([], [TARGET[:12]], ["main"], [TARGET, TARGET], ["needs-snapshots"], ["needs-snapshots", TARGET],
                      ["needs-snapshots", TARGET[:12], TARGET], ["needs-snapshots", TARGET, TARGET, TARGET]):
             total += 1

@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "check"))
 import compare
 import migrations_additive
 import tasks
-from ci_release_evidence import page_only
+from ci_release_evidence import EXCHANGE_INPUTS, inert, page_only
 from release import net_image
 
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
@@ -26,7 +26,7 @@ SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
 SERVICE_INPUTS = {
-    "exchange": ("Dockerfile", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates", "check/production_binary.sh", "deploy/fbx-chronyc", "deploy/snapshot"),
+    "exchange": EXCHANGE_INPUTS,
     "minio": ("deploy/minio", "deploy/snapshot"),
     "chrony": ("deploy/chrony", "deploy/snapshot"),
     "front": ("deploy/front", "deploy/snapshot"),
@@ -633,7 +633,7 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     if r.returncode != 0:
         fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")
     rows = [line.split("\t", 1) for line in r.stdout.splitlines()]
-    return (spec, table, notes), stops, bool(rows) and all(status in ("A", "M") and page_only(path) for status, path in rows)
+    return (spec, table, notes), stops, bool(rows) and all(page_only(path) and (status in ("A", "M") or inert(path)) for status, path in rows)
 
 
 def unique(stops):

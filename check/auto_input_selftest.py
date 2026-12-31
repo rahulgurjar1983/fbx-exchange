@@ -340,6 +340,20 @@ def main():
               auto(repo, base, tmp, "crates", crates, "stack", {}))
         check("a_page_change_deploys_alone_as_a_page_release",
               auto(repo, base, tmp, "page", lambda r: append(r, "deploy/front/site/app.js", "\n"), "page", {}))
+        def accumulated(r, *more):
+            for rel in (".github/workflows/ci.yml", "check/clearing_cases.py", "check/pilot_visitors_selftest.py", "check/site_faq.py", "docs/pilot-runbook.md",
+                        "specs/001zzl-more-markets.md"):
+                (r / rel).parent.mkdir(parents=True, exist_ok=True)
+                (r / rel).write_text("changed\n")
+            append(r, "deploy/aws/pilot-ops.sh", "\n")
+            append(r, "deploy/front/site/app.js", "\n")
+            for rel in more:
+                append(r, rel, "\n")
+        check("accumulated_ci_check_doc_and_operator_changes_beside_a_page_change_are_a_page_release",
+              auto(repo, base, tmp, "page-accumulated", accumulated, "page", {}))
+        check("an_accumulated_range_with_a_file_shipped_to_the_host_is_a_stack_release_not_a_page_release",
+              auto(repo, base, tmp, "stack-accumulated", lambda r: accumulated(r, "deploy/aws/compose.pilot.yaml"), "stack",
+                   {"expected_changed_tasks": ["The stack's files", "The stack's settings", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
         check("a_compose_change_lists_the_stack_files_task_and_the_changed_file",
               auto(repo, base, tmp, "compose", lambda r: append(r, "deploy/aws/compose.pilot.yaml", "\n"), "stack",
                    {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
