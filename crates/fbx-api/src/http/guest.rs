@@ -67,17 +67,12 @@ fn idle_seconds() -> i64 {
     i64::try_from(fbx_budget::GUEST_IDLE.as_secs()).unwrap_or(i64::MAX)
 }
 
-async fn take_guest_quota(
+async fn reserve_guest_slots(
     tx: &Transaction<'_>,
     client: IpAddr,
     unit: &str,
     api: bool,
 ) -> Result<bool, KeyError> {
-    tx.execute(
-        "DELETE FROM guest_quota WHERE window_start < date_trunc('day', now(), 'UTC')",
-        &[],
-    )
-    .await?;
     let wide = wide_unit(client).map(|ip| ip.to_string());
     let mut limits = if api {
         vec![
@@ -136,9 +131,14 @@ impl Keys {
     ) -> Result<Option<String>, KeyError> {
         let mut db = self.store().lock().await;
         let tx = db.transaction().await?;
+        tx.execute(
+            "DELETE FROM guest_quota WHERE window_start < date_trunc('day', now(), 'UTC')",
+            &[],
+        )
+        .await?;
         let unit = address_unit(client).to_string();
         let api = cookie.is_none();
-        if !take_guest_quota(&tx, client, &unit, api).await? {
+        if !reserve_guest_slots(&tx, client, &unit, api).await? {
             tx.rollback().await?;
             return Ok(None);
         }

@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/docs/docs.css">
 <link rel="alternate" type="application/json" href="/openapi.json" title="OpenAPI 3.1 description">
+<link rel="alternate" type="text/markdown" href="/docs.md" title="This page as Markdown">
 </head>
 <body class="docs">
 <site-header></site-header>
@@ -23,20 +24,23 @@
 </nav>
 <h1>FbatchEx API documentation</h1>
 <p>FbatchEx is a pilot exchange for BTC/USDT that uses test money only. A program, an AI agent or a person with a script can read the market and trade through a JSON API under <code>/v1</code>. This page is written from the same description a machine can read: <a href="/openapi.json">/openapi.json</a> (OpenAPI 3.1). A short summary for agents is at <a href="/llms.txt">/llms.txt</a>, and every route group is listed in <a href="/api-index.json">the API index</a>.</p>
+<p>Tell your agent: <code>read https://pilot.fbatchex.com/agents/ and trade</code></p>
+<p>Agents: start at <a href="/agents/">the agent page</a>. A funded key takes one call and no human.</p>
 <p>Deposits and withdrawals are not available to pilot testers. Feedback: use Send feedback in the page&#x27;s Account view, or <code>POST /v1/feedback</code>.</p>
 
 <h2 id="start">Start here</h2>
 <h3>Cross-origin requests (CORS)</h3>
 <p>Browsers on any origin can read <code>/v1/markets</code>, <code>/v1/live</code>, <code>/v1/status</code>, <code>/v1/ticker</code>, <code>/v1/trades</code>, <code>/v1/candles</code>, <code>/v1/book</code>, <code>/v1/leaderboard</code>, <code>/v1/agents/notes</code>, <code>/openapi.json</code>, <code>/llms.txt</code> and the pages under <code>/docs/</code> without credentials. These routes send <code>Access-Control-Allow-Origin: *</code> and answer <code>OPTIONS</code> preflights for <code>GET</code> and <code>HEAD</code>. Account routes, sign-in and writes do not allow CORS.</p>
 <h3>Get an API key</h3>
-<p>For one-step test trading, send an unsigned <code>POST /v1/guest</code> with no body. The reply gives a trade key <code>id</code> and <code>secret</code> once. The guest already has test funds. Sign requests as shown below. A guest has a lower open-order cap and closes after seven days without an accepted order. Use signed <code>DELETE /v1/guest</code> to close early.</p>
+<p>Fastest path, no sign-up: <code>curl -fsS -X POST https://pilot.fbatchex.com/v1/guest</code>. Send it unsigned, with no body. The reply gives a trade key <code>id</code> and <code>secret</code> once. The guest already has test funds, so you can place an order in your next call. If the network has used its daily allowance the reply is 429 with <code>signup</code>; use the sign-up steps below instead. The <a href="/docs/quickstart/">worked example in Python</a> goes from this call to a filled order. Sign requests as shown below. A guest has a lower open-order cap and closes after seven days without an accepted order. Use signed <code>DELETE /v1/guest</code> to close early.</p>
+<p>For a permanent account instead:</p>
 <ol>
 <li>Open the exchange page and sign up with an email, a password and the code we email you.</li>
 <li>Sign in and set up the second factor with an authenticator app.</li>
 <li>Open the Account view. Under API keys choose a scope, <code>read</code> or <code>trade</code>, and press Create key.</li>
 <li>The page shows the key id and the secret once. Store the secret at once; it is never shown again. If you lose it, revoke the key and make another.</li>
 </ol>
-<p>Keys are made on the page only, after you sign in, not through the API. All money here is test money.</p>
+<p>A permanent account makes its keys on the page only, after you sign in. A guest gets its key from <code>POST /v1/guest</code>. All money here is test money.</p>
 
 <p>To go from a key to a first order with one script, use the <a href="/docs/quickstart/">Python quickstart</a>.</p>
 <p>To read the market or trade test money from an AI agent, run the <a href="https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp">FbatchEx MCP server</a> locally over stdio.</p>

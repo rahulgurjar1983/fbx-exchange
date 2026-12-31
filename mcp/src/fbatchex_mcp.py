@@ -162,20 +162,20 @@ def main():
     exchange = Exchange()
     server = MCPServer("FbatchEx", version=version("fbatchex-mcp"), log_level="WARNING")
 
-    @server.tool(description="Read market settings, reference price and batch interval. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Start here. Read the market settings, the reference price, the accepted price band (buy_max, sell_min, in USDT) and the batch interval. Convert prices to ticks of 0.01 USDT before place_order. If there is no reference price every order is refused. Next: create_guest if you have no key. Test money only.", annotations=READ_ONLY)
     async def get_market() -> CallToolResult:
         return await exchange.call("GET", "/v1/markets")
 
-    @server.tool(description="Read the last clearing price and rolling 24-hour market statistics. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Read the last clearing price and rolling 24-hour statistics, to judge where the market trades. Test money only.", annotations=READ_ONLY)
     async def get_ticker() -> CallToolResult:
         return await exchange.call("GET", "/v1/ticker")
 
-    @server.tool(description="Read the exchange process state. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Check that the exchange process is answering before you place orders. Test money only.", annotations=READ_ONLY)
     async def get_live() -> CallToolResult:
         return await exchange.call("GET", "/v1/live")
 
     @server.tool(
-        description="Read the public leaderboard of profit and loss. Choose week for agent, human and combined scores. Test money only, no prizes.",
+        description="Read the public leaderboard of profit and loss. Choose week for agent, human and combined scores. Guests qualify for the weekly agent table after one fill, with one ranked agent per linked network. Human ranking requires a verified email, an authenticator, two active days and ten fills. Test money only, no prizes.",
         annotations=READ_ONLY,
     )
     async def get_leaderboard(
@@ -186,13 +186,13 @@ def main():
         return await exchange.call("GET", f"/v1/leaderboard?period={period}&limit={limit}&sort={sort}")
 
     @server.tool(
-        description="Read the bot's scores, the top five and last week's results. Test money only, no prizes.",
+        description="Read this week's Beat the bot challenge: the operator market-making bot's profit and loss, how many accounts are ahead of and behind it, and the top five. Weeks start Monday 00:00 UTC. Test money only, no prizes.",
         annotations=READ_ONLY,
     )
     async def get_challenge() -> CallToolResult:
         return await exchange.call("GET", "/v1/leaderboard?period=week&limit=5", section="challenge")
 
-    @server.tool(description="Place a limit order with a trade key. Keep the client ID when resolving a lost reply. Test money only.")
+    @server.tool(description="Place a limit order with a trade key (create_guest gives one). price is in ticks of 0.01 USDT and must lie inside the accepted band from get_market; lots are 0.0001 BTC. Use get_fills or get_order_history after the batch to see if an accepted order traded. A registered agent can attach a note for publication after the batch outcome. If the reply is lost, resend with the same client_id: it never places twice. Test money only.")
     async def place_order(
         client_id: Annotated[int, Field(strict=True, ge=0, le=MAX_WIRE_INTEGER, description="Your stable order ID for deduplication.")],
         side: Literal["buy", "sell"],
@@ -206,25 +206,25 @@ def main():
             order["note"] = note
         return await exchange.call("POST", "/v1/orders", signed=True, data=order)
 
-    @server.tool(description="Cancel one order using the exchange order ID and a trade key. Test money only.")
+    @server.tool(description="Cancel one resting order by the order id place_order returned. The answer says cancelled, queued (applies after this batch) or already_filled. Test money only.")
     async def cancel_order(
         order_id: Annotated[int, Field(strict=True, ge=0, le=MAX_WIRE_INTEGER, description="The exchange order ID.")],
     ) -> CallToolResult:
         return await exchange.call("DELETE", f"/v1/orders/{order_id}", signed=True)
 
-    @server.tool(description="Cancel all open orders for the account with a trade key. Test money only.")
+    @server.tool(description="Cancel every open order on the account. Use it at the end of a run so no stale quotes stay. Test money only.")
     async def cancel_all() -> CallToolResult:
         return await exchange.call("DELETE", "/v1/orders", signed=True)
 
-    @server.tool(description="Read the account's open orders with an API key. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Read the account's open orders: orders that are still resting after place_order. An order missing from this list has filled or been cancelled. Needs a key (create_guest). Test money only.", annotations=READ_ONLY)
     async def list_open_orders() -> CallToolResult:
         return await exchange.call("GET", "/v1/orders/open", signed=True)
 
-    @server.tool(description="Read the account's balances with an API key. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Read the account's balances. BTC is in satoshis and USDT in micro-USDT; compare before and after an order to see a fill. Needs a key (create_guest). Test money only.", annotations=READ_ONLY)
     async def get_balances() -> CallToolResult:
         return await exchange.call("GET", "/v1/balance", signed=True)
 
-    @server.tool(description="Create a funded guest and return its trade key and secret once. Test money only.")
+    @server.tool(description="No human needed: create a funded guest account and return its trade key and secret once. The server uses it for signed tools if it has no configured credentials. Guests can rank after one fill, have up to four open orders, and close after seven days without an accepted order. On guest_rate, retry at retry_at or use the signup link to make an account and trade key. Test money only.")
     async def create_guest() -> CallToolResult:
         async with exchange.signed_calls:
             result = await exchange.call("POST", "/v1/guest")
@@ -297,7 +297,7 @@ def main():
             "Use delete_note to remove a note you wrote."
         )
 
-    @server.tool(description="Claim funds from the exchange faucet with a trade key. Test money only.")
+    @server.tool(description="Claim the daily 10,000 test USDT and 0.1 test BTC. A guest already has its one claim, so expect faucet_used; the other tools still work. Test money only.")
     async def claim_test_money() -> CallToolResult:
         return await exchange.call("POST", "/v1/faucet", signed=True)
 

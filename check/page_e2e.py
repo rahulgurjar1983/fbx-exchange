@@ -588,8 +588,8 @@ def main_page(stage=None, only=None):
 
 CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
 CACHE_RELEASES = {"old": {"html": "FBX", "color_bg": "", "js": "old"},
-                  "a": {"html": "FbatchEx", "color_bg": "#0A0A0A", "js": "a"},
-                  "b": {"html": "FbatchEx", "color_bg": "#0B0B0B", "js": "b"}}
+                  "a": {"html": "FbatchEx: test-money BTC/USDT exchange for bots and AI agents", "color_bg": "#0A0A0A", "js": "a"},
+                  "b": {"html": "FbatchEx: test-money BTC/USDT exchange for bots and AI agents", "color_bg": "#0B0B0B", "js": "b"}}
 CADDY_SERVING = '"msg":"serving initial configuration"'
 
 

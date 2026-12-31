@@ -9,6 +9,16 @@
 	}
 }
 
+(page_headers) {
+	header {args[0]} {
+		Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Cache-Control no-cache
+		defer
+	}
+}
+
 http://{{ pilot_domain }} {
 	redir https://{{ pilot_domain }}{uri} 308
 }
@@ -41,6 +51,15 @@ https://{{ pilot_domain }} {
 		/market/index.html /market/
 		/terms/ /terms/
 		/terms/index.html /terms/
+		/llms.txt /llms.txt
+		/llms-full.txt /llms-full.txt
+		/agents/ /agents/
+		/agents/index.html /agents/
+		/openapi.json /openapi.json
+		/api-index.json /api-index.json
+		/robots.txt /robots.txt
+		/sitemap.xml /sitemap.xml
+		/.well-known/api-catalog /.well-known/api-catalog
 		default other
 	}
 	log_append route {access_route}
@@ -64,6 +83,7 @@ https://{{ pilot_domain }} {
 	@api path /v1/* /auth /auth/* /openapi.json
 	@reads method GET HEAD
 	handle @api {
+		import page_headers /openapi.json
 		route {
 			reverse_proxy @reads 127.0.0.1:8080 {
 				lb_try_duration 10s
@@ -95,14 +115,15 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle {
-		@text path /llms.txt
+		@text path /llms.txt /llms-full.txt /robots.txt /.well-known/security.txt
 		header @text Content-Type "text/plain; charset=utf-8"
-		header {
-			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
-			X-Content-Type-Options nosniff
-			Referrer-Policy no-referrer
-			Cache-Control no-cache
-		}
+		@catalog path /.well-known/api-catalog
+		header @catalog Content-Type application/linkset+json
+		@markdown path /agents.md /docs.md /docs/quickstart.md
+		header @markdown Content-Type "text/markdown; charset=utf-8"
+		@atom path /changelog.atom
+		header @atom Content-Type application/atom+xml
+		import page_headers *
 		root * /srv/site
 		route {
 			reverse_proxy @view unix//config/visitors.sock {

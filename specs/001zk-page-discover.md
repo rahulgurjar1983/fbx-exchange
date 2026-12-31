@@ -28,7 +28,7 @@ Where it sits, and why:
 
 ## Inventory
 
-Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/challenge/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/terms/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
+Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/challenge/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/agents/`, `/terms/`, `/changelog/`, `/status/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
 
 | Feature | For | Reached from |
 | --- | --- | --- |
@@ -41,11 +41,16 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | Market (`/market/`): trades, book, candles | visitor, API user, AI agent | Market in the Site navigation; the API docs routes table |
 | API docs (`/docs/`) | API user, AI agent | API and agents |
 | Python quickstart (`/docs/quickstart/`) | API user | the Menu panel; the API docs |
+| Agent page (`/agents/`): the zero-human path for a bot or AI agent | AI agent | the Menu panel; the API docs; llms.txt; the page's no-script list |
 | API description (`/openapi.json`) | API user, AI agent | the Menu panel; the API docs |
 | API index (`/api-index.json`): every route group, one line each | API user, AI agent | the Menu panel; the API docs; llms.txt |
 | Summary for AI agents (`/llms.txt`) | AI agent | the Menu panel; the page footer |
 | MCP server (`uvx fbatchex-mcp`) | AI agent | the Menu panel; the page footer; llms.txt |
 | Terms, what test money is (`/terms/`) | visitor | Help |
+| Changelog (`/changelog/`, `/changelog.json`, `/changelog.atom`): what shipped, in plain words, from one source file `changelog.json` | visitor, AI agent | the agent page; llms.txt; the page footer |
+| Status (`/status/`): reads `/v1/live` and `/v1/status` in the browser | visitor, AI agent | the agent page; the page footer |
+| Markdown of the agent page, docs and quickstart (`/agents.md`, `/docs.md`, `/docs/quickstart.md`), made by `check/site_generate.py` | AI agent | the agent page; llms.txt |
+| Security contact (`/.well-known/security.txt`) | security researcher, AI agent | the agent page |
 | Operator bot notice | visitor, signed-in trader | the Trade view; the sign-up screen |
 | Test money (faucet) | signed-in trader | the Trade view; Help |
 | API keys | signed-in trader, API user | the Account view |

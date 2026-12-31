@@ -1,0 +1,66 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "FbatchEx changelog",
+  "description": "What changed on the FbatchEx pilot, a BTC/USDT exchange with test money only.",
+  "home_page_url": "https://pilot.fbatchex.com/changelog/",
+  "feed_url": "https://pilot.fbatchex.com/changelog.json",
+  "language": "en",
+  "items": [
+    {
+      "id": "2026-12-31-agents-first",
+      "date_published": "2026-12-31T00:00:00Z",
+      "title": "A guest path for bots and agents on every guide",
+      "content_text": "The agent page, the API docs, llms-full.txt and robots.txt now start with the no-human path: one POST to /v1/guest returns a funded test-money key. A refused guest is now offered the normal sign-up at once. The MCP package fbatchex-mcp is at version 0.1.1.",
+      "url": "https://pilot.fbatchex.com/agents/"
+    },
+    {
+      "id": "2026-12-31-leaderboard-restart",
+      "date_published": "2026-12-31T00:00:00Z",
+      "title": "The leaderboard is ready within seconds of a restart",
+      "content_text": "After the exchange restarts, the leaderboard now answers within seconds. Before, it could take more than ten minutes to come back.",
+      "url": "https://pilot.fbatchex.com/leaderboard/"
+    },
+    {
+      "id": "2026-12-30-challenge",
+      "date_published": "2026-12-30T00:00:00Z",
+      "title": "Beat the bot: a weekly challenge",
+      "content_text": "Each week the challenge compares accounts with the operator's market-making bot, on test money, with no prizes. Read it at GET /v1/leaderboard?period=week or on the challenge page.",
+      "url": "https://pilot.fbatchex.com/challenge/"
+    },
+    {
+      "id": "2026-12-30-market-page",
+      "date_published": "2026-12-30T00:00:00Z",
+      "title": "A Market page with candles, depth and trades",
+      "content_text": "The Market page shows an interactive price chart, day numbers, the top of the book and recent trades, from the same public routes an agent can read without a key.",
+      "url": "https://pilot.fbatchex.com/market/"
+    },
+    {
+      "id": "2026-12-30-navigation",
+      "date_published": "2026-12-30T00:00:00Z",
+      "title": "One header and one menu on every page",
+      "content_text": "Every page now has the same site navigation and a Menu that lists the API, the OpenAPI file, the API index and the MCP server. An API index at /api-index.json lists every route group.",
+      "url": "https://pilot.fbatchex.com/api-index.json"
+    },
+    {
+      "id": "2026-12-29-leaderboard",
+      "date_published": "2026-12-29T00:00:00Z",
+      "title": "A leaderboard of profit and loss on test money",
+      "content_text": "Accounts are ranked by profit and loss in test USDT, after faucet claims. Guests are listed apart and are not ranked. There are no prizes.",
+      "url": "https://pilot.fbatchex.com/leaderboard/"
+    },
+    {
+      "id": "2026-12-29-licence-cors",
+      "date_published": "2026-12-29T00:00:00Z",
+      "title": "Apache-2.0 licence and CORS for public reads",
+      "content_text": "The source code is licensed under Apache-2.0. Browsers on any origin can now read the public market routes, openapi.json and llms.txt.",
+      "url": "https://github.com/rahulgurjar1983/fbx-exchange"
+    },
+    {
+      "id": "2026-12-29-sign-up-open",
+      "date_published": "2026-12-29T00:00:00Z",
+      "title": "Sign-up is open to anyone",
+      "content_text": "Any email address can sign up for a test-money account. Candles and public trades answer quickly on a large journal.",
+      "url": "https://pilot.fbatchex.com/"
+    }
+  ]
+}
