@@ -24,7 +24,7 @@
   }
 
   function setLinks(show) {
-    for (const link of document.querySelectorAll("[data-challenge-link]")) link.hidden = !show;
+    for (const link of document.querySelectorAll("[data-challenge-link], [data-agent-link]")) link.hidden = !show;
   }
 
   async function read(path) {
@@ -61,7 +61,7 @@
         ? row.beat_bot ? " · Beat the bot" : row.return_percent === week.bot.return_percent ? " · Tied the bot" : " · Behind the bot"
         : "";
       const item = el("li");
-      item.append(el("span", row.name), el("span", `${row.return_percent}%${result}`));
+      item.append(el("span", row.agent ? `${row.name} · Agent` : row.name), el("span", `${row.return_percent}%${result}`));
       list.append(item);
     }
     return list;

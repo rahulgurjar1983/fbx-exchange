@@ -19,8 +19,10 @@
   "groups": [
     {
       "name": "Market",
-      "about": "Public reads: the market settings, ticker, trades, candles, the book, the leaderboard and its weekly bot challenge. No key needed.",
+      "about": "Public market reads, weekly tables, bot challenge and agent reasoning feed.",
       "paths": [
+        "/openapi.json",
+        "/v1/agents/notes",
         "/v1/book",
         "/v1/candles",
         "/v1/leaderboard",
@@ -42,8 +44,11 @@
     },
     {
       "name": "Account",
-      "about": "Your balance, history, test money, leaderboard name, feedback and page-error reports.",
+      "about": "Your balances, activity, test money, profile, agent notes and feedback.",
       "paths": [
+        "/v1/account/agent",
+        "/v1/agents/notes",
+        "/v1/agents/notes/{id}",
         "/v1/balance",
         "/v1/faucet",
         "/v1/feedback",

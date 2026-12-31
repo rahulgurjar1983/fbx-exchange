@@ -164,12 +164,28 @@ async fn start(p: Parts, journal: &Client) -> Server {
         "large journal: inserted and analyzed {inserted} rows in {:?}",
         started.elapsed()
     );
+    seed_agent_note(&connect(&p.identity_admin).await, journal).await;
     drop(PLANS.take());
     app.set_read_watermark_for_test(Position::new(
         G1,
         u64::try_from(tail).expect("positive tail"),
     ));
     listen(p, app, keys, format!("{:032x}", G1.get())).await
+}
+
+async fn seed_agent_note(identity: &Client, journal: &Client) {
+    identity.execute(
+        "INSERT INTO agent_profile (account, name, model) VALUES ($1, 'Fixture-Agent', 'fixture')",
+        &[&A.get().to_be_bytes().as_slice()],
+    ).await.expect("an agent at the journal head");
+    let order: i64 = journal.query_one(
+        "SELECT max(seq) FROM journal WHERE kind = 'order_accepted' AND line::jsonb ->> 'account' = $1",
+        &[&format!("{:032x}", A.get())],
+    ).await.expect("the latest fixture order").get(0);
+    identity.execute(
+        "INSERT INTO agent_note (account, anchor, anchor_gen, order_note, note) VALUES ($1, $2, $3, true, 'Fixture note')",
+        &[&A.get().to_be_bytes().as_slice(), &order, &format!("{:032x}", G1.get())],
+    ).await.expect("an order note beside a sparse clear");
 }
 
 fn count(node: &Value, field: &str) -> u64 {
@@ -264,14 +280,7 @@ fn check_plans(
     }
 }
 
-#[tokio::test]
-async fn every_read_stays_bounded_on_a_large_journal() {
-    log::set_logger(&PLANS).expect("capture PostgreSQL notices");
-    log::set_max_level(log::LevelFilter::Info);
-    let parts = parts().await;
-    let journal = connect(&parts.journal_admin).await;
-    let s = start(parts, &journal).await;
-    let key = s.key(A, Scope::Read, &[]).await;
+async fn paired_profit_not_counted(journal: &Client) -> String {
     let paired: i64 = journal
         .query_one(
             "SELECT count(*) FROM journal WHERE kind = 'fill' AND (line::jsonb ->> 'account') = $1",
@@ -280,7 +289,18 @@ async fn every_read_stays_bounded_on_a_large_journal() {
         .await
         .expect("count the fixture's paired fills")
         .get(0);
-    let not_counted = format!("0.{paired:06}");
+    format!("0.{paired:06}")
+}
+
+#[tokio::test]
+async fn every_read_stays_bounded_on_a_large_journal() {
+    log::set_logger(&PLANS).expect("capture PostgreSQL notices");
+    log::set_max_level(log::LevelFilter::Info);
+    let parts = parts().await;
+    let journal = connect(&parts.journal_admin).await;
+    let s = start(parts, &journal).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let not_counted = paired_profit_not_counted(&journal).await;
     let mut problems = Vec::new();
     let mut seen: Vec<Value> = Vec::new();
 
@@ -330,6 +350,11 @@ async fn every_read_stays_bounded_on_a_large_journal() {
             Ok((200, body)) => {
                 if nonempty != "-" && body[nonempty].as_array().is_none_or(Vec::is_empty) {
                     problems.push(format!("GET {target} returned no {nonempty}: {body}"));
+                }
+                if path == "/v1/agents/notes" && body["notes"][0]["filled"] != true {
+                    problems.push(format!(
+                        "GET {target} did not find the annotated fill: {body}"
+                    ));
                 }
                 if path == "/v1/leaderboard" && !body["challenge"]["last_week"]["top"].is_array() {
                     problems.push(format!("GET {target} returned no last week: {body}"));

@@ -833,6 +833,16 @@ def challenge_journey(run, signed_in, name):
             fail("the challenge start did not copy")
         if sideways(page):
             fail(f"the challenge scrolls sideways at {width} px")
+        page.get_by_role("link", name="Join the agent league", exact=True).click()
+        expect(page.get_by_role("heading", name="Weekly agents", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="Reasoning feed", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Humans", exact=True).click()
+        expect(page.get_by_role("heading", name="Weekly humans", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Combined", exact=True).click()
+        expect(page.get_by_role("heading", name="Weekly combined table", exact=True)).to_be_visible()
+        if sideways(page):
+            fail(f"the agent league scrolls sideways at {width} px")
+        page.locator("main").get_by_role("link", name="Beat the bot", exact=True).click()
         page.get_by_role("link", name="Create an account", exact=True).click()
         expect(page.get_by_role("heading", name="Sign up", exact=True)).to_be_visible()
         run.close(ctx)

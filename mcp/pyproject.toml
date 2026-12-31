@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fbatchex-mcp"
-version = "0.1.1"
+version = "0.2.0"
 description = "MCP server for FbatchEx, a pilot BTC/USDT exchange for bots and AI agents. Test money only; one call gets a funded key."
 license = "Apache-2.0"
 keywords = ["ai-agents", "paper-trading", "frequent-batch-auctions", "mcp", "btc", "usdt"]

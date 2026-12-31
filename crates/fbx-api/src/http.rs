@@ -1,5 +1,6 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
+mod agent;
 mod guest;
 mod leaderboard_checkpoint;
 
@@ -32,7 +33,7 @@ use tokio_postgres::Client;
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
-use crate::leaderboard::{Board, KINDS, PAGE, Period, Profile, Row, Rules, Sort};
+use crate::leaderboard::{Board, KINDS, LeagueRows, PAGE, Period, Profile, Row, Rules, Sort};
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::sign_up::Count;
 use crate::signing::{self, Headers, SignError};
@@ -1425,6 +1426,7 @@ struct AppState {
     answers: Arc<crate::otel::AnswerMetrics>,
     leaderboard: Leaderboard,
     guests: guest::Guests,
+    public_origin: OnceLock<String>,
     competition_pending: std::sync::atomic::AtomicBool,
 }
 
@@ -1943,6 +1945,11 @@ impl App {
         });
     }
 
+    /// Sets the origin published in the exchange's `OpenAPI` description.
+    pub fn configure_public_origin(&self, origin: String) {
+        let _ = self.state.public_origin.set(origin);
+    }
+
     /// Sets the ranking rules and the background reader's database URLs before serving this API.
     pub fn configure_leaderboard(&self, rules: Rules, journal: String, identity: String) {
         let _ = self.state.leaderboard.settings.set(LeaderboardSettings {
@@ -2382,6 +2389,7 @@ impl App {
                 answers: Arc::new(crate::otel::AnswerMetrics::new()),
                 leaderboard: Leaderboard::default(),
                 guests: guest::Guests::default(),
+                public_origin: OnceLock::new(),
                 competition_pending: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -2781,6 +2789,7 @@ impl App {
     /// when the config allows it.
     pub fn router(&self) -> Router {
         let routes = Router::new()
+            .route("/openapi.json", get(openapi))
             .route("/v1/status", get(status))
             .route("/v1/live", get(live))
             .route("/v1/markets", get(markets))
@@ -2830,10 +2839,17 @@ impl App {
             self.state.guests.worker.get_or_init(|| {
                 tokio::spawn(guest::sweep(Arc::clone(&self.state)));
             });
-            routes.route(
-                "/v1/guest",
-                post(guest::start_guest).delete(guest::close_guest),
-            )
+            routes
+                .route(
+                    "/v1/guest",
+                    post(guest::start_guest).delete(guest::close_guest),
+                )
+                .route("/v1/account/agent", post(agent::register_agent))
+                .route("/v1/agents/notes", get(agent::notes).post(agent::post_note))
+                .route(
+                    "/v1/agents/notes/{id}",
+                    axum::routing::delete(agent::delete_note),
+                )
         } else {
             routes
         };
@@ -5372,7 +5388,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
-    extra: Option<(&'static str, Value)>,
+    extra: Vec<(&'static str, Value)>,
     unavailable: Option<Unavailable>,
 }
 
@@ -5382,7 +5398,7 @@ impl ApiError {
             status,
             code,
             message: message.into(),
-            extra: None,
+            extra: Vec::new(),
             unavailable: None,
         }
     }
@@ -5396,7 +5412,7 @@ impl ApiError {
     }
 
     fn with(mut self, name: &'static str, value: Value) -> Self {
-        self.extra = Some((name, value));
+        self.extra.push((name, value));
         self
     }
 
@@ -5547,8 +5563,12 @@ impl AppState {
             "watermark": position_json(self.acknowledged(), &self.generation),
             "generation": self.generation,
         });
-        if let (Some((name, value)), Value::Object(map)) = (extra, &mut body) {
-            map.insert(name.into(), value);
+        if let Value::Object(map) = &mut body {
+            map.extend(
+                extra
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value)),
+            );
         }
         if let (Some(why), Value::Object(map)) = (unavailable, &mut body) {
             map.insert("outcome".into(), Value::from(why.outcome().name()));
@@ -6740,10 +6760,13 @@ async fn open_then(
 }
 
 async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => return st.error(e),
-    };
+    match request {
+        Ok(request) => write_request(st, request, None).await,
+        Err(error) => st.error(error),
+    }
+}
+
+async fn write_request(st: &AppState, request: Request, note: Option<&str>) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
@@ -6759,6 +6782,11 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
         Ok(guest) => guest,
         Err(error) => return st.error(error),
     };
+    if note.is_some()
+        && let Err(error) = agent::take_note(st, account).await
+    {
+        return st.error(error);
+    }
     let result = if guest.is_some() && matches!(request, Request::Place(_)) {
         st.send(
             |reply| Command::GuestPlace { request, reply },
@@ -6769,9 +6797,16 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
         st.write(request).await
     };
     match result {
-        Ok(answer) => {
+        Ok(mut answer) => {
             if guest.is_some() && matches!(request, Request::Place(_)) {
                 st.guest_note_order(account, &answer).await;
+            }
+            if let Some(note) = note
+                && answer.status == StatusCode::OK
+                && answer.body["reply"] == "accepted"
+                && let Some(order) = answer.body["order"].as_i64()
+            {
+                answer.body["note_id"] = json!(agent::note_order(st, account, order, note).await);
             }
             st.answer(answer)
         }
@@ -7162,8 +7197,11 @@ async fn place(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
-    let request = (|| {
-        let v = parse_json(&body)?;
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(error) => return st.error(error),
+    };
+    let requested = (|| {
         let side = match word(&v, "side")? {
             "buy" => Side::Buy,
             "sell" => Side::Sell,
@@ -7174,16 +7212,27 @@ async fn place(
             "ioc" => TimeInForce::ImmediateOrCancel,
             _ => return Err(bad_body("tif is gtc or ioc")),
         };
-        Ok(Request::Place(Place {
-            account,
-            client_id: number(&v, "client_id")?,
-            side,
-            price: Price::new(number(&v, "price")?),
-            lots: Lots::new(number(&v, "lots")?),
-            tif,
-        }))
+        let note = match v.get("note") {
+            None => None,
+            Some(Value::String(text)) => Some(agent::note_text(text)?),
+            Some(_) => return Err(bad_body("note is text")),
+        };
+        Ok((
+            Request::Place(Place {
+                account,
+                client_id: number(&v, "client_id")?,
+                side,
+                price: Price::new(number(&v, "price")?),
+                lots: Lots::new(number(&v, "lots")?),
+                tif,
+            }),
+            note,
+        ))
     })();
-    write(&st, request).await
+    match requested {
+        Ok((request, note)) => write_request(&st, request, note).await,
+        Err(error) => st.error(error),
+    }
 }
 
 async fn modify(
@@ -7925,7 +7974,7 @@ async fn faucet(
         Ok(client) => client,
         Err(e) => return st.error(e),
     };
-    match claim_faucet(&st, account, client).await {
+    match claim_faucet(&st, account, client, false).await {
         Ok(answer) => answer,
         Err(error) => st.error(error),
     }
@@ -7935,12 +7984,13 @@ async fn claim_faucet(
     st: &Arc<AppState>,
     account: AccountId,
     client: IpAddr,
+    api_guest: bool,
 ) -> Result<Response, ApiError> {
     let guest = st.guest_trade(account).await?;
     if guest.is_some() {
         st.guest_claim_available(account).await?;
     }
-    if st.config.open_registration && !st.feedback.take_faucet(client) {
+    if !api_guest && st.config.open_registration && !st.feedback.take_faucet(client) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "faucet_rate",
@@ -7955,40 +8005,18 @@ async fn claim_faucet(
             "the identity service is loading the competition",
         ));
     }
-    let quota = st
-        .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
-        .await?;
-    if quota.is_none() {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "faucet_rate",
-            "too many faucet claims from your network or sign-in address; try again tomorrow",
-        ));
-    }
-    let day = st.config.daily.faucet_claims;
-    match st
-        .bounded(STORE, st.keys.take_daily(Count::Faucet, day))
-        .await
-    {
-        Ok(true) => (),
-        Ok(false) => {
-            return_faucet_quota_later(st, quota);
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "faucet_paused",
-                "the faucet has paid its limit for today; try again tomorrow",
-            ));
-        }
-        Err(e) => {
-            return_faucet_quota_later(st, quota);
-            return Err(e);
-        }
-    }
+    let quota = if api_guest {
+        None
+    } else {
+        Some(reserve_faucet_quota(st, account, client).await?)
+    };
     if guest.is_some()
         && let Err(error) = st.guest_claim_reserve(account).await
     {
-        give_back_later(st, Count::Faucet);
-        return_faucet_quota_later(st, quota);
+        if !api_guest {
+            give_back_later(st, Count::Faucet);
+            return_faucet_quota_later(st, quota);
+        }
         return Err(error);
     }
     let answered = st
@@ -8003,10 +8031,51 @@ async fn claim_faucet(
         if guest.is_some() {
             st.guest_claim_return(account).await;
         }
-        give_back_later(st, Count::Faucet);
-        return_faucet_quota_later(st, quota);
+        if !api_guest {
+            give_back_later(st, Count::Faucet);
+            return_faucet_quota_later(st, quota);
+        }
     }
     Ok(st.answer(answered?))
+}
+
+async fn reserve_faucet_quota(
+    st: &Arc<AppState>,
+    account: AccountId,
+    client: IpAddr,
+) -> Result<crate::competition::FaucetQuota, ApiError> {
+    let quota = st
+        .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "faucet_rate",
+                "too many faucet claims from your network or sign-in address; try again tomorrow",
+            )
+        })?;
+    match st
+        .bounded(
+            STORE,
+            st.keys
+                .take_daily(Count::Faucet, st.config.daily.faucet_claims),
+        )
+        .await
+    {
+        Ok(true) => Ok(quota),
+        Ok(false) => {
+            return_faucet_quota_later(st, Some(quota));
+            Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "faucet_paused",
+                "the faucet has paid its limit for today; try again tomorrow",
+            ))
+        }
+        Err(error) => {
+            return_faucet_quota_later(st, Some(quota));
+            Err(error)
+        }
+    }
 }
 
 fn return_faucet_quota_later(st: &Arc<AppState>, quota: Option<crate::competition::FaucetQuota>) {
@@ -9227,6 +9296,7 @@ struct LeaderboardSettings {
 struct LeaderboardView {
     rows: [Vec<Row>; 3],
     last_week: Vec<Row>,
+    league: LeagueRows,
     week_start: Option<i64>,
     profiles: HashMap<String, Profile>,
     salt: Vec<u8>,
@@ -9466,7 +9536,7 @@ impl LeaderboardFold {
         watermark: Position,
     ) -> Result<(), &'static str> {
         let _update = st.leaderboard.profile_update.lock().await;
-        let (profiles, guests) = leaderboard_db(async {
+        let (profiles, guests, agents) = leaderboard_db(async {
             let client = identity.lock().await;
             if self.salt.is_empty() {
                 self.salt = Keys::leaderboard_salt_on(&client).await?;
@@ -9474,6 +9544,11 @@ impl LeaderboardFold {
             Ok::<_, KeyError>((
                 Keys::leaderboard_profiles_on(&client).await?,
                 Keys::guest_board_on(&client).await?,
+                if st.guests_enabled() {
+                    Keys::agents_on(&client).await?
+                } else {
+                    HashMap::new()
+                },
             ))
         })
         .await?;
@@ -9483,12 +9558,18 @@ impl LeaderboardFold {
             .flatten()
             .or(self.board.reference());
         let now = leaderboard_now(st);
-        let rows = [Period::All, Period::Day, Period::Week]
-            .map(|period| self.board.linked_rows(reference, period, now, &profiles));
-        let last_week = self.board.previous_week_rows(now, &profiles);
+        let (week, league, last_week) = self.board.league_week(reference, now, &profiles, &agents);
+        let rows = [
+            self.board
+                .linked_rows(reference, Period::All, now, &profiles),
+            self.board
+                .linked_rows(reference, Period::Day, now, &profiles),
+            week,
+        ];
         *st.leaderboard.view_mut() = LeaderboardView {
             rows,
             last_week,
+            league,
             week_start: Some(crate::leaderboard::week_start(now)),
             salt: self.salt.clone(),
             profiles,
@@ -9585,6 +9666,27 @@ fn leaderboard_sort(q: &HashMap<String, String>) -> Result<Sort, ApiError> {
     Sort::parse(text).ok_or_else(|| bad_body("sort is return or risk"))
 }
 
+async fn openapi(State(st): Shared) -> Response {
+    const DESCRIPTION: &str = include_str!("../../../deploy/front/site/openapi.json");
+    static DOCUMENT: OnceLock<Value> = OnceLock::new();
+    let mut document = DOCUMENT
+        .get_or_init(|| serde_json::from_str(DESCRIPTION).expect("the checked OpenAPI description"))
+        .clone();
+    let origin = st
+        .public_origin
+        .get()
+        .map(String::as_str)
+        .or_else(|| {
+            st.config
+                .sessions
+                .as_ref()
+                .map(|sessions| sessions.origin.as_str())
+        })
+        .unwrap_or("http://127.0.0.1:8081");
+    document["servers"] = json!([{"url": origin}]);
+    public_no_store(Json(document).into_response())
+}
+
 async fn leaderboard(
     State(st): Shared,
     ConnectInfo(peer): Peer,
@@ -9627,11 +9729,25 @@ fn leaderboard_answer(
             } else {
                 view.last_week.as_slice()
             };
+            let empty = LeagueRows::default();
+            let league = if warming { &empty } else { &view.league };
+            if st.guests_enabled() {
+                map.insert(
+                    "league".to_owned(),
+                    crate::leaderboard::league_render(
+                        league,
+                        &view.profiles,
+                        &view.salt,
+                        sort,
+                        limit,
+                    ),
+                );
+            }
             map.insert(
                 "challenge".to_owned(),
                 crate::leaderboard::challenge(
                     view.rows(Period::All),
-                    rows,
+                    &league.combined,
                     last,
                     &view.profiles,
                     &view.salt,
@@ -9698,6 +9814,29 @@ async fn leaderboard_me_answer(
     let (rows, warming) = view.period_rows(period, now, st.public_cap_seq());
     let id = format!("{:032x}", account.get());
     let mut me = crate::leaderboard::standing(rows, &view.profiles, &view.salt, period, sort, &id);
+    if period == Period::Week && !warming {
+        let league = &view.league;
+        if league.agents.iter().any(|row| row.account == id) {
+            me = crate::leaderboard::standing(
+                &league.agents,
+                &view.profiles,
+                &view.salt,
+                period,
+                sort,
+                &id,
+            );
+            me["agent"] = json!(true);
+        }
+        let combined = crate::leaderboard::standing(
+            &league.combined,
+            &view.profiles,
+            &view.salt,
+            period,
+            sort,
+            &id,
+        );
+        me["combined_rank"] = combined["rank"].clone();
+    }
     if let Value::Object(map) = &mut me {
         if view.salt.is_empty() && view.profiles.get(&id).is_none_or(|p| p.name.is_none()) {
             map.insert("name".to_owned(), Value::Null);

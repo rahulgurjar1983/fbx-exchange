@@ -19,3 +19,5 @@
 /v1/leaderboard/me	key	-	journal	-
 /v1/session	cookie	-	journal	-
 /v1/keys	cookie	-	-	keys
+/v1/agents/notes	public	limit=10	journal	notes
+/openapi.json	public	-	-	-

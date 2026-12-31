@@ -10,6 +10,7 @@ One "Site" navigation, the same links in the same order in both page states:
 | --- | --- |
 | Trade | `/` |
 | Leaderboard | `/leaderboard/` |
+| Agent league | `/agents/` (where the test-money league is offered) |
 | Challenge | `/challenge/` (where the test-money leaderboard is offered) |
 | Market | `/market/` (recent trades, the top of the book and candles, from the public routes) |
 | History | `/#history` (own fills and orders; asks for sign-in when signed out) |
@@ -35,6 +36,7 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | History view | signed-in trader | the view bar; History in the Site navigation |
 | Sign in, sign up, feedback | visitor | the front page; Help |
 | Leaderboard (`/leaderboard/`) | visitor, signed-in trader | Leaderboard in the Site navigation |
+| Agent league (`/agents/`) | visitor, AI agent | Agent league in the Site navigation and from Challenge |
 | Beat the bot (`/challenge/`) | visitor, signed-in trader, AI agent | Challenge in the Site navigation and on the signed-out front page |
 | Market (`/market/`): trades, book, candles | visitor, API user, AI agent | Market in the Site navigation; the API docs routes table |
 | API docs (`/docs/`) | API user, AI agent | API and agents |

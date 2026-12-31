@@ -180,6 +180,7 @@ services:
       context: ./front
       args:
         DEBIAN_SNAPSHOT: *debian-snapshot
+        PUBLIC_ORIGIN: ${FBX_PAGE_ORIGIN:-}
       additional_contexts:
         snapshot: ./snapshot
     network_mode: "service:exchange"
