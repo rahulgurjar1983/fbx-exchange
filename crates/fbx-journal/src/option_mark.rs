@@ -94,19 +94,21 @@ pub fn option_mark(
         .checked_sub(slot.get())
         .filter(|left| *left > 0)?;
     let volatility_ppm = volatility(slot, history)?;
-    let s = number(index);
-    let k = number(strike);
+    let spot_price = number(index);
+    let strike_price = number(strike);
     let two = number(2);
     let root_two = two.sqrt(PRECISION, NEAREST);
-    let t =
+    let time_to_expiry =
         number(u128::from(left)).div(&number(OPTION_MODEL_YEAR.as_micros()), PRECISION, NEAREST);
-    let v = number(u128::from(volatility_ppm)).div(&number(u128::from(PPM)), PRECISION, NEAREST);
-    let a = v.mul(&t.sqrt(PRECISION, NEAREST), PRECISION, NEAREST);
-    let d = s
-        .div(&k, PRECISION, NEAREST)
+    let annual_volatility =
+        number(u128::from(volatility_ppm)).div(&number(u128::from(PPM)), PRECISION, NEAREST);
+    let total_volatility =
+        annual_volatility.mul(&time_to_expiry.sqrt(PRECISION, NEAREST), PRECISION, NEAREST);
+    let scaled_log_moneyness = spot_price
+        .div(&strike_price, PRECISION, NEAREST)
         .ln(PRECISION, NEAREST)
-        .div(&a, PRECISION, NEAREST);
-    let half_a = a.div(&two, PRECISION, NEAREST);
+        .div(&total_volatility, PRECISION, NEAREST);
+    let half_total_volatility = total_volatility.div(&two, PRECISION, NEAREST);
     let cdf = |z: &Float| {
         let normal = z
             .neg()
@@ -115,11 +117,13 @@ pub fn option_mark(
             .ok()?;
         Some(normal.div(&two, PRECISION, NEAREST))
     };
-    let n1 = cdf(&d.add(&half_a, PRECISION, NEAREST))?;
-    let n2 = cdf(&d.sub(&half_a, PRECISION, NEAREST))?;
-    let value =
-        s.mul(&n1, PRECISION, NEAREST)
-            .sub(&k.mul(&n2, PRECISION, NEAREST), PRECISION, NEAREST);
+    let n1 = cdf(&scaled_log_moneyness.add(&half_total_volatility, PRECISION, NEAREST))?;
+    let n2 = cdf(&scaled_log_moneyness.sub(&half_total_volatility, PRECISION, NEAREST))?;
+    let value = spot_price.mul(&n1, PRECISION, NEAREST).sub(
+        &strike_price.mul(&n2, PRECISION, NEAREST),
+        PRECISION,
+        NEAREST,
+    );
     let tick = number(1_000);
     let max = index.div_ceil(1_000);
     let mark_ticks = if value <= number(0) {

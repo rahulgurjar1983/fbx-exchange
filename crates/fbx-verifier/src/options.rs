@@ -268,12 +268,11 @@ impl State {
         let seq = record.position.seq();
         match &record.body {
             Body::AccountOpened => {
-                if let Some(account) = record.account {
-                    if self.accounts.insert(account)
-                        && let Some(series) = self.series.as_mut()
-                    {
-                        series.newly_opened.insert(account);
-                    }
+                if let Some(account) = record.account
+                    && self.accounts.insert(account)
+                    && let Some(series) = self.series.as_mut()
+                {
+                    series.newly_opened.insert(account);
                 }
             }
             Body::OptionsUpgrade {
@@ -440,10 +439,10 @@ impl State {
                 ..
             } => {
                 let owner = record.account.ok_or("option cancel without owner")?;
-                if !series
+                if series
                     .orders
                     .get(order)
-                    .is_some_and(|live| live.owner == owner)
+                    .is_none_or(|live| live.owner != owner)
                 {
                     return Err("option cancellation does not own the order".to_owned());
                 }
@@ -662,7 +661,7 @@ impl State {
                 return Ok(group.len());
             }
             OptionEvent::Archived { settlement, .. } => {
-                if !self.end.is_some_and(|end| end <= self.confirmed)
+                if self.end.is_none_or(|end| end > self.confirmed)
                     || self.result.settlement.map(Position::seq) != Some(*settlement)
                 {
                     return Err(

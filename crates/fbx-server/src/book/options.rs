@@ -338,7 +338,7 @@ impl Options {
                 Held::Usdt(micros) => {
                     *usdt = usdt
                         .saturating_add(micros)
-                        .saturating_add(order.open.fee_reserved)
+                        .saturating_add(order.open.fee_reserved);
                 }
             }
         }
@@ -1591,7 +1591,7 @@ impl Options {
         let Some((settlement, end)) = series.settlement else {
             return Ok(None);
         };
-        if !self.confirmed.is_some_and(|last| last.seq() >= end) {
+        if self.confirmed.is_none_or(|last| last.seq() < end) {
             return Ok(None);
         }
         let book = series.book.clone();
