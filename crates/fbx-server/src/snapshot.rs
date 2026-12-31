@@ -592,14 +592,16 @@ async fn load(
                     let upgraded = db
                         .newest_of_kind("format_upgrade", 0, head.position.seq())
                         .await?;
-                    let Some((house, upgraded_at, time)) =
-                        upgraded.and_then(|record| match record.body {
-                            Body::OptionsUpgrade {
-                                settlement_house, ..
-                            } => Some((settlement_house, record.position.seq(), record.time)),
-                            _ => None,
-                        })
-                    else {
+                    let Some((house, upgraded_at, time)) = upgraded.and_then(|record| {
+                        if let Body::OptionsUpgrade {
+                            settlement_house, ..
+                        } = record.body
+                        {
+                            Some((settlement_house, record.position.seq(), record.time))
+                        } else {
+                            None
+                        }
+                    }) else {
                         return Ok(Err(
                             "encoding 6 has no format-3 upgrade in its chain".to_owned()
                         ));
