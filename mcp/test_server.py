@@ -4,10 +4,12 @@ import hmac
 import json
 import sys
 import tempfile
+import tomllib
 import threading
 import unittest
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -295,6 +297,23 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         self.exchange.live_state = "recovering"
         async with self.connect() as client:
             self.assertEqual(await self.call(client, "get_live"), {"state": "recovering"})
+
+
+class RegistryManifestTests(unittest.TestCase):
+    def setUp(self):
+        here = Path(__file__).resolve().parent
+        self.manifest = json.loads((here / "server.json").read_text())
+        self.version = tomllib.loads((here / "pyproject.toml").read_text())["project"]["version"]
+
+    def test_registry_description_fits_the_registry_limit(self):
+        self.assertLessEqual(len(self.manifest["description"]), 100)
+
+    def test_registry_versions_equal_the_package_version(self):
+        self.assertEqual(self.manifest["version"], self.version)
+        self.assertEqual([p["version"] for p in self.manifest["packages"]], [self.version])
+
+    def test_registry_name_is_the_published_name(self):
+        self.assertEqual(self.manifest["name"], "io.github.rahulgurjar1983/fbatchex-mcp")
 
 
 if __name__ == "__main__":
