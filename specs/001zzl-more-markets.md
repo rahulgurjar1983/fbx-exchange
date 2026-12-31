@@ -65,9 +65,10 @@ rejected replacement restores the original hold. Client IDs are scoped to
 account and book. Journal positions are exchange-wide.
 
 Use format 3 and the typed book ID from plan 1zzk. Keep `BTC-USDT` in the journal
-and add `ETH-USDT`. A rail-free upgrade names its exact format-2 parent and
-inherits the BTC rules. List ETH once with immutable terms before journaled
-admission. Carry the book on every ETH order, change, fill, reserve, seal, outcome
+and add `ETH-USDT`. The switch to format 3 is the one `format_upgrade` of plan 1zzk
+(rule 46); it names its exact format-2 parent and inherits the BTC rules. Each other
+book is listed once, inside the generation, with immutable terms before journaled
+admission (rules L1 and L2 below). Carry the book on every ETH order, change, fill, reserve, seal, outcome
 and skip range, with the frozen references and seal/outcome boundaries needed
 to replay without the feed. The new faucet transaction credits the recorded
 set of enabled faucet assets from their test houses, all or none. There is one
@@ -76,7 +77,7 @@ still covers it. Automatic guest/agent funding uses the same path. Distinguish
 paper ETH from any rails or existing ETH fee inventory.
 
 Encoding 6 holds the venue balances and every book's live orders, queues,
-rotation, replay cursors and pending seal. Install readers before enabling
+rotation, replay cursors and pending seal (rule L4). Install readers before enabling
 format 3. Restore the format-2 prefix with its current bytes and replay recorded
 format-3 effects against seeded book state. Check the snapshot against its
 journal cut. Keep the format-2 writer, shapes, old oracle and vectors. Switches,
@@ -104,6 +105,59 @@ task per symbol and existing bounded public histories. Gate each listing on a
 snapshot restore, outage and warm read traffic. Require peak memory below
 1.5 GiB for the stack, no CPU-credit dependence, and every existing seal, record
 and read budget to pass. Keep the smaller book set if any gate fails.
+
+### Listing a book inside format 3 (rules L1 to L4)
+
+L1. **One start record; `SpotUpgrade` is retired.** The first draft of the ETH groundwork
+    (pull request 735) added a second start record for a format-3 generation, a
+    `format_upgrade` with `purpose` `spot_markets` and no settlement house. Two start
+    records could not both run on one chain, and a second feature would have needed a
+    second switch. It was never written on any chain, so it is retired: `OptionsUpgrade`,
+    plan 1zzk's `format_upgrade` (rule 46), starts every format-3 generation, and a
+    `format_upgrade` of record format 3 carrying `purpose` is refused. Spot books are not a
+    reason to switch; they are listed after the switch.
+
+L2. **The listing record.** A spot book other than BTC/USDT enters a format-3 generation by a
+    `book_listed` record of record format 3, with no account. Its body names the typed book id
+    (`book`, for ETH `ETH-USDT`), its `base` and `quote`, `tick` and `lot` (in micro-USDT and
+    base units), `min_price` and `max_price` in ticks, `max_lots`, `max_value`,
+    `max_open_per_account`, `collar_bps`, `taker_fee` and `rule_version`. The terms are the
+    row of section 1's table for that book, and a record whose terms differ from the row is
+    refused: this record does not choose limits, it pins them. ETH's row is tick 10,000
+    micro-USDT (0.01 USDT), lot 100,000,000,000,000 wei (0.0001 ETH), prices 1 to 10,000,000
+    ticks (0.01 to 100,000 USDT), `max_lots` 20,000 (2 ETH), `max_value` 10,000,000,000
+    micro-USDT, 20 open orders, a 10% collar, a fee of 4,000 and `rule_version` 2, the version
+    its seals name. Plan 1zzk's note that a format-3 generation carries no version other
+    than the seal's is read as concerning the inherited BTC/USDT listing. A later book is a
+    new row of the table and a new typed id, added by its own change with its own vector.
+    The listing is admitted only in record format 3, so a format-1 or format-2 chain refuses
+    it.
+
+    Vector. `crates/fbx-journal/tests/record_lines_format3_shape.json`, line 4: the ETH
+    listing after the upgrade, hash
+    `56535fee4f389a8ea66f61a4a7760a39ea44389dc592327e08a8bd82e5b3d5e9`. Refused: the same
+    record in format 2, with another base, with `tick` 1, with `max_lots` 20,001 or with an
+    account.
+
+L3. **Listed once, before use.** A book is listed at most once in a generation, and no
+    record that names the book (an order, a seal, an outcome, a rotation, a fill, a faucet
+    claim that pays its asset) comes before its listing. A format-3 generation with no
+    listing is valid (plan 1zzk, rule 47). Replay of the listing enables the book in the
+    engine with its terms; replay of a second listing, or of a record of an unlisted book, is
+    refused. Vector: journals 2 to 5 of the same file: ETH listed then ordered (valid), listed
+    twice, an order before the listing, a seal before the listing (each refused).
+
+L4. **Snapshots hold each listed book.** Encoding 6's `books` member (plan 1zzk, rule 48)
+    maps the typed id to the lowercase hex of the book's CBOR state: the book's engine state
+    (live orders, gone orders, rotation, orders opened this batch, sealed batch, queued
+    requests and remembered answers, in the shape of encoding 3's engine) and the paper
+    balances in its base asset, `[account, available, reserved]` by account rising. A book
+    that is not listed has no entry, and an entry for a book that is not listed is refused.
+    Vectors: `check/snapshot_encoding_6.json`.
+
+Not yet built here: the replay of an ETH order, seal, outcome, fill and rotation, and the ETH
+writer (section 4, step 2). The listing and the snapshot of a listed book are built so those
+steps need no new start record, switch or snapshot encoding.
 
 ## 3. Clients and operations
 
