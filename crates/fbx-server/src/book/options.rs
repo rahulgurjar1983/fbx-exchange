@@ -340,6 +340,9 @@ impl Options {
                         .saturating_add(micros)
                         .saturating_add(order.open.fee_reserved);
                 }
+                Held::Eth(_) => {
+                    return Err("an ETH hold in the BTC book's option projection".to_owned());
+                }
             }
         }
         for (account, state) in &mut engine.accounts {
