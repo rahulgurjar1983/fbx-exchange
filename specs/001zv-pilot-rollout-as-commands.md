@@ -231,6 +231,17 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   no text and no address. "Since" is when this box first saw a count above zero, or saw it fall
   (somebody read them): the host gives no age. A message that starts `rollout smoke` is not counted.
 
+### 7.1a Added record format or rule version declarations (owner decision pending)
+
+`auto_input.py` greps `pub const` lines whose names hold `FORMAT` or `RULE_VERSION` in the journal,
+io, server and budget sources at both commits. Only new lines, with every old line present and
+unchanged, give `NOTE record-format-added` and no stop, if no new line is in
+`crates/fbx-server/src/writer.rs` or reuses an existing name, and no line of `writer.rs` that holds
+`FORMAT` or `RULE_VERSION` changed. Any other difference is the blocking stop `record-format`.
+Not checked by the tool: the value the live writer takes through other code (a default in another
+file, a literal). The first start of a format-3 generation on the pilot, the activation, stays a
+planned step and is not made automatic. `python3 -I check/auto_input_selftest.py` covers each case.
+
 ### 7.2 An automatic stack release applies the commit's sign-up setting (owner, 2026-12-29)
 
 `auto_input.py` takes `sign_up` from `deploy/aws/pilot-settings.json` at the commit being rolled

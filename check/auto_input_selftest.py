@@ -248,6 +248,56 @@ def record_format(repo):
     edit(repo, "crates/fbx-journal/src/record.rs", "pub const RECORD_FORMAT: u64 = 1;", "pub const RECORD_FORMAT: u64 = 2;")
 
 
+V3 = "pub const RULE_VERSION_3: u32 = 3;"
+V2 = "pub const RULE_VERSION_2: u32 = 2;"
+RECORD_RS = "crates/fbx-journal/src/record.rs"
+WRITER_RS = "crates/fbx-server/src/writer.rs"
+
+
+def added_line(repo):
+    edit(repo, RECORD_RS, V2, f"{V2}\n{V3}")
+
+
+def added_line_in_writer(repo):
+    edit(repo, WRITER_RS, "pub const RULE_VERSION: u32 = 1;", f"pub const RULE_VERSION: u32 = 1;\n{V3}")
+
+
+def added_and_changed(repo):
+    edit(repo, RECORD_RS, V2, f"pub const RULE_VERSION_2: u32 = 4;\n{V3}")
+
+
+def changed_value(repo):
+    edit(repo, RECORD_RS, V2, "pub const RULE_VERSION_2: u32 = 4;")
+
+
+def removed_line(repo):
+    edit(repo, RECORD_RS, f"{V2}\n", "")
+
+
+def live_writer_value(repo):
+    edit(repo, WRITER_RS, "pub const RULE_VERSION: u32 = 1;", "pub const RULE_VERSION: u32 = 3;")
+
+
+def added_name_that_exists(repo):
+    append(repo, "crates/fbx-journal/src/lib.rs", f"\n{V2}\n")
+
+
+def added_and_writer_takes_it(repo):
+    added_line(repo)
+    edit(repo, WRITER_RS, "Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)", "Chain::launch_format_2(generation, now, RULE_VERSION_3, terms)")
+
+
+def added_note_quotes(repo, base, tmp, label, mutate, word):
+    to = prepare(repo, base, label, mutate)
+    if to is None:
+        return [f"the {label} fixture could not be made"]
+    code, stdout, stderr = run(repo, base, to, tmp / f"{label}.json")
+    lines = [ln for ln in stdout.splitlines() if ln.startswith("NOTE record-format-added: ")]
+    if code != 0 or len(lines) != 1 or word not in lines[0]:
+        return [f"want exit 0 and one NOTE record-format-added line quoting {word!r}, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
+    return []
+
+
 def launch_terms(repo):
     append(repo, "deploy/aws/launch-terms.sh", "true\n")
 
@@ -340,6 +390,20 @@ def main():
               auto(repo, base, tmp, "crates", crates, "stack", {}))
         check("a_page_change_deploys_alone_as_a_page_release",
               auto(repo, base, tmp, "page", lambda r: append(r, "deploy/front/site/app.js", "\n"), "page", {}))
+        def accumulated(r, *more):
+            for rel in (".github/workflows/ci.yml", "check/clearing_cases.py", "check/pilot_visitors_selftest.py", "check/site_faq.py", "docs/pilot-runbook.md",
+                        "specs/001zzl-more-markets.md"):
+                (r / rel).parent.mkdir(parents=True, exist_ok=True)
+                (r / rel).write_text("changed\n")
+            append(r, "deploy/aws/pilot-ops.sh", "\n")
+            append(r, "deploy/front/site/app.js", "\n")
+            for rel in more:
+                append(r, rel, "\n")
+        check("accumulated_ci_check_doc_and_operator_changes_beside_a_page_change_are_a_page_release",
+              auto(repo, base, tmp, "page-accumulated", accumulated, "page", {}))
+        check("an_accumulated_range_with_a_file_shipped_to_the_host_is_a_stack_release_not_a_page_release",
+              auto(repo, base, tmp, "stack-accumulated", lambda r: accumulated(r, "deploy/aws/compose.pilot.yaml"), "stack",
+                   {"expected_changed_tasks": ["The stack's files", "The stack's settings", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
         check("a_compose_change_lists_the_stack_files_task_and_the_changed_file",
               auto(repo, base, tmp, "compose", lambda r: append(r, "deploy/aws/compose.pilot.yaml", "\n"), "stack",
                    {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
@@ -458,6 +522,19 @@ def main():
               auto_notes(repo, base, tmp, "smoke", lambda r: append(r, "deploy/aws/pilot-smoke-cleanup.sh", "true\n"),
                          ["host-commands:the-smoke-and-reset-scripts"]))
         check("a_record_format_change_stops", plan(repo, base, tmp, "format", record_format, ["record-format"], exact=True))
+        check("an_added_format_or_rule_version_line_is_a_note_not_a_stop",
+              auto_notes(repo, base, tmp, "added", added_line, ["record-format-added"]))
+        check("the_exact_added_line_of_pull_request_732_is_a_note_that_quotes_it",
+              added_note_quotes(repo, base, tmp, "added-732", added_line, "RULE_VERSION_3"))
+        check("a_changed_rule_version_value_stops", plan(repo, base, tmp, "changed-value", changed_value, ["record-format"], exact=True))
+        check("a_removed_rule_version_line_stops", plan(repo, base, tmp, "removed-line", removed_line, ["record-format"], exact=True))
+        check("an_added_line_in_the_writer_file_stops", plan(repo, base, tmp, "added-writer", added_line_in_writer, ["record-format"], exact=True))
+        check("a_changed_live_writer_version_stops", plan(repo, base, tmp, "live-writer", live_writer_value, ["record-format"], exact=True))
+        check("an_added_line_with_a_changed_line_stops", plan(repo, base, tmp, "added-changed", added_and_changed, ["record-format"], exact=True))
+        check("an_added_line_that_redefines_an_existing_name_stops",
+              plan(repo, base, tmp, "added-name", added_name_that_exists, ["record-format"], exact=True))
+        check("an_added_line_the_writer_starts_to_use_stops",
+              plan(repo, base, tmp, "added-used", added_and_writer_takes_it, ["record-format"], exact=True))
         check("a_launch_terms_change_stops", plan(repo, base, tmp, "terms", launch_terms, ["launch-terms"], exact=True))
         invited = prepare(repo, base, "was-invited", lambda r: settings(r, sign_up="invited"))
         check("opening_sign_up_in_the_settings_is_a_stack_release_with_one_note",

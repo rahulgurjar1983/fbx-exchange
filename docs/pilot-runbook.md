@@ -1160,7 +1160,7 @@ goes on with no person and prints a `NOTE <name>: <why>` line for each, in the r
 deployment record's payload under `reviewed_stops` (one `{name, why}` per stop, untruncated); the
 deployment description keeps `stack rollout <id>` or `page rollout <id>` and the count of reviewed
 stops. Changing `sign_up` between `open` and `invited` in `deploy/aws/pilot-settings.json` is an
-`AUTO stack` release with one `NOTE sign-up` line. All other stops are BLOCKING (record-format and any
+`AUTO stack` release with one `NOTE sign-up` line. A declaration that is only ADDED (new `pub const` lines whose names hold `FORMAT` or `RULE_VERSION`, every old line still present and unchanged) is not a stop: it prints one `NOTE record-format-added` line that lists the new lines, as the code learns a version it does not yet use. It stays the BLOCKING stop `record-format` when an old line is changed or removed, an added line is in `crates/fbx-server/src/writer.rs` or reuses a name that exists, or a line in `writer.rs` that holds `FORMAT` or `RULE_VERSION` changes. The tool cannot see which value the live writer uses through other code, so a change that makes it use a new version elsewhere is left to review; the first start of a format-3 generation on the pilot (the activation) is still a planned step and is not automatic. All other stops are BLOCKING (record-format and any
 `record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
 protected-line:*, pilot-settings:*, first-backup, and any future name). A BLOCKING stop answers

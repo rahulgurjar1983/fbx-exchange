@@ -678,7 +678,7 @@ if [ "$kind" = page ]; then
   say "AUTO page: deploy/aws/page-release.sh $to"
   logged bash deploy/aws/page-release.sh "$to"
   if [ "$rc" = 3 ] && [ "$log_failed" = no ]; then
-    status inactive "declined $id: page-release.sh asks for the full rollout"
+    status inactive "page $id is not safe as a page; the full rollout follows in this run"
     say "page-release.sh exited 3: $to goes through the stack path's evidence before any stack rollout"
     kind=stack
     stack_evidence

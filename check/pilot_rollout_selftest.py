@@ -7151,7 +7151,7 @@ def page_release_ships_a_page_only_change(rig):
 def page_release_refuses_a_rust_change(rig):
     problems = []
     for path in ("crates/fbx-core/src/lib.rs", "deploy/front/site/openapi.json", "deploy/front/site/docs/index.html", "deploy/front/site/terms/index.html",
-                 "deploy/front/site/llms.txt", "deploy/aws/pilot-release", "deploy/aws/rollout/routes.json", "check/pilot_rollout_smoke.py", "docs/pilot-runbook.md"):
+                 "deploy/front/site/llms.txt", "deploy/aws/pilot-release", "deploy/aws/rollout/routes.json", "check/fbx_request.py", "deploy/aws/pilot-visitors.py"):
         r = page_rig(rig, "refused-" + re.sub(r"[^a-z0-9]+", "-", path), {"deploy/front/site/app.js": "console.log('new')\n", path: "changed\n"})
         rc, out, err = page_go(r)
         if rc != 3 or "use the full rollout" not in err or path not in err:
@@ -7159,6 +7159,17 @@ def page_release_refuses_a_rust_change(rig):
         if "push-images.sh" in r.log() or "switch" in " ".join(r.hostscript_args("page")) or page_lines(r):
             problems.append(f"with {path} changed nothing should be built, switched or logged: {r.log()[-300:]}")
     check("G.2", "a_change_outside_the_page_files_a_page_release_may_change_is_refused_with_use_the_full_rollout", problems)
+
+
+def page_release_ignores_paths_that_cannot_change_the_host(rig):
+    problems = []
+    inert = {".github/workflows/ci.yml": "changed\n", "check/pilot_rollout_smoke.py": "changed\n", "check/clearing_cases.py": "changed\n",
+             "docs/pilot-runbook.md": "changed\n", "specs/001zzl-more-markets.md": "changed\n", "deploy/aws/pilot-ops.sh": "changed\n"}
+    r = page_rig(rig, "released-beside-inert", {"deploy/front/site/app.js": "console.log('new')\n", **inert})
+    rc, out, err = page_go(r)
+    if rc != 0 or "PASS page-release" not in out + err:
+        problems.append(f"CI, check, spec, doc and operator-tool changes beside a page change should not refuse the page release: {rc} {(out + err)[-500:]}")
+    check("G.2a", "ci_check_spec_doc_and_operator_tool_changes_beside_a_page_change_do_not_refuse_a_page_release", problems)
 
 
 def page_release_needs_green_page_jobs(rig):
@@ -7916,7 +7927,7 @@ def main():
                 backup_metrics_project_disk_exhaustion,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script,
                 a_commit_in_a_temp_clone_starts_no_background_git_clean_up,
-                page_release_ships_a_page_only_change, page_release_refuses_a_rust_change, page_release_needs_green_page_jobs,
+                page_release_ships_a_page_only_change, page_release_refuses_a_rust_change, page_release_ignores_paths_that_cannot_change_the_host, page_release_needs_green_page_jobs,
                 page_release_rolls_back_a_page_that_differs, page_release_needs_every_tool, roll_keeps_a_newer_page_release,
                 host_facts_report_a_page_release, host_page_switch_replaces_the_front_alone,
                 page_release_needs_the_job_inputs_of_the_target, page_release_waits_for_the_host_lock, host_lock_is_shared_by_rollouts_and_page_releases,
