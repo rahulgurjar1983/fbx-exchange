@@ -53,7 +53,7 @@ fn eth_listing_and_rotation_have_explicit_scope() {
         "lot": "100000000000000",
         "max_lots": 20000,
         "max_open_per_account": 20,
-        "max_price": 10000000,
+        "max_price": 10_000_000,
         "max_value": "10000000000",
         "min_price": 1,
         "quote": "USDT",
@@ -63,7 +63,7 @@ fn eth_listing_and_rotation_have_explicit_scope() {
     });
     let line = record.to_string();
     assert_eq!(Record::parse_line(&line).unwrap().to_line().unwrap(), line);
-    assert!(Record::parse_line(&line.replace("100000000000000", "100000000000001")).is_err());
+    Record::parse_line(&line.replace("100000000000000", "100000000000001")).unwrap_err();
 
     record["kind"] = "rotation".into();
     record["account"] = "00000000000000000000000000000001".into();
@@ -92,18 +92,18 @@ fn spot_upgrade_follows_the_exact_format_2_parent_without_a_settlement_house() {
     assert_eq!(new_chain.format(), RecordFormat::Three);
     assert_eq!(upgrade.prev, parent.hash);
     assert_eq!(upgrade.position.generation(), generation);
-    assert!(
-        old_chain
-            .upgrade_spot(parent.position.generation(), time)
-            .is_err()
-    );
-    assert!(new_chain.upgrade_spot(Generation::new(78), time).is_err());
+    old_chain
+        .upgrade_spot(parent.position.generation(), time)
+        .unwrap_err();
+    new_chain
+        .upgrade_spot(Generation::new(78), time)
+        .unwrap_err();
 
     let line = upgrade.to_line().unwrap();
     assert!(line.contains(r#""purpose":"spot_markets""#));
     assert!(!line.contains("settlement_house"));
     assert_eq!(Record::parse_line(&line).unwrap(), upgrade);
-    assert!(Record::parse_line(&line.replace("spot_markets", "options")).is_err());
+    Record::parse_line(&line.replace("spot_markets", "options")).unwrap_err();
 
     let before = Segment::cut(&old).unwrap();
     let after = Segment::cut(std::slice::from_ref(&upgrade)).unwrap();
