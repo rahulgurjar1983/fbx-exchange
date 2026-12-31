@@ -87,7 +87,9 @@ if [ "$status" = 0 ] || ! printf '%s' "$out" | grep -q '^PLAN record-format' || 
 fi
 
 g checkout -q -B added "$base"
-sed -i 's/^pub const RULE_VERSION_2: u32 = 2;$/&\npub const RULE_VERSION_3: u32 = 3;/' "$repo/crates/fbx-journal/src/record.rs"
+n=3
+while grep -rqE "RULE_VERSION_$n\\b" "$repo/crates"; do n=$((n + 1)); done
+sed -i "s/^pub const RULE_VERSION_2: u32 = 2;\$/&\npub const RULE_VERSION_$n: u32 = $n;/" "$repo/crates/fbx-journal/src/record.rs"
 g add -A
 g commit -q -m added
 added="$(g rev-parse HEAD)"
@@ -98,7 +100,7 @@ out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "
 status=$?
 set -e
 cases=$((cases + 1))
-if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE record-format-added: .*RULE_VERSION_3' "$summary")" != 1 ]; then
+if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c "^NOTE record-format-added: .*RULE_VERSION_$n\\b" "$summary")" != 1 ]; then
   echo "FAIL: an added rule version line should exit 0 with AUTO stack and one record-format-added NOTE in the step summary: exit $status out=$out summary=$(cat "$summary")" >&2
   fails=$((fails + 1))
 fi
