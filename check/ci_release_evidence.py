@@ -19,7 +19,13 @@ FOLLOWERS = {"docs", "page"}
 PAGE_JOBS = ("page-main", "page-funds")
 WALK_JOBS = ("page-walk",)
 PAGE_FILES = {f"deploy/front/site/{f}" for f in ("index.html", "app.js", "app.css", "icon.svg", "logo.svg", "logo-dark.svg", "logo-mono.svg", "vendor/qrcode.js")}
-PAGE_INERT = re.compile(r"README\.md|specs/[A-Za-z0-9._-]+\.md|check/page_e2e/[a-z0-9_]+\.py")
+EXCHANGE_INPUTS = ("Dockerfile", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates", "check/production_binary.sh", "deploy/fbx-chronyc", "deploy/snapshot")
+FRONT_INPUTS = ("deploy/front", "deploy/snapshot")
+INERT_DIRS = (".github", "docs", "specs", "check")
+INERT_SHIPPED = {"check/fbx_request.py", "check/production_binary.sh"}
+INERT_OPERATOR = {f"deploy/aws/{n}" for n in (
+    "auto-deploy.sh", "page-release.sh", "pilot-rollout.sh", "release-runner.sh", "pilot-ops.sh", "pilot-feedback-watch.sh",
+    "pilot-host-state.sh", "pilot-iam-check.sh", "github-aws-login.sh", "pilot-plan-class.py")}
 JOB_ROOT = {"crates", "Cargo.lock", "Cargo.toml", "Dockerfile", ".dockerignore", "rust-toolchain.toml"}
 JOB_DEPLOY_SKIP = {"aws", "pilot", "pilot-cert", "staging", "recovery"}
 JOB_CHECK = ("page_", "front_fingerprint", "openapi_check", "try_page", "kratos_flows", "fbx_request", "ci_slot", "ci_tools", "ci_cleanup")
@@ -575,8 +581,22 @@ def job_inputs(sha):
     return found
 
 
+def inert(name):
+    if name in INERT_SHIPPED:
+        return False
+    return name == "README.md" or under(name, INERT_DIRS) or name in INERT_OPERATOR
+
+
 def page_only(name):
-    return name in PAGE_FILES or bool(PAGE_INERT.fullmatch(name))
+    return name in PAGE_FILES or inert(name)
+
+
+def blocks_page(running, name):
+    if running == "stack":
+        return not page_only(name)
+    if running == "exchange":
+        return under(name, EXCHANGE_INPUTS)
+    return under(name, FRONT_INPUTS) and name not in PAGE_FILES
 
 
 def page_runs(target):
@@ -603,10 +623,10 @@ def page_verdict(target, running):
         names, cap = ([], None) if sha == target else changed(sha, target)
         if names is None:
             return "full", [cap]
-        above = sorted(n for n in names if not page_only(n))
+        above = sorted(n for n in names if blocks_page(name, n))
         if above:
-            return "full", [f"since {sha}, which the pilot's {name} runs, {len(above)} changed path(s) are not files a page release may change: {', '.join(above[:20])}"]
-        why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), all files a page release may change")
+            return "full", [f"since {sha}, which the pilot's {name} runs, {len(above)} changed path(s) are {'not files a page release may change' if name == 'stack' else 'inputs of its image that a page release does not change'}: {', '.join(above[:20])}"]
+        why.append(f"since {sha}, which the pilot's {name} runs, {len(names)} changed path(s), none that a page release may not change")
     want = job_inputs(target)
     for run in page_runs(target):
         event = run.get("event")
@@ -647,7 +667,8 @@ def main():
         sys.exit(0)
     if len(args) == 4 and args[0] == "page" and all(SHA.fullmatch(a) for a in args[1:]):
         try:
-            said, why = page_verdict(args[1], [("exchange", args[2]), ("page", args[3])])
+            stack = os.environ.get("FBX_PILOT_RELEASE", "")
+            said, why = page_verdict(args[1], [("exchange", args[2]), ("page", args[3]), ("stack", stack if SHA.fullmatch(stack) else args[2])])
         except (ApiError, GitError, ci_classes.TableError, KeyError, TypeError, AttributeError) as e:
             print(f"FAIL: the page evidence could not be read: {e}", file=sys.stderr)
             sys.exit(2)
