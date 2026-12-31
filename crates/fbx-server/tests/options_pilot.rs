@@ -1187,3 +1187,74 @@ async fn a_spot_batch_sealed_in_a_format_3_generation_names_rule_version_3_and_c
     );
     drop(writer);
 }
+
+#[tokio::test]
+async fn a_format_3_generation_with_no_series_appends_no_option_records_at_a_restart() {
+    let fixture = Fixture::new().await;
+    let start = stamp("2027-01-07T06:58:00.000000Z");
+    let terms = terms();
+    let mut writer = Writer::start_format_2(
+        fixture.lease().await,
+        fixture.bucket.clone(),
+        START,
+        start,
+        0,
+        terms.clone(),
+    )
+    .await
+    .expect("format two");
+    assert_eq!(
+        writer
+            .handle(Request::OpenAccount(HOUSE), start, None)
+            .await
+            .expect("open the settlement account")
+            .answer
+            .reply,
+        Reply::Done
+    );
+    writer
+        .snapshot(start)
+        .await
+        .expect("format-2 parent snapshot");
+    writer.release().await.expect("release legacy writer");
+    let mut db = fixture.lease().await;
+    let head = db.tail().await.expect("head lookup").expect("format two");
+    let parent = Chain::resume(head, RecordFormat::Two, None);
+    let (_, upgrade) = parent
+        .upgrade_options(PILOT, start, &terms, HOUSE)
+        .expect("make the upgrade");
+    db.append(&[upgrade]).await.expect("append the upgrade");
+    db.release().await.expect("release fixture lease");
+    let mut writer = Writer::start(
+        fixture.lease().await,
+        fixture.bucket.clone(),
+        PILOT,
+        start,
+        0,
+    )
+    .await
+    .expect("start the format-3 generation");
+    let option_records = || async {
+        fixture
+            .records()
+            .await
+            .iter()
+            .filter(|row| matches!(row.body, Body::Option(_)))
+            .count()
+    };
+    assert_eq!(
+        option_records().await,
+        0,
+        "the switch writes no option record"
+    );
+    for minutes in [10, 70, 24 * 60] {
+        let later = UtcMicros::new(start.get().saturating_add(minutes * 60 * 1_000_000));
+        writer = fixture.restart(writer, later).await;
+        assert_eq!(
+            option_records().await,
+            0,
+            "a start {minutes} minutes after the switch appends no option record while no series is listed"
+        );
+    }
+    drop(writer);
+}

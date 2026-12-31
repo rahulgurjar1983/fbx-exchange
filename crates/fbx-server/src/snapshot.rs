@@ -926,4 +926,133 @@ mod tests {
                 .contains("position")
         );
     }
+    const SIX: &str = include_str!("../../../check/snapshot_encoding_6.json");
+    const FOUR: &str = include_str!("../../../check/snapshot_encoding_4.hex");
+
+    fn six_cases() -> Vec<(String, Vec<u8>, String)> {
+        let doc: serde_json::Value = serde_json::from_str(SIX).expect("the vectors parse");
+        doc["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .map(|case| {
+                (
+                    case["name"].as_str().expect("name").to_owned(),
+                    bytes_of_hex(case["hex"].as_str().expect("hex")),
+                    case["sha256"].as_str().expect("sha256").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn spot_book() -> (Checkpoint, Book) {
+        let state = encoding4::decode(&bytes_of_hex(FOUR)).expect("the oracle's bytes");
+        encoding4::parts(&state).expect("the parts")
+    }
+
+    fn house() -> fbx_core::AccountId {
+        fbx_core::AccountId::new(u128::from_be_bytes([0xa1; 16]))
+    }
+
+    #[test]
+    fn encoding_6_of_a_generation_with_only_btc_and_no_option_state_has_neither_member() {
+        let (name, bytes, sha) = six_cases().remove(0);
+        let (head, book) = spot_book();
+        assert!(book.options.is_none());
+        let encoded = encode_6(head, &book).expect(&name);
+        assert_eq!(encoded, bytes);
+        assert_eq!(hex(&digest(&encoded)), sha);
+        let text = String::from_utf8(encoded).expect("JSON");
+        assert!(
+            !text.contains("options") && !text.contains("books"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn encoding_6_holds_a_listed_eth_book_by_its_typed_id() {
+        let (name, bytes, sha) = six_cases().remove(1);
+        let (head, mut book) = spot_book();
+        assert!(book.engine.enable_eth_spot());
+        let encoded = encode_6(head, &book).expect(&name);
+        assert_eq!(encoded, bytes);
+        assert_eq!(hex(&digest(&encoded)), sha);
+        assert!(
+            String::from_utf8(encoded)
+                .expect("JSON")
+                .contains(r#""books":{"ETH-USDT":""#)
+        );
+    }
+
+    #[test]
+    fn restoring_each_pinned_encoding_6_and_encoding_it_again_gives_the_same_bytes() {
+        let cases = six_cases();
+        assert_eq!(cases.len(), 3);
+        for (name, bytes, sha) in cases {
+            assert_eq!(hex(&digest(&bytes)), sha, "{name}");
+            let decoded = decode_6(&bytes).unwrap_or_else(|why| panic!("{name}: {why}"));
+            let (head, mut book) = encoding4::parts(&decoded.state).expect("the parts");
+            restore_books(&mut book.engine, &decoded.books)
+                .unwrap_or_else(|why| panic!("{name}: {why}"));
+            assert_eq!(encode_6(head, &book).expect(&name), bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn option_state_that_differs_from_the_opening_state_is_written_and_read_back() {
+        let (head, mut book) = spot_book();
+        let upgraded = fbx_journal::UtcMicros::new(1_793_836_800_000_000);
+        book.options = Some(Options::new(house(), upgraded));
+        let opening = encode_6(head, &book).expect("an opening state");
+        assert_eq!(
+            opening,
+            six_cases().remove(0).1,
+            "the opening state has one byte form"
+        );
+        let mut funded = Options::new(house(), upgraded);
+        funded.mark_funded(house());
+        book.options = Some(funded.clone());
+        let bytes = encode_6(head, &book).expect("a funded house");
+        assert_ne!(bytes, opening);
+        assert!(
+            String::from_utf8(bytes.clone())
+                .expect("JSON")
+                .contains(r#""options":{"#)
+        );
+        let decoded = decode_6(&bytes).expect("reads back");
+        assert_eq!(decoded.options, Some(funded));
+        assert!(decoded.books.is_empty());
+    }
+
+    #[test]
+    fn encoding_6_refuses_a_second_byte_form_or_an_unlisted_book() {
+        let (_, bytes, _) = six_cases().remove(1);
+        let text = String::from_utf8(bytes.clone()).expect("JSON");
+        let upgraded = fbx_journal::UtcMicros::new(1_793_836_800_000_000);
+        let opening = serde_json::to_string(&Options::new(house(), upgraded)).expect("JSON");
+        let with_opening = text.replacen(
+            r#""format":6"#,
+            &format!(r#""format":6,"options":{opening}"#),
+            1,
+        );
+        decode_6(with_opening.as_bytes())
+            .expect_err("an options member equal to the opening state");
+        decode_6(text.replace("ETH-USDT", "SOL-USDT").as_bytes())
+            .expect_err("a book that is not listed");
+        decode_6(text.replacen(",\"spot_format\":4", "", 1).as_bytes())
+            .expect_err("a missing member");
+        let mut loose = bytes;
+        loose.insert(0, b' ');
+        decode_6(&loose).expect_err("bytes that are not the canonical form");
+        let decoded = decode_6(text.as_bytes()).expect("the pinned bytes");
+        let (_, mut book) = spot_book();
+        let mut tampered = decoded.books.clone();
+        tampered.get_mut("ETH-USDT").expect("ETH").pop();
+        restore_books(&mut book.engine, &tampered).expect_err("state bytes that are cut short");
+        assert!(
+            book.engine
+                .market(fbx_core::engine::SpotMarket::EthUsdt)
+                .is_none()
+        );
+    }
 }

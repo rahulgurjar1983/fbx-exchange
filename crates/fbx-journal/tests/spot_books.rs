@@ -75,46 +75,35 @@ fn eth_listing_and_rotation_have_explicit_scope() {
 }
 
 #[test]
-fn spot_upgrade_follows_the_exact_format_2_parent_without_a_settlement_house() {
-    use fbx_journal::{Chain, Checkpoint, Generation, RecordFormat, Segment, Stop, walk};
+fn eth_is_listed_inside_the_one_format_3_generation_the_options_upgrade_starts() {
+    use fbx_journal::{Body, Checkpoint, Segment, Stop, walk};
 
-    let fixture: Value = serde_json::from_str(include_str!("record_lines_format3.json")).unwrap();
-    let old: Vec<_> = fixture["lines"].as_array().unwrap()[..2]
+    let shape: Value =
+        serde_json::from_str(include_str!("record_lines_format3_shape.json")).unwrap();
+    let records: Vec<Record> = shape["lines"]
+        .as_array()
+        .unwrap()
         .iter()
         .map(|row| Record::parse_line(row["line"].as_str().unwrap()).unwrap())
         .collect();
-    let parent = Checkpoint::new(old[1].position, old[1].hash().unwrap());
-    let old_chain = Chain::resume(parent, RecordFormat::Two, None);
-    let time = old[1].time;
-    let generation = Generation::new(77);
-    let (new_chain, upgrade) = old_chain.upgrade_spot(generation, time).unwrap();
-    assert_eq!(old_chain.head(), parent);
-    assert_eq!(new_chain.format(), RecordFormat::Three);
-    assert_eq!(upgrade.prev, parent.hash);
-    assert_eq!(upgrade.position.generation(), generation);
-    old_chain
-        .upgrade_spot(parent.position.generation(), time)
-        .unwrap_err();
-    new_chain
-        .upgrade_spot(Generation::new(78), time)
-        .unwrap_err();
+    assert_eq!(records.len(), 4);
+    assert!(matches!(records[2].body, Body::OptionsUpgrade { .. }));
+    assert_eq!(records[3].book_id().unwrap().to_string(), "ETH-USDT");
+    assert_eq!(
+        records[2].position.generation(),
+        records[3].position.generation()
+    );
 
-    let line = upgrade.to_line().unwrap();
-    assert!(line.contains(r#""purpose":"spot_markets""#));
-    assert!(!line.contains("settlement_house"));
-    assert_eq!(Record::parse_line(&line).unwrap(), upgrade);
-    Record::parse_line(&line.replace("spot_markets", "options")).unwrap_err();
-
-    let before = Segment::cut(&old).unwrap();
-    let after = Segment::cut(std::slice::from_ref(&upgrade)).unwrap();
+    let before = Segment::cut(&records[..2]).unwrap();
+    let after = Segment::cut(&records[2..]).unwrap();
     let segments = [before, after].map(|s| (s.key(), s.bytes().to_vec()));
     let walked = walk(
         &segments.into(),
-        Checkpoint::before_launch(parent.position.generation()),
+        Checkpoint::before_launch(records[0].position.generation()),
         None,
     );
     assert_eq!(walked.stop, Stop::End);
-    assert_eq!(walked.records, [old, vec![upgrade]].concat());
+    assert_eq!(walked.records, records);
 }
 
 #[test]

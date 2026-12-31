@@ -302,6 +302,7 @@ jobs:
             'python3 check/fuzz_unfilled.py' \
             'python3 check/seal_commitment.py' \
             'python3 check/journal_lines.py' \
+            'python3 check/journal_lines_format3_selftest.py' \
             'python3 check/snapshot_encoding_3_selftest.py' \
             'python3 check/snapshot_encoding_4_selftest.py' \
             'python3 check/snapshot_encoding_5_selftest.py' \

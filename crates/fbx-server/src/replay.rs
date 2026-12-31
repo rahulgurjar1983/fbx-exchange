@@ -1663,4 +1663,91 @@ mod tests {
             .await
             .expect("the empty batch replays");
     }
+
+    const HOUSE: AccountId = AccountId::new(3);
+
+    fn format_3_prefix() -> (Vec<Record>, Chain, UtcMicros) {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let terms = Custody::new(
+            Vec::new(),
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("rail-free terms")
+        .with_faucet_assets(vec![fbx_journal::Asset::Btc, fbx_journal::Asset::Usdt])
+        .expect("faucet");
+        let (mut chain, launch) = Chain::launch_format_2(
+            Generation::new(1),
+            time,
+            fbx_journal::RULE_VERSION_2,
+            terms.clone(),
+        )
+        .expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let opened = chain
+            .append(time, Some(HOUSE), Body::AccountOpened)
+            .expect("the settlement account");
+        let (chain, upgrade) = chain
+            .upgrade_options(Generation::new(2), time, &terms, HOUSE)
+            .expect("the one start record");
+        (vec![launch, listed, opened, upgrade], chain, time)
+    }
+
+    fn eth_listing() -> Body {
+        Body::EthSpot(
+            fbx_journal::EthSpotRecord::new(Body::BookListed, None).expect("the ETH listing"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_eth_listing_replays_inside_the_format_3_generation_and_lists_the_book() {
+        let (mut records, mut chain, time) = format_3_prefix();
+        let (_, book) = replay(&records, &mut Free).await.expect("no book listed");
+        assert!(
+            book.engine
+                .market(fbx_core::engine::SpotMarket::EthUsdt)
+                .is_none()
+        );
+        records.push(chain.append(time, None, eth_listing()).expect("listing"));
+        let (_, book) = replay(&records, &mut Free)
+            .await
+            .expect("the listing replays");
+        assert!(
+            book.engine
+                .market(fbx_core::engine::SpotMarket::EthUsdt)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_eth_listing_is_refused_on_replay() {
+        let (mut records, mut chain, time) = format_3_prefix();
+        for _ in 0..2 {
+            records.push(chain.append(time, None, eth_listing()).expect("listing"));
+        }
+        let err = replay(&records, &mut Free)
+            .await
+            .expect_err("a book listed twice");
+        assert!(err.is_replay(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_eth_record_before_its_listing_is_refused_on_replay() {
+        let (mut records, mut chain, time) = format_3_prefix();
+        let seal = Body::Seal {
+            scheduled: time,
+            rule_version: fbx_journal::RULE_VERSION_2,
+            reference: None,
+            commitment: fbx_journal::Commitment::from_bytes([7; 32]),
+        };
+        let eth = fbx_journal::EthSpotRecord::new(seal, None).expect("an ETH seal");
+        records.push(chain.append(time, None, Body::EthSpot(eth)).expect("seal"));
+        let err = replay(&records, &mut Free)
+            .await
+            .expect_err("a record of a book not yet listed");
+        assert!(err.is_replay(), "{err}");
+        assert!(err.to_string().contains("listing"), "{err}");
+    }
 }
