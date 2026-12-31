@@ -3748,6 +3748,9 @@ def design_trading(run, page, problems):
     passed(f"V2 targets_are_at_least_44px: every visible button, field, select and link on Sign in, Sign up, each Trading view (Trade with an open order's Cancel, Funds, History, Account, and Orders on a phone) and Change password is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
 
 
+FRONT_TITLE = "FbatchEx: test-money BTC/USDT exchange for bots and AI agents"
+
+
 def wordmark(page, where):
     found = []
     mark = page.get_by_role("img", name=PRODUCT, exact=True)
@@ -3755,7 +3758,7 @@ def wordmark(page, where):
         found.append(f"{where}: {mark.count()} images named {PRODUCT}, or none visible")
     else:
         expect(mark).to_have_accessible_name(PRODUCT)
-    if page.title() != PRODUCT:
+    if page.title() != FRONT_TITLE:
         found.append(f"{where}: the title is {page.title()!r}")
     if "FBX" in page.evaluate("document.body.innerText"):
         found.append(f"{where}: visible text says FBX")
@@ -3810,7 +3813,7 @@ def logo_checks(page, signed_out):
     passed("L3 wordmark_accessible_name_is_FbatchEx: Sign in and Sign up in light and dark, and Trading, show one image named FbatchEx")
     if texts:
         fail(f"L4 page_shows_FbatchEx_never_FBX: {texts}")
-    passed("L4 page_shows_FbatchEx_never_FBX: the title is FbatchEx and no visible text says FBX on Sign in, Sign up or Trading")
+    passed("L4 page_shows_FbatchEx_never_FBX: the title is FbatchEx: test-money BTC/USDT exchange for bots and AI agents and no visible text says FBX on Sign in, Sign up or Trading")
     if icons:
         fail(f"L5 favicon_is_served_same_origin: {icons}")
     passed(f"L5 favicon_is_served_same_origin: every icon link answers 200 as SVG from the page's origin and, drawn at {', '.join(map(str, ICON_PX))} px, shows the tile, stem and both bar colours")

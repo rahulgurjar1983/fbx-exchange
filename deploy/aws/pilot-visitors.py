@@ -26,6 +26,27 @@ PAGES = {
     **{path: base for base in ("/docs/", "/docs/quickstart/", "/leaderboard/", "/market/", "/terms/")
        for path in (base, base + "index.html")},
 }
+MACHINE = {
+    "/llms.txt": "/llms.txt", "/llms-full.txt": "/llms-full.txt", "/agents/": "/agents/",
+    "/agents/index.html": "/agents/", "/openapi.json": "/openapi.json", "/api-index.json": "/api-index.json",
+    "/robots.txt": "/robots.txt", "/sitemap.xml": "/sitemap.xml", "/.well-known/api-catalog": "/.well-known/api-catalog",
+}
+FAMILIES = (
+    ("GPTBot", re.compile(r"gptbot|oai-searchbot|chatgpt-user", re.I)),
+    ("ClaudeBot", re.compile(r"claudebot|claude-web|claude-user|anthropic-ai", re.I)),
+    ("PerplexityBot", re.compile(r"perplexity", re.I)),
+    ("CCBot", re.compile(r"ccbot", re.I)),
+    ("Google-Extended", re.compile(r"google-extended", re.I)),
+    ("Googlebot", re.compile(r"googlebot", re.I)),
+    ("Bingbot", re.compile(r"bingbot", re.I)),
+    ("MCP client", re.compile(r"\bmcp\b|mcp-|modelcontextprotocol", re.I)),
+    ("python-requests", re.compile(r"python-requests", re.I)),
+    ("python-other", re.compile(r"python|aiohttp|httpx|urllib", re.I)),
+    ("curl", re.compile(r"\bcurl/", re.I)),
+    ("script-other", re.compile(r"wget|go-http-client|node|axios|okhttp|java/|libwww|postman", re.I)),
+)
+OURS = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "::1/128"))
 BOT = re.compile(r"bot\b|crawl|spider|slurp|facebookexternalhit|headlesschrome|uptimerobot", re.I)
 WORD = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}")
@@ -43,6 +64,19 @@ JOURNAL_STAGES = dict(zip(("account_opened", "faucet_credit", "order_accepted", 
 DIMENSIONS = ("page", "client", "distinct", "referrer", "utm_source", "ref", "events", "funnel", "stops", "coverage")
 ACCESS = Path("/opt/fbx/caddy/config/front-access.log")
 DATABASE = ACCESS.with_name("visitors.sqlite")
+
+
+def agent_family(agent):
+    for name, pattern in FAMILIES:
+        if pattern.search(agent):
+            return name
+    if not agent.strip():
+        return "none"
+    return "known-bot" if BOT.search(agent) else "browser" if agent.startswith("Mozilla/") else "other"
+
+
+def is_ours(address):
+    return any(address.version == net.version and address in net for net in OURS)
 
 
 def utc_day(epoch):
@@ -128,9 +162,17 @@ class Counts:
         except ValueError:
             return
         page = PAGES.get(url.path)
-        if page is None:
+        machine = MACHINE.get(url.path)
+        if page is None and machine is None:
             return
         self.tick(now)
+        if machine is not None:
+            with self.db:
+                if is_ours(address):
+                    self.add(self.hour, "machine-ours", machine)
+                else:
+                    self.add(self.hour, "machine", f"{machine} {agent_family(agent)}")
+            return
         client = "known-bot" if BOT.search(agent) else "browser"
         token = hashlib.blake2b(bytes([address.version]) + address.packed + agent.encode(),
                                 key=self.salt, digest_size=16).digest()
@@ -222,6 +264,23 @@ def front_fives(path, start, end):
                for row in access_rows(path, start, end))
 
 
+def machine_rows(database, start, end):
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        found = Counter()
+        for hour, dimension, label, n in db.execute(
+                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0 AND dimension LIKE 'machine%'",
+                (start, end)):
+            if dimension == "machine-ours":
+                found[(utc_day(hour), label, "(ours)")] += n
+            else:
+                path, family = label.split(" ", 1)
+                found[(utc_day(hour), path, family)] += n
+    finally:
+        db.close()
+    return sorted((*key, n) for key, n in found.items())
+
+
 def rows(work, name):
     return (line.split("|") for line in (work / name).read_text().splitlines() if line)
 
@@ -253,7 +312,7 @@ def report(database, access, work, start, end):
     db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         for hour, dimension, label, n in db.execute(
-                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0",
+                "SELECT hour, dimension, label, n FROM counts WHERE hour >= ? AND hour < ? AND n > 0 AND dimension NOT LIKE 'machine%'",
                 (start, end)):
             days[utc_day(hour)][dimension][label] += n
     finally:
@@ -325,6 +384,10 @@ def main():
     run.add_argument("--day")
     run.add_argument("--database", type=Path, default=DATABASE)
     run.add_argument("--access", type=Path, default=ACCESS)
+    files = commands.add_parser("machine")
+    files.add_argument("start", type=int)
+    files.add_argument("end", type=int)
+    files.add_argument("--database", type=Path, default=DATABASE)
     fives = commands.add_parser("front-fives")
     fives.add_argument("hours", type=int)
     fives.add_argument("--access", type=Path, default=ACCESS)
@@ -339,6 +402,9 @@ def main():
         elif args.command == "front-fives":
             now = int(time.time())
             print(front_fives(args.access, now - args.hours * HOUR, now + 1))
+        elif args.command == "machine":
+            for day, path, family, n in machine_rows(args.database, args.start, args.end):
+                print(f"{day}|{path}|{family}|{n}")
         elif args.command == "keep-day":
             keep_day(args.record, args.day, sys.stdin.readline())
         else:

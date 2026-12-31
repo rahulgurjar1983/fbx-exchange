@@ -3,6 +3,11 @@
   "info": {
     "title": "FbatchEx pilot API",
     "version": "1",
+    "termsOfService": "https://pilot.fbatchex.com/terms/",
+    "contact": {
+      "name": "FbatchEx pilot",
+      "url": "https://github.com/rahulgurjar1983/fbx-exchange/issues"
+    },
     "license": {
       "name": "Apache License 2.0",
       "identifier": "Apache-2.0"

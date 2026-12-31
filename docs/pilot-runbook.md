@@ -908,6 +908,42 @@ CA path is blocked, and PostgreSQL will fill its disk.
 5. Confirm: `aws cloudwatch describe-alarms --region us-east-1 --alarm-names fbx-pilot-database-backup-disk-exhaustion --query 'MetricAlarms[0].StateValue'`
    is `OK`, and `WalAgeSeconds` is reported again.
 
+### Archived host backups
+
+Each release leaves a backup in `/var/backups/fbx-<rollout id>` on the pilot host. At the end of a
+release (U10, after the smoke passed) the rollout moves backups whose newest file is
+older than two days (`backup_archive_after_days` in `pilot-rollout.sh`) and which are not among the
+newest ten (`backup_keep_newest`), at most three a release, or six while the local backups total more
+than 15 GB (`backup_backlog_gb`), to the database backup
+bucket under `host-backups/`, oldest first: `<name>.tar.gz` and `<name>.manifest.json` (name,
+compression, bytes, sha256, files, uploaded_at, rollout). The local directory goes only after the object was
+downloaded again and its SHA-256 and byte count matched. The backup of the release just made and the
+one it replaced stay whatever their age. Any failure leaves the directory in place and says why in the
+rollout log; a role without permission skips with `no permission`. It calls AWS as the pilot's other host scripts do: `docker run` of the pinned
+`public.ecr.aws/aws-cli/aws-cli` image with the instance role, and packs with `tar` and `gzip`.
+
+List both places: `pilot-ops.sh backup-list`. Fetch one back to the host and check it (set `name`,
+`bucket` and `region` from `backup-list` and `/opt/fbx/host.env`; the commands refuse a file whose
+checksum differs from the manifest, and a directory that already exists):
+
+```bash restore-archived-backup
+dest="${dest:-/var/backups}"
+cli="${FBX_AWS_CLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.22.0}"
+tmp="$(mktemp -d)"
+docker run --rm "$cli" s3 cp "s3://$bucket/host-backups/$name.manifest.json" - --region "$region" > "$tmp/manifest.json"
+docker run --rm "$cli" s3 cp "s3://$bucket/host-backups/$name.tar.gz" - --region "$region" > "$tmp/archive.tar.gz"
+want="$(sed -nE 's/.*"sha256":"([0-9a-f]{64})".*/\1/p' "$tmp/manifest.json")"
+got="$(sha256sum "$tmp/archive.tar.gz" | cut -c1-64)"
+[ -n "$want" ] && [ "$want" = "$got" ] || { echo "checksum differs: manifest $want, file $got" >&2; rm -rf "$tmp"; exit 1; }
+echo "checksum verified: $got"
+[ ! -e "$dest/$name" ] || { echo "$dest/$name exists already" >&2; rm -rf "$tmp"; exit 1; }
+gzip -dc "$tmp/archive.tar.gz" | tar -C "$dest" -xf -
+rm -rf "$tmp"
+```
+
+The archive needs room for one download in the temporary directory. `pilot-ops.sh health` prints the
+backups' total size, count and oldest and newest dates.
+
 ### Growing the exchange root disk
 
 The exchange host's root disk is `volume_size` in `aws_instance.exchange` (40 GB since issue #524).
@@ -1644,6 +1680,7 @@ the script sends itself over SSH. It prints account ids, never an address.
 | `deploy/aws/pilot-ops.sh resume-sign-up` | opens sign-up again and puts back the day's count |
 | `deploy/aws/pilot-ops.sh health` | one screen: writer, clearing time, mail, 5xx (front, Kratos and exchange), disk, memory, load |
 | `deploy/aws/pilot-ops.sh funnel [hours]` | per UTC hour of sign-up and in total: started sign-up, verified the email code, enrolled the authenticator, opened an account, claimed test money, placed a first order, got a first fill; where people stop; median time between steps. Reads only; counts only, never an address or email |
+| `deploy/aws/pilot-ops.sh agents [hours]` | the guest funnel per UTC day of creation, split ours and outside: guest keys made through `POST /v1/guest` (API) and browser guests, placed an order, got a fill, active on 2+ days, upgraded; refused guest creations by day, route kind, status and code; machine-readable files (`/llms.txt`, `/llms-full.txt`, `/agents/`, `/openapi.json`, `/api-index.json`, `/robots.txt`, `/sitemap.xml`, `/.well-known/api-catalog`) fetched by outside clients per day, file and client family (GPTBot, ClaudeBot, PerplexityBot, CCBot, Google-Extended, python-requests, curl, MCP clients and others). Ours = an operator-marked account, an account upgraded with a release-smoke address, or one whose every network is private, loopback or listed in `/opt/fbx/ours-networks` (one CIDR a line); fetches from private or loopback addresses count as ours. What the host does not keep prints `not recorded`. Reads only; counts only, never an id, address, email or key |
 | `deploy/aws/pilot-ops.sh errors [hours]` | the refusal codes the API answered by status, code and route template (429 by limit, 5xx), the page errors stored by view, status and code, and the front log's 5xx count. Reads only; counts only |
 
 `hours` is 1 to 720 (default 24). The exchange logs one JSON line for every refused or failed
