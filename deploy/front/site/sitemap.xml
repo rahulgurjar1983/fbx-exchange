@@ -12,4 +12,11 @@
 <url><loc>https://pilot.fbatchex.com/openapi.json</loc></url>
 <url><loc>https://pilot.fbatchex.com/api-index.json</loc></url>
 <url><loc>https://pilot.fbatchex.com/terms/</loc></url>
+<url><loc>https://pilot.fbatchex.com/changelog/</loc></url>
+<url><loc>https://pilot.fbatchex.com/changelog.json</loc></url>
+<url><loc>https://pilot.fbatchex.com/changelog.atom</loc></url>
+<url><loc>https://pilot.fbatchex.com/status/</loc></url>
+<url><loc>https://pilot.fbatchex.com/agents.md</loc></url>
+<url><loc>https://pilot.fbatchex.com/docs.md</loc></url>
+<url><loc>https://pilot.fbatchex.com/docs/quickstart.md</loc></url>
 </urlset>

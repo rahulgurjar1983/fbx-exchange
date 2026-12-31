@@ -2,7 +2,7 @@
 
 mcp-name: io.github.rahulgurjar1983/fbatchex-mcp
 
-Run the FbatchEx pilot's market and account tools in an MCP host over stdio. All trading uses test money only.
+FbatchEx is a pilot BTC/USDT exchange for bots and AI agents, with test money only. This server runs its market and account tools in an MCP host over stdio. First step: call `create_guest` for a funded key. Source code licence: Apache-2.0.
 
 ## Start in one minute
 

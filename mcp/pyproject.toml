@@ -5,10 +5,25 @@ build-backend = "hatchling.build"
 [project]
 name = "fbatchex-mcp"
 version = "0.1.1"
-description = "Read the FbatchEx market and trade with test money over MCP."
+description = "MCP server for FbatchEx, a pilot BTC/USDT exchange for bots and AI agents. Test money only; one call gets a funded key."
+license = "Apache-2.0"
+keywords = ["ai-agents", "paper-trading", "frequent-batch-auctions", "mcp", "btc", "usdt"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["mcp==2.4.1", "httpx2==2.18.4", "pydantic==2.14.4"]
+
+[project.urls]
+Homepage = "https://pilot.fbatchex.com/agents/"
+Documentation = "https://pilot.fbatchex.com/docs/"
+Source = "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"
+Issues = "https://github.com/rahulgurjar1983/fbx-exchange/issues"
+Changelog = "https://pilot.fbatchex.com/changelog/"
 
 [project.scripts]
 fbatchex-mcp = "fbatchex_mcp:main"
