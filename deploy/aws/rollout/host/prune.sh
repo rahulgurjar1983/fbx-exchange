@@ -18,7 +18,10 @@ containers="$(docker ps -a -q 2>/dev/null)" || { echo "PRUNE warn the container 
 if [ -n "$containers" ]; then
   mapfile -t ids <<<"$containers"
   used="$(docker inspect -f '{{.Image}}' "${ids[@]}" 2>/dev/null)" || { echo "PRUNE warn the containers' images could not be read"; finish; }
-  for image in $used; do keep="$keep$(sed 's/^sha256://' <<<"$image" | cut -c1-12) "; done
+  for image in $used; do
+    image="${image#sha256:}"
+    keep="$keep${image:0:12} "
+  done
 fi
 refs=("$@")
 if [ -r "$envfile" ]; then

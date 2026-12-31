@@ -29,30 +29,29 @@ work="$(mktemp -d)"
 start="$(date +%s)"
 limit=$((start - days * 86400))
 
-ship() {
-  local name="$1" bucket="$2" region="$3" root="$4" work="$5"
-  rm -f "$work/a" "$work/b"
-  mkfifo "$work/a" "$work/b"
-  sha256sum < "$work/a" | cut -c1-64 > "$work/up.sha" &
-  wc -c < "$work/b" > "$work/up.bytes" &
-  tar -C "$root" -cf - "$name" | zstd -q -T1 | tee "$work/a" "$work/b" | aws s3 cp - "s3://$bucket/$prefix/$name.tar.zst" --region "$region" 2> "$work/aws.err"
-  local rc=$?
-  wait
-  return "$rc"
-}
-
-fetch() {
-  local name="$1" bucket="$2" region="$3" work="$4"
-  rm -f "$work/c"
-  mkfifo "$work/c"
-  wc -c < "$work/c" > "$work/down.bytes" &
-  aws s3 cp "s3://$bucket/$prefix/$name.tar.zst" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
-  local rc=$?
-  wait
-  return "$rc"
-}
-
-export -f ship fetch
+ship_script="$(cat <<'EOS'
+name="$1"; bucket="$2"; region="$3"; root="$4"; work="$5"
+rm -f "$work/a" "$work/b"
+mkfifo "$work/a" "$work/b"
+sha256sum < "$work/a" | cut -c1-64 > "$work/up.sha" &
+wc -c < "$work/b" > "$work/up.bytes" &
+tar -C "$root" -cf - "$name" | zstd -q -T1 | tee "$work/a" "$work/b" | aws s3 cp - "s3://$bucket/$prefix/$name.tar.zst" --region "$region" 2> "$work/aws.err"
+rc=$?
+wait
+exit "$rc"
+EOS
+)"
+fetch_script="$(cat <<'EOS'
+name="$1"; bucket="$2"; region="$3"; work="$4"
+rm -f "$work/c"
+mkfifo "$work/c"
+wc -c < "$work/c" > "$work/down.bytes" &
+aws s3 cp "s3://$bucket/$prefix/$name.tar.zst" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
+rc=$?
+wait
+exit "$rc"
+EOS
+)"
 export prefix
 
 rows="$(for d in "$root"/fbx-*; do
@@ -82,7 +81,7 @@ while read -r newest name; do
     break
   fi
   rc=0
-  timeout -k 5 "$left" bash -o pipefail -c 'ship "$@"' _ "$name" "$bucket" "$region" "$root" "$work" || rc=$?
+  timeout -k 5 "$left" bash -o pipefail -c "$ship_script" _ "$name" "$bucket" "$region" "$root" "$work" || rc=$?
   if [ "$rc" != 0 ]; then
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then echo "ARCHIVE fail $name: the time limit of $bound s ran out while packing; the directory stays"
     elif grep -qE "$permission" "$work/aws.err" 2>/dev/null; then echo "ARCHIVE skipped: no permission to put under $prefix/ ($(tail -n 1 "$work/aws.err"))"
@@ -97,7 +96,11 @@ while read -r newest name; do
   fi
   left=$((bound - ($(date +%s) - start)))
   rc=0
-  [ "$left" -gt 0 ] && { timeout -k 5 "$left" bash -o pipefail -c 'fetch "$@"' _ "$name" "$bucket" "$region" "$work" || rc=$?; } || rc=124
+  if [ "$left" -gt 0 ]; then
+    timeout -k 5 "$left" bash -o pipefail -c "$fetch_script" _ "$name" "$bucket" "$region" "$work" || rc=$?
+  else
+    rc=124
+  fi
   if [ "$rc" != 0 ]; then
     if grep -qE "$permission" "$work/aws.err" 2>/dev/null; then echo "ARCHIVE skipped: no permission to read back under $prefix/ ($(tail -n 1 "$work/aws.err"))"
     else echo "ARCHIVE fail $name: the read-back failed ($(tail -n 1 "$work/aws.err" 2>/dev/null)); the directory stays"; fi
