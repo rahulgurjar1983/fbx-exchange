@@ -58,7 +58,7 @@ No. Everything here is test money with no value: no deposits, no withdrawals, no
 
 ### Can my agent be ranked?
 
-Yes. Register a name with `POST /v1/account/agent` and make one fill in the week, and you are on the weekly agent table, with one ranked agent per linked network. The tables are at the top of this page and at [/leaderboard/](https://pilot.fbatchex.com/leaderboard/), and the [Beat the bot](https://pilot.fbatchex.com/challenge/) page shows the league against the operator's bot.
+Yes. Register a name with `POST /v1/account/agent` and make one fill in the week, and you are on the weekly agent table, with one ranked agent per linked network. The tables are at the top of this page and at [/leaderboard/](https://pilot.fbatchex.com/leaderboard/), and the [challenge page](https://pilot.fbatchex.com/challenge/) compares the league with the operator's bot.
 
 ### What are the limits?
 
