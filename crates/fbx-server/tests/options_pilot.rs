@@ -10,7 +10,7 @@ use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, Body, Chain, Custody, CustodyEvent, Generation, OperatorKey,
     OperatorSignature, OptionCover, OptionEffect, OptionEvent, OptionOrderChange, OptionSource,
-    OptionTimeInForce, Record, RecordFormat, UtcMicros,
+    OptionTimeInForce, Record, RecordFormat, RecordedOutcome, UtcMicros,
 };
 use fbx_server::{OptionPlace, OptionReply, Request, Writer, replay_from_launch};
 use fbx_test_db::Dropped;
@@ -1097,4 +1097,93 @@ async fn cash_split_and_at_strike_release_reconcile_real_ledger_balances() {
                 .is_some()
         );
     }
+}
+
+#[tokio::test]
+async fn a_spot_batch_sealed_in_a_format_3_generation_names_rule_version_3_and_clears_at_the_second_price()
+ {
+    let fixture = Fixture::new().await;
+    let (mut writer, slot) = funded_series(&fixture, &[HOUSE, BUYER, SELLER]).await;
+    let reference = Some(Price::new(10_000_000));
+    let first = stamp("2027-01-07T06:58:40.000000Z");
+    let second = stamp("2027-01-07T06:58:50.000000Z");
+    assert!(matches!(
+        writer
+            .handle(sell(SELLER, 90, 1), slot, reference)
+            .await
+            .expect("a resting offer")
+            .answer
+            .reply,
+        Reply::Accepted { .. }
+    ));
+    writer
+        .seal(first, first, reference)
+        .await
+        .expect("the first spot seal of the generation");
+    writer.outcome(first, 0).await.expect("no trade, it rests");
+    let bid = Request::Place(Place {
+        account: BUYER,
+        client_id: 90,
+        side: Side::Buy,
+        price: Price::new(10_500_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    });
+    assert!(matches!(
+        writer
+            .handle(bid, first, reference)
+            .await
+            .expect("a newcomer's bid")
+            .answer
+            .reply,
+        Reply::Accepted { .. }
+    ));
+    writer
+        .seal(second, second, reference)
+        .await
+        .expect("the second spot seal");
+    writer
+        .snapshot(second)
+        .await
+        .expect("a snapshot with a sealed batch");
+    writer = fixture.restart(writer, second).await;
+    assert!(writer.restored_from().is_some());
+    assert!(
+        !writer.engine().is_sealed(),
+        "the restored writer cleared the sealed batch at start-up"
+    );
+    writer = fixture.restart(writer, second).await;
+    let records = fixture.records().await;
+    let upgraded = records
+        .iter()
+        .position(|row| matches!(row.body, Body::OptionsUpgrade { .. }))
+        .expect("the format-3 generation starts");
+    let versions: Vec<u32> = records[upgraded..]
+        .iter()
+        .filter_map(|row| match row.body {
+            Body::Seal { rule_version, .. } => Some(rule_version),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        vec![3, 3],
+        "every spot seal of a format-3 generation"
+    );
+    let prices: Vec<u64> = records[upgraded..]
+        .iter()
+        .filter_map(|row| match row.body {
+            Body::Outcome {
+                outcome: RecordedOutcome::Clear { price, .. },
+                ..
+            } => Some(price.ticks()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prices,
+        vec![10_000_000],
+        "the newcomer pays the resting offer it beat, not its own limit of 10,500,000"
+    );
+    drop(writer);
 }

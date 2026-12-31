@@ -34,6 +34,8 @@ outside prices; the page says so.
   uses checked 128-bit integers and no floating point.
 - Per account: at most 200 open orders and 20 requests a second; over a limit, the API answers
   429 with a published error code.
+- Rule version 3 (approved 2026-12-31) is rule version 2 with rule 9's second-price step 2; it
+  applies to every batch sealed in a record-format-3 generation and to no other.
 - Rule version 2 (record format 2, section 9, approved 2026-11-12) reads the order limits from
   the journal: size, price range, order value and open orders per account, signed by both
   operators and changed from the next batch to open. Certification's are 1 BTC, 0.01 to
@@ -240,6 +242,48 @@ outside prices; the page says so.
           liquidity the rule exists to reward. If certification shows this being used to shift
           prices, the fix is a minimum share: step 2 applies only when resting fills are at
           least a set share of `V`. That is an open question.
+        - **This text is step 2 of rule versions 1 and 2.** Rule version 3 replaces it with the
+          second-price step 2 below (owner's decision, 2026-12-31: "Second price proposal
+          approved"). Old batches stay judged by this text for ever: it is not deleted, and no
+          batch cleared under it is ever priced again (see "How a batch's rule version is
+          decided").
+    2. **Rule version 3: resting orders fill, the aggressor pays the best competing offer it
+       beat.** Step 2 applies exactly when the text above applies: after allocating at each
+       largest-volume candidate, one candidate `c` is left with a total resting improvement above
+       0. If the resting orders that fill at `c` are on both sides, the price is `c`, as before.
+       If they are on one side only (the passive side), the other side is the aggressive side and
+       the price is set as follows.
+        - Aggressive buys, resting sells: the price is the larger of (a) the highest limit among
+          the sells that fill, and (b) the highest limit among the buys that fill less than their
+          size, except a buy whose own account is the only account with a filled buy lot. With
+          no such buy, the price is (a).
+        - Aggressive sells, resting buys: the price is the smaller of (a) the lowest limit among
+          the buys that fill, and (b) the lowest limit among the sells that fill less than their
+          size, except a sell whose own account is the only account with a filled sell lot. With
+          no such sell, the price is (a).
+        - The price is never worse for the aggressor than `c`. Volume, eligibility, priority
+          (rule 8), allocation (rule 10) and rotation (rule 11) are unchanged: at the new price
+          the same orders fill the same lots, and if re-allocation at the new price would fill
+          different lots the price stays `c`. One price still holds for the batch, and no order
+          trades worse than its limit. When no resting order fills, or the candidates stay tied,
+          steps 3 to 5 decide as before.
+        - **Open questions of the proposal (`specs/001zzm-second-price-proposal.md`), answered
+          as it recommended and shown to the owner with it:** adopt the second price; keep the
+          cap "never above the version-2 price"; count every resting buy that fails to fill as a
+          rival; exempt only a sole winning account's own part-filled orders; keep the version-2
+          price when resting orders fill on both sides; decide any maker rebate later as a fee
+          question, not in the price rule; accept the shill bid and the reverse cliff, with a
+          guard only if the leaderboard shows an account pair doing it.
+        - **Known trade-offs of rule version 3.** (1) Shill bid: a maker's second account can
+          place a losing bid that becomes "the best bid beaten" and lifts the price the
+          newcomer pays, never above the version-2 price. (2) Split accounts: a taker splitting
+          its order over two accounts makes the second account a rival and pays that rival's
+          limit instead of the quote; the rule cannot see account ownership. (3) Reverse cliff:
+          one resting lot can move a batch from 100 to 99 and now hurts the maker (a seller
+          resting one lot loses 1 on each of 50 lots). (4) Passing money between accounts still
+          works with three accounts and moves less per lot. (5) Resting makers earn less than
+          under version 2: the improvement now stays with the aggressor unless a rival bid
+          sets the price higher.
     3. Of the candidates still kept after step 2, keep the ones with the smallest `|D − S|`.
     4. If every one left has a buy surplus, take the highest. If every one has a sell surplus,
        take the lowest.
@@ -320,6 +364,31 @@ outside prices; the page says so.
     | G. Nothing resting, mixed surplus | Buys 5 @ 102, 5 @ 100; sells 5 @ 101, 5 @ 99 (all b2) | 101, 5 with reference 102 (100 with reference 98): Xetra fallback, range 100–101 | 5: the buy at 102 and the sell at 99 | depends on arrival order |
     | J. Resting on both sides | Resting buy 5 @ 99 and sell 5 @ 101 (b1); new buy 5 @ 101 and sell 5 @ 99 (b2) | 100, 5 with reference 100: no resting order fills at 99 or 101 (the new orders have price priority), so the Xetra fallback | the two new orders trade with each other at 100; the resting orders are not eligible at 100 | depends on arrival order |
 
+    **The same books under rule version 3** (second price, owner's decision 2026-12-31). The
+    table above is rules versions 1 and 2. Where the price differs, both prices are shown; every
+    volume and every fill is the same under both.
+
+    | Case | Version 1 and 2 `p*` | Version 3 `p*` | Why |
+    | --- | --- | --- | --- |
+    | A | 105 | 100 | the buyer pays the sell it beat |
+    | B (reference 102, 98 or 110) | 105 | 100 | same |
+    | C | 105 | 100 | same |
+    | D | 105 | 103 | the highest sell that fills |
+    | E | 105 | 100 | the highest sell that fills |
+    | H | 104 | 100 | both buys pay the sell; the 104 buy fills in full, so it is no rival |
+    | I | 95 | 100 | mirror: the seller gets the resting buy's limit |
+    | F, G, J | 100, 101 or 100, 100 | same | no resting order fills on one side only, or none fills |
+    | Owner's example: resting sell 1 @ 50,000; buys 1 @ 50,000 and 1 @ 50,500 | 50,500 | 50,000 | the winner pays the best bid it beat |
+    | Newcomer buy 1 @ 101 or @ 110 against a resting sell 10 @ 100.10 | 101 or 110 | 100.10 | the quote |
+    | Transfer: resting sell 10 @ 100, one account buys 10 @ 110 | 110 | 100 | the quote |
+    | Cliff: resting sell 1 @ 98, same account sells 49 @ 99, buy 50 @ 101 | 101 | 99 | the highest sell that fills |
+    | Three accounts each buy 10 @ 101 against a resting sell 10 @ 100.10 | 101 | 101 | each is the others' rival |
+    | One buy 10 @ 101 and one buy 10 @ 100.50, same sell | 101 | 100.50 | the loser's bid |
+    | Large taker: resting sell 5 @ 100, one account buys 10 @ 105 | 105 | 100 | its own part-filled order is not a rival |
+
+    `check/clearing_cases.py` holds both columns as permanent vectors, and
+    `check/second_price_compare.py` reproduces the full comparison.
+
     `python3 check/clearing_cases.py` recomputes every row, a limit-protection example and four
     published Xetra examples, plus Codex's attack (case K below the table). That is 20 books,
     plus eight rotation checks for exact ties and one two-batch carry-over check. For each one it asserts the price, the volume,
@@ -336,12 +405,23 @@ outside prices; the page says so.
     Case K (in the script): a resting sell 5 @ 101 and new orders buy 5 @ 101 and sell 5 @ 99
     clear at 99, and adding a resting buy 1 @ 99 that does not fill leaves the price at 99.
 
-    **What this means for each side.** When resting orders fill on one side, the batch price
+    **What this means for each side, under rule versions 1 and 2.** When resting orders fill on one side, the batch price
     is the marginal aggressive limit. A maker whose resting quote is hit gets the aggressor's
     price, not its own, so sniping a stale quote earns the sniper nothing. An aggressor pays its
     limit, or less if it is not the marginal order (case H). So retail traders should treat
     their limit as the price they will pay; the page says this plainly next to the order
     form. Everyone in the batch still gets one price.
+    **How a batch's rule version is decided (rule version 3).** The step-2 text a batch is
+    cleared under is fixed by the record format of the generation in which the batch is sealed,
+    read from the chain and nothing else: a batch sealed in a record-format-3 generation is rule
+    version 3 and is priced by the second-price step 2; a batch sealed in a format-1 or format-2
+    generation is rule version 1 or 2 and is priced by the text above, for ever. The `seal`
+    record names the version (record format 2, section 9, as amended), and it is part of the
+    seal's commitment. The live writer is the only place a spot price is computed: it clears a
+    sealed batch under that seal's version. Replay, restore and every reader take the recorded
+    price and fills as they are (spec 1 Records 4) and never compute a spot price again, so no
+    old batch can change price. No binary release time, flag or configuration chooses a rule: a
+    format-2 chain can never carry or accept a version-3 seal.
 13. **What is public.**
     - **Before the seal: no indicative price** (Rahul, 2026-11-04). No price, volume or order
       of the open batch is computed for publication or shown; the page shows the next seal

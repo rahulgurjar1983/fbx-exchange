@@ -2367,7 +2367,7 @@ fn snapshot(v: &Value, format: u32) -> Enc {
         ("position", &position),
         ("hash", &|h: &Value| hexbytes(h, 32, "hash")),
         ("rule_version", &|x: &Value| {
-            one_of(x, &[1, 2], "rule_version")
+            one_of(x, &[1, 2, 3], "rule_version")
         }),
         ("record_format", &|x: &Value| {
             fixed_int(x, 2, "record_format")
@@ -4824,7 +4824,7 @@ fn exchange_daily_consistent(state: &Value) -> Result<(), String> {
 fn markets_consistent(state: &Value) -> Result<(), String> {
     let now = get(state, "markets");
     let upcoming = get(state, "markets_next");
-    if number(get(state, "rule_version")) == 2 {
+    if number(get(state, "rule_version")) >= 2 {
         need(*now != Value::Null, || {
             "markets: a version-2 open batch has no market limits in force".to_owned()
         })?;
@@ -4845,11 +4845,30 @@ fn markets_consistent(state: &Value) -> Result<(), String> {
 /// Encodes a state, refusing one that breaks any rule of the schema, as the oracle does: the
 /// types first, then the book's, the custody state's, the limits' and the market limits' rules.
 pub(crate) fn encode_state(v: &Value) -> Enc {
+    refuse_rule_version_3(v)?;
     encode_state_as(v, FORMAT, &Unread)
+}
+
+/// [`encode_state`] for the spot state inside an encoding-6 object, whose open batch may be rule
+/// version 3 (record format 2, section 9, rule version 3).
+pub(crate) fn encode_state_in_options(v: &Value) -> Enc {
+    encode_state_as(v, FORMAT, &Unread)
+}
+
+/// [`encode_state_5`] for the spot state inside an encoding-6 object.
+pub(crate) fn encode_state_5_in_options(v: &Value) -> Enc {
+    encode_state_as(v, FORMAT_5, &Unread)
+}
+
+fn refuse_rule_version_3(v: &Value) -> Result<(), String> {
+    need(number(get(v, "rule_version")) != 3, || {
+        "rule_version: 3 is a record-format-3 batch's, found outside encoding 6".to_owned()
+    })
 }
 
 /// [`encode_state`] in encoding 5: the same rules, with `book.batches` projected to K.
 pub(crate) fn encode_state_5(v: &Value) -> Enc {
+    refuse_rule_version_3(v)?;
     encode_state_as(v, FORMAT_5, &Unread)
 }
 
@@ -4866,16 +4885,28 @@ fn encode_state_as<R: Reads>(v: &Value, format: u32, reads: &R) -> Enc {
 /// shapes, exactly the bytes [`encode_state`] makes of what they hold, and the state must pass
 /// every rule. The error names the first check failed, for the page.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value, String> {
-    decode_as(bytes, FORMAT)
+    decode_as(bytes, FORMAT, false)
+}
+
+/// [`decode`] for the spot state inside an encoding-6 object, whose open batch may be rule
+/// version 3 (record format 2, section 9, rule version 3). Read directly, encodings 4 and 5
+/// refuse it.
+pub(crate) fn decode_in_options(bytes: &[u8]) -> Result<Value, String> {
+    decode_as(bytes, FORMAT, true)
+}
+
+/// [`decode_5`] for the spot state inside an encoding-6 object.
+pub(crate) fn decode_5_in_options(bytes: &[u8]) -> Result<Value, String> {
+    decode_as(bytes, FORMAT_5, true)
 }
 
 /// [`decode`] in encoding 5: bytes holding a batch outside K are refused, since the projection
 /// they would name is not what they hold.
 pub(crate) fn decode_5(bytes: &[u8]) -> Result<Value, String> {
-    decode_as(bytes, FORMAT_5)
+    decode_as(bytes, FORMAT_5, false)
 }
 
-fn decode_as(bytes: &[u8], format: u32) -> Result<Value, String> {
+fn decode_as(bytes: &[u8], format: u32, in_options: bool) -> Result<Value, String> {
     let mut at = 0_usize;
     let v = read(bytes, &mut at, 0)?;
     need(at == bytes.len(), || {
@@ -4886,6 +4917,9 @@ fn decode_as(bytes: &[u8], format: u32) -> Result<Value, String> {
         format!("not encoding {format}'s canonical bytes for the state it holds")
     })?;
     encode_state_as(&v, format, &Unread)?;
+    need(in_options || number(get(&v, "rule_version")) != 3, || {
+        "rule_version: 3 is a record-format-3 batch's, found outside encoding 6".to_owned()
+    })?;
     Ok(v)
 }
 

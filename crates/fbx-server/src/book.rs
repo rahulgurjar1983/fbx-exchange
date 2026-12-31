@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use fbx_core::engine::{
     Answer, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest, Reject, Reply,
 };
-use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
+use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, PriceRule, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Custody, CustodyBalance,
     CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, Position, ProofAttempt,
-    RULE_VERSION_2, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason,
-    UtcMicros, ledger_id, ledger_of,
+    RULE_VERSION_2, RULE_VERSION_3, Record, RecordFormat, RecordedOutcome, SealedOrder,
+    SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::{Reason, WriterError};
@@ -312,6 +312,9 @@ pub(crate) struct Book {
     /// The open batch's rule version: 1, and 2 from a format-2 launch or the first seal after
     /// an upgrade on (record format 2, section 9).
     pub(crate) open_version: u32,
+    /// How the sealed batch is priced, from its seal's rule version: the second price only for a
+    /// batch sealed in a record-format-3 generation (spec 1 rule 9, rule version 3).
+    pub(crate) sealed_rule: PriceRule,
     /// The record that last changed the open batch's rule version or market limits, in force or
     /// next; `None` while they are format 1's from the launch on.
     pub(crate) markets_at: Option<Position>,
@@ -461,6 +464,7 @@ impl Book {
             launched_at: None,
             ledgers: None,
             open_version: RULE_VERSION,
+            sealed_rule: PriceRule::AggressorLimit,
             markets_at: None,
             sums: None,
             confirmed: Confirmed::default(),
@@ -3167,24 +3171,24 @@ impl Book {
         let batch = Position::new(tx.chain.head().position.generation(), tx.next()?);
         self.engine.seal(BatchId::new(batch.seq()), reference)?;
         self.batches.insert(batch.seq(), batch);
-        let commitment = self.commitment(batch, scheduled, reference)?;
+        let format3 = tx.chain.format() == RecordFormat::Three;
+        let rule_version = if format3 {
+            RULE_VERSION_3
+        } else {
+            self.open_version
+        };
+        let commitment = self.commitment(batch, scheduled, reference, rule_version)?;
         tx.push(
             None,
             Body::Seal {
                 scheduled,
-                rule_version: self.open_version,
+                rule_version,
                 reference,
                 commitment,
             },
         )?;
-        let before = self.markets();
-        if let Some(ledgers) = self.ledgers.as_mut() {
-            self.open_version = RULE_VERSION_2;
-            self.engine.set_config(ledgers.open_batch());
-        }
-        if self.markets() != before {
-            self.markets_at = Some(batch);
-        }
+        self.sealed_rule = PriceRule::for_version(rule_version);
+        self.open_next_batch(format3, batch);
         self.sealed = Some(batch);
         self.reference = reference;
         self.last_scheduled = Some(scheduled);
@@ -3192,11 +3196,27 @@ impl Book {
         Ok(batch)
     }
 
+    fn open_next_batch(&mut self, format3: bool, sealed: Position) {
+        let before = self.markets();
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            self.open_version = if format3 {
+                RULE_VERSION_3
+            } else {
+                RULE_VERSION_2
+            };
+            self.engine.set_config(ledgers.open_batch());
+        }
+        if self.markets() != before {
+            self.markets_at = Some(sealed);
+        }
+    }
+
     fn commitment(
         &self,
         batch: Position,
         scheduled: UtcMicros,
         reference: Option<Price>,
+        rule_version: u32,
     ) -> Result<Commitment, WriterError> {
         let orders = self
             .engine
@@ -3217,7 +3237,7 @@ impl Book {
             book: BOOK,
             batch,
             scheduled,
-            rule_version: self.open_version,
+            rule_version,
             reference,
             rotation: self.engine.rotation(),
             orders: &orders,
@@ -3227,7 +3247,7 @@ impl Book {
 
     /// Clears the sealed batch, as the live writer does: the outcome to record and its fills.
     pub(crate) fn compute(&self) -> Result<(RecordedOutcome, Option<Fills>), WriterError> {
-        let (_, outcome) = self.engine.compute_outcome()?;
+        let (_, outcome) = self.engine.compute_outcome_under(self.sealed_rule)?;
         Ok(match outcome {
             Outcome::Clear(c) => (
                 RecordedOutcome::Clear {

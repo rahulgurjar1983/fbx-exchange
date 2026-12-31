@@ -3488,6 +3488,7 @@ def main():
         "a value_too_large at an out-of-range price": (0, "order_rejected", body(price=11000001), "names the first of section 9's checks that fails", 3),
         "a frozen account's out-of-range rejection named price_range": (0, "order_rejected", body(reason="price_range"), "names the first of section 9's checks that fails", 4),
         "a version-2 batch's seal carrying 1": (0, "seal", body(rule_version=1), "a seal names the version of the batch it seals", 1),
+        "a version-2 batch's seal carrying 3 (rule version 3 is format 3's)": (0, "seal", body(rule_version=3), "a seal names the version of the batch it seals", 1),
         "the first seal after the upgrade carrying 2": (0, "seal", body(rule_version=2), "a seal names the version of the batch it seals", 0),
         "a format-2 launch with rule version 1": (1, "launch", body(rule_version=1), "rule version 2 (section 9)"),
         "a format-2 launch with rule version 3": (1, "launch", body(rule_version=3), "rule version 2 (section 9)"),

@@ -34,7 +34,7 @@ Every record line has exactly these top-level keys, in canonical JSON as today: 
   - a new or removed kind;
   - a change to a field's JSON type, unit, meaning or allowed values;
   - a new or changed cross-field rule or replay check;
-  - a new rule version or a change to the engine configuration, which also needs a new snapshot encoding. Encoding 3 is format 1's: it pins `record_format` 1 and `rule_version` 1, so a new record format or rule version needs a new encoding;
+  - a new rule version or a change to the engine configuration, which also needs a new snapshot encoding. Rule version 3 (2026-12-31) is brought by record format 3 and its encoding 6, not by a format-1 or format-2 record: see record format 2, section 9; Encoding 3 is format 1's: it pins `record_format` 1 and `rule_version` 1, so a new record format or rule version needs a new encoding;
   - a set-aside field taking a value;
   - a change to canonical JSON, to the record hash, to the commitment `C`'s tag, field order or encoding, to the id grammar, or to a fixed order such as Records 4's;
   - any change to the envelope;

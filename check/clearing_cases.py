@@ -6,7 +6,9 @@ from fractions import Fraction
 CURRENT_BATCH = 2
 
 
-def price(orders, ref, last_won=None):
+def price(orders, ref, last_won=None, rule="current", version=None):
+    if version is not None:
+        rule = "second" if version == 3 else "current"
     cands = sorted({o["px"] for o in orders})
     rows = []
     for p in cands:
@@ -22,6 +24,8 @@ def price(orders, ref, last_won=None):
     if best > 0:
         rows = [r for r in rows if gain[r[0]] == best]
         if len(rows) == 1:
+            if rule == "second":
+                return second_price(orders, rows[0][0], vmax, last_won), vmax
             return rows[0][0], vmax
     m = min(abs(r[2]) for r in rows)
     rows = [r for r in rows if abs(r[2]) == m]
@@ -36,6 +40,33 @@ def price(orders, ref, last_won=None):
         lo, hi = min(r[0] for r in rows), max(r[0] for r in rows)
     assert lo <= hi
     return min(max(ref, lo), hi), vmax
+
+
+def second_price(orders, p, v, last_won=None):
+    fills = {}
+    fills.update(allocate(orders, "B", p, v, last_won))
+    fills.update(allocate(orders, "S", p, v, last_won))
+    resting_sides = {o["side"] for o in orders if o["batch"] < CURRENT_BATCH and fills.get(o["id"], 0)}
+    if len(resting_sides) != 1:
+        return p
+    passive = resting_sides.pop()
+    aggressive = "B" if passive == "S" else "S"
+    filled_pass = [o["px"] for o in orders if o["side"] == passive and fills.get(o["id"], 0)]
+    quote = max(filled_pass) if passive == "S" else min(filled_pass)
+    winners = {acct(o) for o in orders if o["side"] == aggressive and fills.get(o["id"], 0)}
+    rivals = [o["px"] for o in orders if o["side"] == aggressive and fills.get(o["id"], 0) < o["qty"] and winners - {acct(o)}]
+    if aggressive == "B":
+        q = min(max([quote] + rivals), p)
+    else:
+        q = max(min([quote] + rivals), p)
+    if q == p:
+        return p
+    again = {}
+    again.update(allocate(orders, "B", q, v, last_won))
+    again.update(allocate(orders, "S", q, v, last_won))
+    if {k: x for k, x in again.items() if x} != {k: x for k, x in fills.items() if x}:
+        return p
+    return q
 
 
 def resting_improvement(orders, p, v, last_won=None):
@@ -97,8 +128,8 @@ def allocate(orders, side, p, v, last_won=None, won=None):
     return out
 
 
-def clear(orders, ref, last_won=None, won=None):
-    p, v = price(orders, ref, last_won)
+def clear(orders, ref, last_won=None, won=None, rule="current", version=None):
+    p, v = price(orders, ref, last_won, rule, version)
     fills = {o["id"]: 0 for o in orders}
     if p is not None:
         fills.update(allocate(orders, "B", p, v, last_won, won))
@@ -106,9 +137,9 @@ def clear(orders, ref, last_won=None, won=None):
     return p, v, fills
 
 
-def clear_and_rotate(orders, ref, rotation, batch):
+def clear_and_rotate(orders, ref, rotation, batch, rule="current"):
     won = set()
-    p, v, fills = clear(orders, ref, rotation, won)
+    p, v, fills = clear(orders, ref, rotation, won, rule)
     return p, v, fills, rotation | {a: batch for a in won}
 
 

@@ -27,7 +27,7 @@ def row(o):
     return [o["side"], o["qty"], o["px"], o["batch"], o["id"], o["acct"], o["seq"]]
 
 
-def vectors():
+def vectors(version=2):
     rng = random.Random(23)
     out = []
     for k in range(2500):
@@ -35,7 +35,7 @@ def vectors():
         rotation = {a: rng.randint(0, 9) for a in range(5)}
         ref = rng.randint(97, 103)
         won = set()
-        p, v, fills = cc.clear(orders, ref, rotation, won)
+        p, v, fills = cc.clear(orders, ref, rotation, won, version=version)
         out.append(dict(
             orders=[row(o) for o in orders],
             reference=ref,
@@ -48,15 +48,17 @@ def vectors():
     return out
 
 
-def render():
-    return json.dumps(vectors(), separators=(",", ":"), sort_keys=True) + "\n"
+def render(version=2):
+    return json.dumps(vectors(version), separators=(",", ":"), sort_keys=True) + "\n"
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Write the seeded clearing vectors as JSON.")
     parser.add_argument("--out", type=Path, default=OUT)
-    out = parser.parse_args().out
-    text = render()
+    parser.add_argument("--version", type=int, choices=(1, 2, 3), default=2)
+    args = parser.parse_args()
+    out = args.out
+    text = render(args.version)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text)
     print(f"wrote {len(json.loads(text))} vectors to {out}")

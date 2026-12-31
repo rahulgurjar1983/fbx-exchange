@@ -4,7 +4,7 @@ use std::fmt;
 use crate::error::ClearError;
 pub use crate::ledger::Funds;
 use crate::ledger::{Asset, Ledger, LedgerAccount};
-use crate::outcome::{Batch, Collar, Outcome, clear};
+use crate::outcome::{Batch, Collar, Outcome, PriceRule, clear_under};
 use crate::rotation::Rotation;
 use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Seq, Side};
 
@@ -936,16 +936,32 @@ impl Engine {
     ///
     /// Fails if no batch is sealed, or if clearing fails.
     pub fn compute_outcome(&self) -> Result<(BatchId, Outcome), EngineError> {
+        self.compute_outcome_under(PriceRule::AggressorLimit)
+    }
+
+    /// Clears the sealed batch without applying the result, under the step 2 text of `rule`: the
+    /// rule of the sealed batch's rule version (spec 1 rule 9).
+    ///
+    /// # Errors
+    ///
+    /// Fails if no batch is sealed, or if clearing fails.
+    pub fn compute_outcome_under(
+        &self,
+        rule: PriceRule,
+    ) -> Result<(BatchId, Outcome), EngineError> {
         let sealed = self.spot.sealed.as_ref().ok_or(EngineError {
             kind: Kind::NothingSealed,
         })?;
-        let outcome = clear(&Batch {
-            orders: &sealed.orders,
-            current: sealed.batch,
-            reference: sealed.reference,
-            rotation: &self.spot.rotation,
-            collar: self.spot.config.collar,
-        })
+        let outcome = clear_under(
+            &Batch {
+                orders: &sealed.orders,
+                current: sealed.batch,
+                reference: sealed.reference,
+                rotation: &self.spot.rotation,
+                collar: self.spot.config.collar,
+            },
+            rule,
+        )
         .map_err(|e| EngineError {
             kind: Kind::Clear(e),
         })?;

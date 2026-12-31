@@ -1,4 +1,5 @@
 use fbx_budget::{Op, Threshold};
+use fbx_core::PriceRule;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
     Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMAT_5,
@@ -42,6 +43,16 @@ pub(crate) fn encode_5(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state_5(&state).map_err(WriterError::unexpected)
 }
 
+fn encode_4_in_options(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state_in_options(&state).map_err(WriterError::unexpected)
+}
+
+fn encode_5_in_options(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state_5(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state_5_in_options(&state).map_err(WriterError::unexpected)
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodingSix {
@@ -67,9 +78,9 @@ pub(crate) fn encode_6(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
         .check(book.engine.ledger())
         .map_err(WriterError::unexpected)?;
     let (spot, spot_format) = if book.pruned {
-        (encode_5(head, book)?, SNAPSHOT_FORMAT_5)
+        (encode_5_in_options(head, book)?, SNAPSHOT_FORMAT_5)
     } else {
-        (encode_4(head, book)?, SNAPSHOT_FORMAT_2)
+        (encode_4_in_options(head, book)?, SNAPSHOT_FORMAT_2)
     };
     let envelope = EncodingSix {
         format: OPTIONS_ENCODING,
@@ -103,8 +114,8 @@ fn decode_6(bytes: &[u8]) -> Result<(encoding4::Value, Options), String> {
         return Err("noncanonical encoding 6 spot bytes".to_owned());
     }
     let state = match envelope.spot_format {
-        SNAPSHOT_FORMAT_2 => encoding4::decode(&spot)?,
-        SNAPSHOT_FORMAT_5 => encoding4::decode_5(&spot)?,
+        SNAPSHOT_FORMAT_2 => encoding4::decode_in_options(&spot)?,
+        SNAPSHOT_FORMAT_5 => encoding4::decode_5_in_options(&spot)?,
         _ => return Err("invalid encoding 6 spot format".to_owned()),
     };
     Ok((state, envelope.options))
@@ -494,6 +505,7 @@ async fn load(
                     let upgraded = db
                         .newest_of_kind("format_upgrade", 0, head.position.seq())
                         .await?;
+                    let upgraded_at = upgraded.as_ref().map(|record| record.position.seq());
                     if !upgraded.is_some_and(|record| {
                         matches!(record.body, Body::OptionsUpgrade {
                         settlement_house, ..
@@ -507,6 +519,10 @@ async fn load(
                     if let Err(why) = options.restore(&mut book.engine) {
                         return Ok(Err(why));
                     }
+                    book.sealed_rule = match (book.sealed, upgraded_at) {
+                        (Some(sealed), Some(at)) if sealed.seq() > at => PriceRule::SecondPrice,
+                        _ => PriceRule::AggressorLimit,
+                    };
                     book.options = Some(options);
                     Ok((head, book))
                 }
