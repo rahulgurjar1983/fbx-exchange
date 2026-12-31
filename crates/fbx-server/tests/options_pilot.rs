@@ -2,13 +2,15 @@
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use ed25519_dalek::{Signer, SigningKey};
 use fbx_budget::{MAX_LEASE, OPTION_SAMPLE_PERIOD};
-use fbx_core::engine::{Place, Reply, TimeInForce};
+use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Asset, Body, Chain, Custody, Generation, OperatorKey, OptionCover, OptionEffect, OptionEvent,
-    OptionOrderChange, OptionSource, OptionTimeInForce, Record, RecordFormat, UtcMicros,
+    AdjustReason, Asset, Body, Chain, Custody, CustodyEvent, Generation, OperatorKey,
+    OperatorSignature, OptionCover, OptionEffect, OptionEvent, OptionOrderChange, OptionSource,
+    OptionTimeInForce, Record, RecordFormat, UtcMicros,
 };
 use fbx_server::{OptionPlace, OptionReply, Request, Writer, replay_from_launch};
 use fbx_test_db::Dropped;
@@ -125,21 +127,60 @@ impl Fixture {
     }
 }
 
+const OPERATOR_SECRETS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn operators() -> [SigningKey; 2] {
+    let mut keys = OPERATOR_SECRETS.map(|secret| {
+        let bytes: Vec<u8> = (0..secret.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&secret[i..i + 2], 16).expect("hex"))
+            .collect();
+        SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+    });
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    keys
+}
+
+fn operator_key(key: &SigningKey) -> OperatorKey {
+    OperatorKey::from_bytes(key.verifying_key().to_bytes())
+}
+
+fn seed(asset: Asset, amount: i128, nonce: u128) -> CustodyEvent {
+    let blank = CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason: AdjustReason::Seed,
+        nonce,
+        evidence: "the house's test funds".to_owned(),
+        operators: [OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        }; 2],
+    };
+    let message = blank.signed_message().expect("a house_adjusted");
+    let mut signatures = operators().each_ref().map(|k| OperatorSignature {
+        operator: operator_key(k),
+        signature: k.sign(&message).to_bytes(),
+    });
+    signatures.sort_by_key(|s| s.operator);
+    CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason: AdjustReason::Seed,
+        nonce,
+        evidence: "the house's test funds".to_owned(),
+        operators: signatures,
+    }
+}
+
 fn terms() -> Custody {
-    Custody::new(
-        Vec::new(),
-        [
-            "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964"
-                .parse::<OperatorKey>()
-                .expect("operator"),
-            "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683"
-                .parse::<OperatorKey>()
-                .expect("operator"),
-        ],
-    )
-    .expect("rail-free terms")
-    .with_faucet_assets(vec![Asset::Btc, Asset::Usdt])
-    .expect("faucet")
+    Custody::new(Vec::new(), operators().each_ref().map(operator_key))
+        .expect("rail-free terms")
+        .with_faucet_assets(vec![Asset::Btc, Asset::Usdt])
+        .expect("faucet")
 }
 
 fn sell(account: AccountId, client_id: u64, lots: u64) -> Request {
@@ -189,6 +230,25 @@ async fn funded_series(fixture: &Fixture, accounts: &[AccountId]) -> (Writer, Ut
             Reply::Done
         );
     }
+    let claims = i128::try_from(accounts.len()).expect("a few accounts");
+    writer
+        .adjust_house(
+            seed(Asset::Btc, claims * i128::from(BTC_FAUCET_SATS), 1),
+            start,
+        )
+        .await
+        .expect("seed the BTC house");
+    writer
+        .adjust_house(
+            seed(
+                Asset::Usdt,
+                claims * i128::try_from(USDT_FAUCET_MICROS).expect("in range"),
+                2,
+            ),
+            start,
+        )
+        .await
+        .expect("seed the USDT house");
     writer
         .snapshot(start)
         .await
