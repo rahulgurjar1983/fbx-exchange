@@ -1,6 +1,8 @@
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS site
 COPY --chmod=u=rwX,go=rX site /site
 COPY --chmod=755 fingerprint.sh /usr/local/bin/fingerprint.sh
+ARG PUBLIC_ORIGIN=
+RUN if [ -n "$PUBLIC_ORIGIN" ]; then printf '%s' "$PUBLIC_ORIGIN" | grep -qE '^https?://[A-Za-z0-9.:-]+$' && sed -i "s#\"url\": \"https://pilot.fbatchex.com\"#\"url\": \"$PUBLIC_ORIGIN\"#" /site/openapi.json && grep -qF "\"url\": \"$PUBLIC_ORIGIN\"" /site/openapi.json; fi
 RUN /usr/local/bin/fingerprint.sh /site
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2

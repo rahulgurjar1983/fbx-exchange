@@ -757,7 +757,7 @@ def main_stack(page_test, leaderboard=False):
         feed_certificates(fixture)
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
                "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
-               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture),
+               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_PAGE_ORIGIN": "http://127.0.0.1:8080",
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         if leaderboard:
             env["FBX_LEADERBOARD_MIN_DAYS"] = "1"
