@@ -121,14 +121,15 @@ L2. **The listing record.** A spot book other than BTC/USDT enters a format-3 ge
     `book_listed` record of record format 3, with no account. Its body names the typed book id
     (`book`, for ETH `ETH-USDT`), its `base` and `quote`, `tick` and `lot` (in micro-USDT and
     base units), `min_price` and `max_price` in ticks, `max_lots`, `max_value`,
-    `max_open_per_account`, `collar_bps`, `taker_fee` and `rule_version`. The terms are the
+    `max_open_per_account`, `collar_bps` and `taker_fee`. It carries no `rule_version`: the generation's format
+    decides the clearing rule (record format 2, section 9), so every `seal` of every spot book in a
+    format-3 generation, ETH/USDT included, names rule version 3 and clears at the second price,
+    and a listing that names a version is refused. The terms are the
     row of section 1's table for that book, and a record whose terms differ from the row is
     refused: this record does not choose limits, it pins them. ETH's row is tick 10,000
     micro-USDT (0.01 USDT), lot 100,000,000,000,000 wei (0.0001 ETH), prices 1 to 10,000,000
     ticks (0.01 to 100,000 USDT), `max_lots` 20,000 (2 ETH), `max_value` 10,000,000,000
-    micro-USDT, 20 open orders, a 10% collar, a fee of 4,000 and `rule_version` 2, the version
-    its seals name. Plan 1zzk's note that a format-3 generation carries no version other
-    than the seal's is read as concerning the inherited BTC/USDT listing. A later book is a
+    micro-USDT, 20 open orders, a 10% collar, and a fee of 4,000. A later book is a
     new row of the table and a new typed id, added by its own change with its own vector.
     The listing is admitted only in record format 3, so a format-1 or format-2 chain refuses
     it.
