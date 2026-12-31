@@ -15,7 +15,7 @@ OPS = ROOT / "deploy" / "aws" / "pilot-ops.sh"
 RUNBOOK = ROOT / "docs" / "pilot-runbook.md"
 DAY = 86400
 BUCKET = "fbx-pilot-database-backup-test"
-TOOLS = ("bash", "env", "tar", "zstd", "sha256sum", "find", "sort", "awk", "sed", "date", "wc", "tee", "mkdir", "rm", "cat", "head", "tail", "cut",
+TOOLS = ("bash", "env", "tar", "gzip", "sha256sum", "find", "sort", "awk", "sed", "date", "wc", "tee", "mkdir", "rm", "cat", "head", "tail", "cut",
          "stat", "timeout", "basename", "dirname", "readlink", "mktemp", "ls", "grep", "tr", "du", "df", "cp", "mv", "touch", "sleep", "xargs", "uniq", "printf", "id", "chmod", "mkfifo", "kill", "cmp", "python3", "nproc")
 
 FAKE_AWS = r"""#!/usr/bin/env bash
@@ -40,8 +40,8 @@ case "${args[1]}" in
       case "${args[3]}" in
         -) mode="$(cat "$FAKE_S3/corrupt" 2>/dev/null || echo none)"
            case "$mode" in
-             append) case "$key" in *.tar.zst) cat "$f"; printf x ;; *) cat "$f" ;; esac ;;
-             flip) case "$key" in *.tar.zst) printf Z; tail -c +2 "$f" ;; *) cat "$f" ;; esac ;;
+             append) case "$key" in *.tar.gz) cat "$f"; printf x ;; *) cat "$f" ;; esac ;;
+             flip) case "$key" in *.tar.gz) printf Z; tail -c +2 "$f" ;; *) cat "$f" ;; esac ;;
              *) cat "$f" ;;
            esac ;;
         *) cp "$f" "${args[3]}" ;;
@@ -61,6 +61,20 @@ esac
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 printf 'docker %s\n' "$*" >> "$FAKE_DOCKER/log"
 rows="$FAKE_DOCKER/images.tsv"
+if [ "$1" = run ]; then
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --rm|-i) shift ;;
+      -*) echo "fake docker: option $1" >&2; exit 125 ;;
+      *) break ;;
+    esac
+  done
+  image="$1"; shift
+  [ ! -e "$FAKE_DOCKER/run-fails" ] || { echo "docker: Error response from daemon: pull access denied for $image" >&2; exit 125; }
+  [ "$image" = "public.ecr.aws/aws-cli/aws-cli:2.22.0" ] || { echo "Unable to find image '$image' locally" >&2; exit 125; }
+  exec "$FAKE_BIN/aws-stand-in" "$@"
+fi
 case "$1 $2" in
   "system df") printf 'Images|%s|%s\n' "$(cat "$FAKE_DOCKER/images-size")" "$(wc -l < "$rows")"; printf 'Containers|1MB|2\n' ;;
   "ps -a") sed 's/^/ctr-/' "$FAKE_DOCKER/in-use" ;;
@@ -122,9 +136,9 @@ class Host:
             if found:
                 (self.bin / tool).symlink_to(found)
                 (self.plain / tool).symlink_to(found)
-        (self.bin / "aws").write_text(FAKE_AWS)
+        (self.bin / "aws-stand-in").write_text(FAKE_AWS)
         (self.bin / "docker").write_text(FAKE_DOCKER)
-        (self.bin / "aws").chmod(0o755)
+        (self.bin / "aws-stand-in").chmod(0o755)
         (self.bin / "docker").chmod(0o755)
         self.env_file.write_text(f"FBX_DATABASE_BACKUP_BUCKET={BUCKET}\nFBX_DATABASE_BACKUP_REGION=us-west-2\nFBX_DATABASE_BACKUP_ENDPOINT=s3.us-west-2.amazonaws.com\n")
         (self.dk / "images.tsv").write_text("")
@@ -146,13 +160,13 @@ class Host:
 
     def run(self, script, *args, path=None, extra=None):
         env = {"PATH": f"{path or self.bin}", "FBX_BACKUP_DIR": str(self.backups), "FBX_HOST_ENV": str(self.env_file), "FAKE_S3": str(self.s3),
-               "FAKE_BUCKET": BUCKET, "FAKE_DOCKER": str(self.dk), "HOME": str(self.tmp), "TZ": "UTC", **(extra or {})}
+               "FAKE_BUCKET": BUCKET, "FAKE_DOCKER": str(self.dk), "FAKE_BIN": str(self.bin), "HOME": str(self.tmp), "TZ": "UTC", **(extra or {})}
         r = subprocess.run([str(self.bin / "bash"), "-s", "--", *args], stdin=open(script), capture_output=True, text=True, env=env, timeout=120, check=False)
         return r.returncode, r.stdout, r.stderr
 
 
 def archived_sha(host, name):
-    return hashlib.sha256((host.s3 / "objects" / BUCKET / "host-backups" / f"{name}.tar.zst").read_bytes()).hexdigest()
+    return hashlib.sha256((host.s3 / "objects" / BUCKET / "host-backups" / f"{name}.tar.gz").read_bytes()).hexdigest()
 
 
 def setting(name):
@@ -177,19 +191,19 @@ def archive_packs_verifies_and_removes(tmp):
     if left != ["fbx-a4", "fbx-live", "fbx-young"]:
         problems.append(f"with three allowed per release the three oldest old directories should go and the rest stay: {left}")
     for name, files in (("fbx-a1", 3), ("fbx-a2", 3), ("fbx-a3", 5)):
-        obj = h.s3 / "objects" / BUCKET / "host-backups" / f"{name}.tar.zst"
+        obj = h.s3 / "objects" / BUCKET / "host-backups" / f"{name}.tar.gz"
         man = h.s3 / "objects" / BUCKET / "host-backups" / f"{name}.manifest.json"
         if not obj.is_file() or not man.is_file():
             problems.append(f"{name}: the archive and its manifest should be under host-backups/")
             continue
         m = json.loads(man.read_text())
-        if set(m) != {"name", "bytes", "sha256", "files", "uploaded_at", "rollout"}:
+        if set(m) != {"name", "compression", "bytes", "sha256", "files", "uploaded_at", "rollout"}:
             problems.append(f"{name}: the manifest keys are {sorted(m)}")
-        if m.get("name") != name or m.get("bytes") != obj.stat().st_size or m.get("sha256") != archived_sha(h, name) or m.get("files") != files or m.get("rollout") != "live":
+        if m.get("name") != name or m.get("compression") != "gzip" or m.get("bytes") != obj.stat().st_size or m.get("sha256") != archived_sha(h, name) or m.get("files") != files or m.get("rollout") != "live":
             problems.append(f"{name}: the manifest does not match the stored object: {m}")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", str(m.get("uploaded_at"))):
             problems.append(f"{name}: uploaded_at is {m.get('uploaded_at')!r}")
-        listing = subprocess.run(f"zstd -dc '{obj}' | tar -t", shell=True, capture_output=True, text=True, env={"PATH": str(h.bin)}).stdout.split()
+        listing = subprocess.run(f"gzip -dc '{obj}' | tar -t", shell=True, capture_output=True, text=True, env={"PATH": str(h.bin)}).stdout.split()
         if sum(1 for l in listing if l.endswith(".dat")) != files:
             problems.append(f"{name}: the archive lists {listing}")
         if f"ARCHIVE removed {name}" not in out:
@@ -278,22 +292,24 @@ def archive_failures_leave_the_directory_alone(tmp):
         (d / "part-1.dat").chmod(0o644)
         if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out or (h.s3 / "objects" / BUCKET / "host-backups" / "fbx-a1.manifest.json").exists():
             problems.append(f"a directory tar cannot read whole must not be taken for archived: {rc} {(out + err)[-300:]}")
-    h = Host(tmp / "noaws")
+    h = Host(tmp / "noimage")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
     h.make_backup("fbx-recent", 2)
-    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600", path=h.plain)
-    if rc != 0 or not d.is_dir() or "ARCHIVE skipped: aws" not in out or not out.rstrip().endswith("DONE"):
-        problems.append(f"without the aws CLI the step should skip and keep everything: {rc} {(out + err)[-300:]}")
-    h = Host(tmp / "nozstd")
-    d = h.make_backup("fbx-a1", 40)
-    h.make_backup("fbx-live", 1)
-    h.make_backup("fbx-recent", 2)
-    (h.plain / "zstd").unlink(missing_ok=True)
-    (h.bin / "zstd").unlink()
+    (h.dk / "run-fails").write_text("")
     rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600")
-    if rc != 0 or not d.is_dir() or "ARCHIVE skipped: zstd" not in out:
-        problems.append(f"without zstd the step should skip and keep everything: {rc} {(out + err)[-300:]}")
+    if rc != 0 or not d.is_dir() or "ARCHIVE fail fbx-a1" not in out or not out.rstrip().endswith("DONE"):
+        problems.append(f"a container that cannot start should log and keep everything: {rc} {(out + err)[-300:]}")
+    h = Host(tmp / "image")
+    d = h.make_backup("fbx-a1", 40)
+    h.make_backup("fbx-live", 1)
+    h.make_backup("fbx-recent", 2)
+    rc, out, err = h.run(HOST / "archive.sh", "live", "7", "3", "600", extra={"FBX_AWS_CLI_IMAGE": "example/other:1"})
+    if not d.is_dir() or "ARCHIVE fail fbx-a1" not in out:
+        problems.append(f"the AWS CLI image is the one FBX_AWS_CLI_IMAGE names, and a wrong one keeps the directory: {(out + err)[-200:]}")
+    body = (HOST / "archive.sh").read_text()
+    if "public.ecr.aws/aws-cli/aws-cli:2.22.0" not in body or re.search(r"(?m)^[^\n]*\baws s3\b", body) or "zstd" in body:
+        problems.append("archive.sh should call the pinned aws-cli image through docker run and use only gzip")
     h = Host(tmp / "nobound")
     d = h.make_backup("fbx-a1", 40)
     h.make_backup("fbx-live", 1)
@@ -386,15 +402,16 @@ def ops_prints_the_backups_and_lists_both_places(tmp):
     h.make_backup("fbx-a3", 1, size=4096)
     objects = h.s3 / "objects" / BUCKET / "host-backups"
     objects.mkdir(parents=True)
-    (objects / "fbx-gone.tar.zst").write_bytes(b"x" * 1234)
+    (objects / "fbx-gone.tar.gz").write_bytes(b"x" * 1234)
     (objects / "fbx-gone.manifest.json").write_text("{}")
     deploy = h.tmp / "deploy"
     deploy.mkdir()
     (deploy / "pilot-kratos-admin.sh").write_text("container() { echo c; }\n")
     for name in ("psql",):
         pass
-    fake_docker = h.bin / "docker"
-    fake_docker.write_text("#!/bin/sh\nexit 0\n")
+    (h.bin / "docker-stand-in").write_text((h.bin / "docker").read_text())
+    (h.bin / "docker-stand-in").chmod(0o755)
+    (h.bin / "docker").write_text('#!/bin/sh\n[ "$1" != run ] || exec "$FAKE_BIN/docker-stand-in" "$@"\nexit 0\n')
     extra = {"FBX_DEPLOY_DIR": str(deploy)}
     rc, out, err = h.run(OPS, "backup-list", extra=extra)
     lines = out.splitlines()
@@ -434,7 +451,7 @@ def runbook_restore_commands_fetch_and_verify(tmp):
         problems.append("setup: fbx-a1 was not archived")
     dest = h.tmp / "restored"
     dest.mkdir()
-    env = {"PATH": str(h.bin), "FAKE_S3": str(h.s3), "FAKE_BUCKET": BUCKET, "name": "fbx-a1", "bucket": BUCKET, "region": "us-west-2", "dest": str(dest), "HOME": str(h.tmp)}
+    env = {"PATH": str(h.bin), "FAKE_BIN": str(h.bin), "FAKE_DOCKER": str(h.dk), "FAKE_S3": str(h.s3), "FAKE_BUCKET": BUCKET, "name": "fbx-a1", "bucket": BUCKET, "region": "us-west-2", "dest": str(dest), "HOME": str(h.tmp)}
     r = subprocess.run([str(h.bin / "bash"), "-eo", "pipefail", "-c", block], capture_output=True, text=True, env=env, timeout=60, check=False)
     back = dest / "fbx-a1"
     got = {p.name: p.read_bytes() for p in back.iterdir()} if back.is_dir() else {}
@@ -442,7 +459,7 @@ def runbook_restore_commands_fetch_and_verify(tmp):
         problems.append(f"the runbook's commands should bring the directory back byte for byte: {r.returncode} {(r.stdout + r.stderr)[-300:]}")
     if "verified" not in r.stdout.lower():
         problems.append(f"the commands should say the checksum matched: {r.stdout[-200:]}")
-    (h.s3 / "objects" / BUCKET / "host-backups" / "fbx-a1.tar.zst").write_bytes(b"damaged")
+    (h.s3 / "objects" / BUCKET / "host-backups" / "fbx-a1.tar.gz").write_bytes(b"damaged")
     shutil.rmtree(back)
     r = subprocess.run([str(h.bin / "bash"), "-eo", "pipefail", "-c", block], capture_output=True, text=True, env=env, timeout=60, check=False)
     if r.returncode == 0 or back.exists():

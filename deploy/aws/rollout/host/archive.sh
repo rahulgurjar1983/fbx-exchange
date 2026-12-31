@@ -7,6 +7,7 @@ bound="${4:-}"
 root="${FBX_BACKUP_DIR:-/var/backups}"
 envfile="${FBX_HOST_ENV:-/opt/fbx/host.env}"
 prefix=host-backups
+cli="${FBX_AWS_CLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.22.0}"
 work=""
 finish() {
   [ -z "$work" ] || rm -rf "$work"
@@ -18,9 +19,6 @@ skip() {
   finish
 }
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ && "$days" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ && "$bound" =~ ^[0-9]+$ ]] || skip "bad arguments"
-for tool in aws zstd tar sha256sum timeout mkfifo; do
-  command -v "$tool" >/dev/null 2>&1 || skip "$tool is not on the host"
-done
 bucket="$(sed -nE 's/^FBX_DATABASE_BACKUP_BUCKET=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
 region="$(sed -nE 's/^FBX_DATABASE_BACKUP_REGION=(.+)$/\1/p' "$envfile" 2>/dev/null | head -n 1)"
 [ -n "$bucket" ] && [ -n "$region" ] || skip "the host names no backup bucket and region"
@@ -35,7 +33,7 @@ rm -f "$work/a" "$work/b"
 mkfifo "$work/a" "$work/b"
 sha256sum < "$work/a" | cut -c1-64 > "$work/up.sha" &
 wc -c < "$work/b" > "$work/up.bytes" &
-tar -C "$root" -cf - "$name" | zstd -q -T1 | tee "$work/a" "$work/b" | aws s3 cp - "s3://$bucket/$prefix/$name.tar.zst" --region "$region" 2> "$work/aws.err"
+tar -C "$root" -cf - "$name" | gzip -n -6 | tee "$work/a" "$work/b" | docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.tar.gz" --region "$region" 2> "$work/aws.err"
 rc=$?
 wait
 exit "$rc"
@@ -46,13 +44,13 @@ name="$1"; bucket="$2"; region="$3"; work="$4"
 rm -f "$work/c"
 mkfifo "$work/c"
 wc -c < "$work/c" > "$work/down.bytes" &
-aws s3 cp "s3://$bucket/$prefix/$name.tar.zst" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
+docker run --rm -i "$cli" s3 cp "s3://$bucket/$prefix/$name.tar.gz" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
 rc=$?
 wait
 exit "$rc"
 EOS
 )"
-export prefix
+export prefix cli
 
 rows="$(for d in "$root"/fbx-*; do
   { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
@@ -113,8 +111,8 @@ while read -r newest name; do
     break
   fi
   files="$(find "$root/$name" -type f | wc -l | tr -d ' ')"
-  manifest="{\"name\":\"$name\",\"bytes\":$bytes,\"sha256\":\"$sha\",\"files\":$files,\"uploaded_at\":\"$(date -u +%FT%TZ)\",\"rollout\":\"$id\"}"
-  if ! printf '%s\n' "$manifest" | aws s3 cp - "s3://$bucket/$prefix/$name.manifest.json" --region "$region" 2> "$work/aws.err"; then
+  manifest="{\"name\":\"$name\",\"compression\":\"gzip\",\"bytes\":$bytes,\"sha256\":\"$sha\",\"files\":$files,\"uploaded_at\":\"$(date -u +%FT%TZ)\",\"rollout\":\"$id\"}"
+  if ! printf '%s\n' "$manifest" | docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.manifest.json" --region "$region" 2> "$work/aws.err"; then
     echo "ARCHIVE fail $name: the manifest was not written ($(tail -n 1 "$work/aws.err")); the directory stays"
     break
   fi
