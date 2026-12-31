@@ -3,6 +3,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import site_generate
+
 ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "deploy" / "front" / "site"
 SPEC = ROOT / "specs" / "001zk-page-discover.md"
@@ -97,6 +100,10 @@ def check(site=SITE, spec=SPEC):
                     problems.append(f"a whatsnew.js entry points at {item['path']}, which is no page of the site")
             if not any(item.get("path") in reached for item in items):
                 problems.append("no whatsnew.js entry points at a page the navigation reaches")
+    problems.extend(site_generate.problems(site))
+    for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/.well-known/security.txt"):
+        if not (site / needed.lstrip("/")).is_file():
+            problems.append(f"the site does not hold {needed}")
     return problems
 
 
