@@ -101,10 +101,52 @@ def check(site=SITE, spec=SPEC):
             if not any(item.get("path") in reached for item in items):
                 problems.append("no whatsnew.js entry points at a page the navigation reaches")
     problems.extend(site_generate.problems(site))
-    for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/.well-known/security.txt"):
+    for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/skill.md", "/.well-known/security.txt"):
         if not (site / needed.lstrip("/")).is_file():
             problems.append(f"the site does not hold {needed}")
+    problems.extend(skill_problems(site, spec))
     return problems
+
+
+SKILL_MAX_LINES = 90
+SKILL_ROUTE = re.compile(r"\b(?:GET|POST|PUT|DELETE) (/v1/[A-Za-z0-9_/{}]+)")
+SKILL_PAGE = re.compile(r"https://pilot\.fbatchex\.com(/[^\s)`>\"']*)")
+SKILL_FRONT = re.compile(r"\A---\nname: fbatchex-pilot\ndescription: (\S.*)\n---\n")
+SKILL_FORBIDDEN = ("every hour", "every minute", "hours", "settings", "crontab", "schedule", "password", "your credentials")
+
+
+def skill_problems(site, spec):
+    path = site / "skill.md"
+    if not path.is_file():
+        return []
+    found = []
+    text = path.read_text(encoding="utf-8")
+    if not SKILL_FRONT.match(text):
+        found.append("skill.md does not start with front matter holding name: fbatchex-pilot and a description")
+    if len(text.splitlines()) > SKILL_MAX_LINES:
+        found.append(f"skill.md is longer than {SKILL_MAX_LINES} lines")
+    paths = json.loads((site / "openapi.json").read_text(encoding="utf-8"))["paths"]
+    for route in sorted(set(SKILL_ROUTE.findall(text))):
+        if route not in paths:
+            found.append(f"skill.md names the route {route}, which openapi.json does not describe")
+    for target in sorted(set(SKILL_PAGE.findall(text))):
+        if target.split("?")[0].endswith("/") and "ref=skill" not in target:
+            found.append(f"skill.md links the page {target} without ?ref=skill")
+    for word in SKILL_FORBIDDEN:
+        if word in text.lower():
+            found.append(f"skill.md says {word!r}, which asks an agent for more than using this exchange")
+    for needle in ("test money", "may be reset", "POST /v1/guest", "/v1/feedback", "uvx fbatchex-mcp", "hello_fill"):
+        if needle not in text:
+            found.append(f"skill.md never says {needle!r}")
+    for name in ("llms.txt", "sitemap.xml", "agents/index.html"):
+        if "/skill.md" not in (site / name).read_text(encoding="utf-8"):
+            found.append(f"{name} does not list /skill.md")
+    if "/skill.md" not in spec.read_text(encoding="utf-8"):
+        found.append("the inventory in specs/001zk-page-discover.md does not list /skill.md")
+    for proxy in (ROOT / "deploy" / "front" / "Caddyfile", ROOT / "deploy" / "aws" / "Caddyfile.pilot.j2"):
+        if not re.search(r"@markdown path [^\n]*/skill\.md", proxy.read_text(encoding="utf-8")):
+            found.append(f"{proxy.name} does not serve /skill.md as text/markdown")
+    return found
 
 
 def main():
