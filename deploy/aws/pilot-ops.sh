@@ -454,8 +454,12 @@ if not refused:
     print("  none")
 print()
 print("machine-readable files fetched by outside clients, by day, file and client family (visitor counter, counted from the day it learned these files):")
-fetched, excluded = [], 0
-for day, path, family, n in rows("machine", 4):
+fetched, excluded, split = [], 0, ""
+for row in rows("machine", 4):
+    if row[0] == "split":
+        split = row[1]
+        continue
+    day, path, family, n = row
     if family == "(ours)":
         excluded += int(n)
     else:
@@ -465,6 +469,11 @@ for day, path, family, n in sorted(fetched):
 if not fetched:
     print("  none")
 print(f"  ours excluded {excluded}")
+if split:
+    import datetime
+    print("  ours split counted from {:%Y-%m-%d %H:%M} UTC (the ours-networks file, private and loopback addresses); earlier hours treated only private and loopback addresses as ours".format(datetime.datetime.fromtimestamp(int(split), datetime.timezone.utc)))
+else:
+    print("  ours split: no counted hour has applied the ours-networks file yet; only private and loopback addresses are ours")
 print()
 print("distinct API keys used per day by client family: not recorded (the exchange keeps no last-use day per key and no user agent)")
 print("guest creations by client family: not recorded (the answer line keeps no user agent)")
