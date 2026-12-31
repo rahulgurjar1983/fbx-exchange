@@ -92,7 +92,7 @@ fn uses_each_s1_ladder_step_and_the_first_eligible_minute() {
             .expect("evidence is valid")
             .expect("a due fixing");
         assert_eq!(fixing.step, step);
-        assert_eq!(fixing.price_cents, price);
+        assert_eq!(fixing.price_cents, u128::from(price));
         assert_eq!(fixing.evaluated_at.get(), evaluated_at);
         assert_eq!(fixing.valid_slots, mask);
         assert_eq!(fixing.earlier_failures.len(), usize::from(step - 1));
