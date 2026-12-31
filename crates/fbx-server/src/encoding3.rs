@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use fbx_core::engine::{
-    Account, Answer, Engine, EngineConfig, EngineState, Funds, Gone, Held, LOT_SATS, Live,
-    OpenOrder, QueuedRequest, Reject, Reply, Sealed, TimeInForce,
+    Account, Answer, Engine, EngineConfig, EngineState, EthFunds, Funds, Gone, Held, LOT_SATS,
+    Live, OpenOrder, QueuedRequest, Reject, Reply, Sealed, TimeInForce,
 };
 use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Price, PriceRule, Rotation, Seq, Side};
 use fbx_journal::{
@@ -713,10 +713,7 @@ impl SpotBookWire {
 ///
 /// Fails if a number does not fit the encoding or the state is one the writer could not have
 /// made.
-pub(crate) fn spot_book_bytes(
-    state: EngineState,
-    funds: Vec<(AccountId, u128, u128)>,
-) -> Result<Vec<u8>, String> {
+pub(crate) fn spot_book_bytes(state: EngineState, funds: EthFunds) -> Result<Vec<u8>, String> {
     let wire = SpotBookWire {
         engine: EngineWire::from_state(state)?,
         funds: funds
@@ -736,9 +733,7 @@ pub(crate) fn spot_book_bytes(
 /// # Errors
 ///
 /// Names the first check failed.
-pub(crate) fn spot_book_from_bytes(
-    bytes: &[u8],
-) -> Result<(EngineState, Vec<(AccountId, u128, u128)>), String> {
+pub(crate) fn spot_book_from_bytes(bytes: &[u8]) -> Result<(EngineState, EthFunds), String> {
     let wire: SpotBookWire =
         ciborium::from_reader(bytes).map_err(|e| format!("unreadable: {e}"))?;
     let mut again = Vec::new();

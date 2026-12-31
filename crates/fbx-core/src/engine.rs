@@ -24,6 +24,10 @@ pub const LOT_WEI: u128 = 100_000_000_000_000;
 /// The test ETH a faucet claim credits when the ETH book is listed.
 pub const ETH_FAUCET_WEI: u128 = 1_000_000_000_000_000_000;
 
+/// The paper ETH balances of the accounts that hold any, as `(account, available, reserved)` in
+/// wei, by account rising.
+pub type EthFunds = Vec<(AccountId, u128, u128)>;
+
 /// A paper spot market traded against the exchange's common USDT balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpotMarket {
@@ -937,7 +941,7 @@ impl Engine {
     /// holds any, as `(account, available, reserved)` in wei, for a snapshot. `None` while the
     /// book is not listed. The state's accounts carry only their remembered answers in the book.
     #[must_use]
-    pub fn eth_state(&self) -> Option<(EngineState, Vec<(AccountId, u128, u128)>)> {
+    pub fn eth_state(&self) -> Option<(EngineState, EthFunds)> {
         let book = self.eth.as_ref()?;
         let accounts = book
             .answers
@@ -992,11 +996,7 @@ impl Engine {
     /// Fails, changing nothing, if the book is already listed, a named account is not open, an
     /// order holds anything but ETH or USDT, or an account's reserved ETH is not what its live
     /// sells hold.
-    pub fn restore_eth(
-        &mut self,
-        state: EngineState,
-        funds: Vec<(AccountId, u128, u128)>,
-    ) -> Result<(), String> {
+    pub fn restore_eth(&mut self, state: EngineState, funds: EthFunds) -> Result<(), String> {
         if self.eth.is_some() {
             return Err("ETH-USDT is already listed".to_owned());
         }
