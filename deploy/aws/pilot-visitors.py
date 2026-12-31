@@ -414,7 +414,7 @@ def show(data):
 
 def keep_day(path, day, line):
     payload = json.loads(line)
-    if payload.get("day") != day or any(not isinstance(payload.get(key), dict) for key in DIMENSIONS):
+    if payload.get("day") != day or any(not isinstance(payload.get(key), dict) for key in DIMENSIONS if key != "ours"):
         raise ValueError("the host did not give the requested daily report")
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a+") as record:
