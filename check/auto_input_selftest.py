@@ -15,6 +15,9 @@ ALWAYS = ["The stack's settings", "Restart the stack"]
 STANDING = {"sign_up": "open", "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
+SCRIPT_TASK = "The visitor counter script"
+UNIT_COUNTER_TASK = "The visitor counter unit"
+RUNS_TASK = "The visitor counter runs with the stack"
 WIPE_TASK = "The script that wipes the host's state"
 BACKUP_TASK = "The backup and sealing units"
 HOST_ENV_ANCHOR = "      FBX_SECRETS=/opt/fbx/state/secrets\n"
@@ -356,6 +359,37 @@ def main():
         check("a_site_template_change_with_a_front_image_change_expects_no_front_restart_because_the_reload_recreates_the_front",
               auto(repo, base, tmp, "site-front", lambda r: (append(r, "deploy/aws/Caddyfile.pilot.j2", "\n"), append(r, "deploy/front/Caddyfile", "\n")), "stack",
                    {"expected_changed_tasks": ["The pilot's site file", "The stack's settings", "Restart the stack"], "expected_changed_files": ["Caddyfile.pilot"]}))
+        script_note = ("host-commands:the-visitor-counter-script",)
+        unit_note = ("host-commands:the-visitor-counter-unit",)
+        counter_script = lambda r: append(r, "deploy/aws/pilot-visitors.py", "\n")
+        counter_unit = lambda r: append(r, "deploy/aws/fbx-visitor-count.service", "\n")
+        site = lambda r: append(r, "deploy/aws/Caddyfile.pilot.j2", "\n")
+        front_image = lambda r: append(r, "deploy/front/Caddyfile", "\n")
+        both = lambda *steps: lambda r: [step(r) for step in steps]
+        check("a_counter_script_change_alone_lists_the_script_and_the_counter_restart",
+              auto(repo, base, tmp, "counter-script", counter_script, "stack",
+                   {"expected_changed_tasks": [SCRIPT_TASK, RUNS_TASK]}, notes=script_note))
+        check("a_counter_unit_change_alone_lists_the_unit_and_the_counter_restart",
+              auto(repo, base, tmp, "counter-unit", counter_unit, "stack",
+                   {"expected_changed_tasks": [UNIT_COUNTER_TASK, RUNS_TASK]}, notes=unit_note))
+        check("a_counter_script_and_unit_change_together_list_both_and_one_counter_restart",
+              auto(repo, base, tmp, "counter-both", both(counter_script, counter_unit), "stack",
+                   {"expected_changed_tasks": [SCRIPT_TASK, UNIT_COUNTER_TASK, RUNS_TASK]}, notes=script_note + unit_note))
+        check("a_site_file_and_counter_script_change_list_the_site_the_front_restart_and_the_counter_restart",
+              auto(repo, base, tmp, "site-script", both(site, counter_script), "stack",
+                   {"expected_changed_tasks": ["The pilot's site file", "Restart the front", SCRIPT_TASK, RUNS_TASK],
+                    "expected_changed_files": ["Caddyfile.pilot"]}, notes=script_note))
+        check("a_site_file_change_with_an_exchange_change_expects_no_front_restart_because_the_reload_recreates_the_front",
+              auto(repo, base, tmp, "site-exchange", both(site, crates), "stack",
+                   {"expected_changed_tasks": ["The pilot's site file", *ALWAYS], "expected_changed_files": ["Caddyfile.pilot"]}))
+        check("a_site_file_counter_script_and_exchange_change_match_the_logged_release_of_12_31_01_03",
+              auto(repo, base, tmp, "log-0103", both(site, counter_script, crates), "stack",
+                   {"expected_changed_tasks": ["The pilot's site file", SCRIPT_TASK, RUNS_TASK, *ALWAYS],
+                    "expected_changed_files": ["Caddyfile.pilot"]}, notes=script_note))
+        check("a_site_file_counter_script_and_front_image_change_match_the_logged_release_of_12_31_05_31",
+              auto(repo, base, tmp, "log-0531", both(site, counter_script, front_image), "stack",
+                   {"expected_changed_tasks": ["The pilot's site file", SCRIPT_TASK, RUNS_TASK, *ALWAYS],
+                    "expected_changed_files": ["Caddyfile.pilot"]}, notes=script_note))
         check("a_new_package_in_the_play_expects_the_packages_task_to_change",
               auto(repo, base, tmp, "packages", lambda r: edit(r, "deploy/aws/ansible/pilot-common.yml", "logrotate]", "logrotate, tree]"), "stack",
                    {"expected_changed_tasks": ["Packages"]}, notes=("host-commands:packages",)))

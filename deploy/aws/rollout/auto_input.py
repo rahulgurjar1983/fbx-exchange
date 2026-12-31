@@ -37,6 +37,8 @@ PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
 HOST_ENV_TASK = "The stack's settings"
 PACKAGES_TASK = "Packages"
 FRONT_RESTART = "Restart the front"
+COUNTER_SOURCES = ("The visitor counter script", "The visitor counter unit")
+COUNTER_RUNS = "The visitor counter runs with the stack"
 UNIT = "/etc/systemd/system/fbx-pilot.service"
 DEPLOYED = "/opt/fbx/deploy/"
 HOST_FILES = {name: UNIT if name == "fbx-pilot.service" else DEPLOYED + ("kratos/kratos.yml" if name == "kratos.yml" else name)
@@ -610,8 +612,12 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     packages_moved = PACKAGES_TASK in after and text_of(before, PACKAGES_TASK) != text_of(after, PACKAGES_TASK)
     roots = set(must) | ({HOST_ENV_TASK} if host_settings_changed else set()) | ({PAGE_TASK} if page_live else set()) \
         | ({PACKAGES_TASK} if packages_moved else set())
+    if any(name in must for name in COUNTER_SOURCES):
+        roots.add(COUNTER_RUNS)
+    exchange_new = service_changed("exchange", frm, to, frm) if registry else image_inputs_changed("exchange", frm, to)
+    exchange_env = text_of(before, PHASE_ENV_TASK) != text_of(after, PHASE_ENV_TASK)
     handlers = {h for n in roots for t in after.get(n, []) for h in notified(t)}
-    if front_new and host_settings_changed:
+    if host_settings_changed and (front_new or exchange_new or exchange_env):
         handlers.discard(FRONT_RESTART)
         roots.discard(FRONT_RESTART)
     expected = [n for n in after if n in roots or n in handlers]
