@@ -429,6 +429,15 @@ def engine_cases(p):
     page = p.touched(host, *NOT_ENGINE)
     allowed = ("no", host, page, none, same)
     yield "a_page_and_tooling_change_needs_no_run_when_the_host_holds_the_same_engine", [allowed]
+    server = "crates/fbx-server/Cargo.toml"
+    verifier = "crates/fbx-verifier/src/lib.rs"
+    manifest = p.text(host, server).replace('fbx-verifier = { path = "../fbx-verifier" }\n', "")
+    target = p.touched(host, verifier)
+    yield "the_test_only_verifier_does_not_change_the_engine", [("no", host, target, none, same)]
+    for kind in ("build-dependencies", "target.'cfg(unix)'.dependencies"):
+        linked = p.plant(host, {server: manifest + f'\n[{kind}]\nverify = {{ package = "fbx-verifier", path = "../fbx-verifier" }}\n'})
+        yield f"a_verifier_linked_through_{kind}_is_part_of_the_engine", [
+            ("yes", linked, p.touched(linked, verifier), none, [f"another engine: {verifier} differ"])]
     for path in ENGINE_MEMBERS:
         yield f"a_change_to_{path}_is_another_engine", [
             ("yes", host, p.plant(host, {path: p.text(host, path) + "# planted\n"}), none, ["no completed upgrade-snapshots run", f"another engine: {path} differ"])]
