@@ -57,6 +57,31 @@ impl Collar {
     }
 }
 
+/// Which text of rule 9 step 2 prices a batch (spec 1 rule 9, rule version 1, 2 or 3).
+///
+/// The rule comes from the batch's rule version, which the journal records in its seal; the core
+/// never picks it from the clock, a flag or a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceRule {
+    /// Rule versions 1 and 2: when resting orders fill, the aggressive side's limit sets the price.
+    AggressorLimit,
+    /// Rule version 3: the aggressive side pays the best competing offer it beat.
+    SecondPrice,
+}
+
+impl PriceRule {
+    /// The rule a batch of `version` is priced by: rule version 3 is the second price, every other
+    /// version the aggressor's limit.
+    #[must_use]
+    pub const fn for_version(version: u32) -> Self {
+        if version == 3 {
+            Self::SecondPrice
+        } else {
+            Self::AggressorLimit
+        }
+    }
+}
+
 /// The sealed state the core clears.
 #[derive(Debug, Clone, Copy)]
 pub struct Batch<'a> {
@@ -214,12 +239,29 @@ fn validate(orders: &[Order]) -> Result<(), ClearError> {
 /// Panics only if the rule 9 step 5 range is empty, which cannot happen because `D − S`
 /// never rises as the price rises.
 pub fn clear(batch: &Batch<'_>) -> Result<Outcome, ClearError> {
+    clear_under(batch, PriceRule::AggressorLimit)
+}
+
+/// Clears one batch as [`clear`] does, under the step 2 text of `rule`.
+///
+/// [`PriceRule::AggressorLimit`] is [`clear`] exactly. [`PriceRule::SecondPrice`] changes only
+/// the price of a batch whose resting orders fill on one side; volume, fills and rotation are the
+/// same.
+///
+/// # Errors
+///
+/// As [`clear`].
+///
+/// # Panics
+///
+/// As [`clear`].
+pub fn clear_under(batch: &Batch<'_>, rule: PriceRule) -> Result<Outcome, ClearError> {
     validate(batch.orders)?;
     let Some(reference) = batch.reference else {
         return Ok(Outcome::Hold(HoldReason::NoReference));
     };
     let Some((price, volume)) =
-        clearing_price(batch.orders, batch.current, reference, batch.rotation)?
+        clearing_price(batch.orders, batch.current, reference, batch.rotation, rule)?
     else {
         return Ok(Outcome::NoTrade);
     };

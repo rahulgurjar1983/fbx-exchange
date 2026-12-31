@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::allocate::{allocate, to_lots};
 use crate::error::ClearError;
+use crate::outcome::PriceRule;
 use crate::rotation::Rotation;
-use crate::types::{BatchId, Lots, Order, Price, Side};
+use crate::types::{AccountId, BatchId, Lots, Order, Price, Side};
 
 struct Row {
     price: Price,
@@ -109,11 +110,78 @@ pub(crate) fn resting_improvement(
     Ok(total)
 }
 
+/// Rule 9 step 2 under rule version 3: the aggressive side pays the best competing offer it beat,
+/// never worse for it than the candidate `price`, and only if the same orders fill the same lots
+/// at that price.
+fn second_price(
+    orders: &[Order],
+    current: BatchId,
+    price: Price,
+    volume: Lots,
+    rotation: &Rotation,
+) -> Result<Price, ClearError> {
+    let buys = allocate(orders, Side::Buy, price, volume, rotation)?;
+    let sells = allocate(orders, Side::Sell, price, volume, rotation)?;
+    let filled = |o: &Order| -> u64 {
+        let fills = match o.side {
+            Side::Buy => &buys.fills,
+            Side::Sell => &sells.fills,
+        };
+        fills.get(&o.id).map_or(0, |lots| lots.get())
+    };
+    let resting = |side: Side| {
+        orders
+            .iter()
+            .any(|o| o.side == side && o.batch < current && filled(o) > 0)
+    };
+    let (passive, aggressive) = match (resting(Side::Buy), resting(Side::Sell)) {
+        (false, true) => (Side::Sell, Side::Buy),
+        (true, false) => (Side::Buy, Side::Sell),
+        (true, true) | (false, false) => return Ok(price),
+    };
+    let quotes = orders
+        .iter()
+        .filter(|o| o.side == passive && filled(o) > 0)
+        .map(|o| o.price);
+    let winners: BTreeSet<AccountId> = orders
+        .iter()
+        .filter(|o| o.side == aggressive && filled(o) > 0)
+        .map(|o| o.account)
+        .collect();
+    let rivals = orders
+        .iter()
+        .filter(|o| {
+            o.side == aggressive
+                && filled(o) < o.lots.get()
+                && winners.iter().any(|a| *a != o.account)
+        })
+        .map(|o| o.price);
+    let offers = quotes.chain(rivals);
+    let second = match aggressive {
+        Side::Buy => offers.max().map(|offer| offer.min(price)),
+        Side::Sell => offers.min().map(|offer| offer.max(price)),
+    };
+    let Some(second) = second else {
+        return Ok(price);
+    };
+    if second == price {
+        return Ok(price);
+    }
+    let again_buys = allocate(orders, Side::Buy, second, volume, rotation)?;
+    let again_sells = allocate(orders, Side::Sell, second, volume, rotation)?;
+    if again_buys.fills == buys.fills && again_sells.fills == sells.fills {
+        Ok(second)
+    } else {
+        Ok(price)
+    }
+}
+
 pub(crate) fn clearing_price(
     orders: &[Order],
     current: BatchId,
     reference: Price,
     rotation: &Rotation,
+    rule: PriceRule,
 ) -> Result<Option<(Price, Lots)>, ClearError> {
     let rows = rows(orders)?;
     let vmax = rows.iter().map(|r| r.volume).max().unwrap_or(0);
@@ -134,7 +202,13 @@ pub(crate) fn clearing_price(
             .filter_map(|(r, g)| (g == best).then_some(r))
             .collect();
         if let [only] = rows.as_slice() {
-            return Ok(Some((only.price, volume)));
+            return match rule {
+                PriceRule::AggressorLimit => Ok(Some((only.price, volume))),
+                PriceRule::SecondPrice => Ok(Some((
+                    second_price(orders, current, only.price, volume, rotation)?,
+                    volume,
+                ))),
+            };
         }
     }
     let least = rows
