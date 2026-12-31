@@ -660,6 +660,47 @@ def second_factor_restart(t):
     ctx.close()
 
 
+def expired_code_step(t):
+    ctx, page = t.run.context()
+    email, password, secret, step = b.enrolled_account(page)
+    page.get_by_role("button", name="Sign out").click()
+    b.sign_in(page, email, password)
+    b.heading(page, "Authenticator code")
+    stand = Stand(page)
+
+    def expired(method, path):
+        return method == "POST" and path.startswith("/auth/self-service/login?flow=")
+
+    def session_401(route):
+        route.fulfill(status=401, headers={"Cache-Control": "no-store"},
+                      json={"code": "session", "message": "sign in again"})
+
+    stand.rules = [(expired, session_401)]
+    page.get_by_label("Code").fill("000000")
+    page.get_by_role("button", name="Continue").click()
+    b.heading(page, "Sign in")
+    expect(page.get_by_text("your sign-in expired; sign in again", exact=True)).to_be_visible()
+    expect(page.locator("body")).not_to_contain_text("the exchange is not answering")
+    stand.clear()
+    b.sign_in(page, email, password)
+    b.second_factor(page, secret, step)
+    ctx.close()
+
+
+def start_again_button(t):
+    ctx, page = t.run.context()
+    email, password, secret, step = b.enrolled_account(page)
+    page.get_by_role("button", name="Sign out").click()
+    b.sign_in(page, email, password)
+    b.heading(page, "Authenticator code")
+    page.get_by_role("button", name="Sign out and start again").click()
+    b.heading(page, "Sign in")
+    expect(page.get_by_text("signed out; sign in again", exact=True)).to_be_visible()
+    b.sign_in(page, email, password)
+    b.second_factor(page, secret, step)
+    ctx.close()
+
+
 def unknown_session_restart(run):
     ctx, page = run.context()
     ctx.add_init_script(WATCH_SIGN_IN)
@@ -858,6 +899,10 @@ def checks(browser, repeat=1):
         tidy(t)
     second_factor_restart(t)
     b.passed("the_second_factor_screen_keeps_the_session_through_a_restart")
+    expired_code_step(t)
+    b.passed("a_code_step_answered_401_session_says_the_sign_in_expired_ends_the_session_and_shows_sign_in")
+    start_again_button(t)
+    b.passed("the_code_screen_offers_sign_out_and_start_again_and_the_account_signs_in_after_it")
     account_switch(t)
     b.passed("an_account_switch_in_an_outage_sends_no_pending_order")
     case = password_change_elsewhere(t, False)
