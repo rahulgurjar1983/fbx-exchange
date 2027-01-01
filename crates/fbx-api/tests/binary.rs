@@ -6667,6 +6667,15 @@ async fn the_binary_steps_a_format_1_journal_to_format_2_from_a_signed_file_in_i
     )
     .await;
     x.serving().await;
+    let launched = x.killed().await;
+    assert!(
+        launched.contains(
+            "format-2 step refused: new-journal: this start launched the journal at record format 1; the step waits for the next start; starting on record format 1"
+        ),
+        "{launched}"
+    );
+    x.respawn();
+    x.serving_after_a_killed_writer().await;
     let records = x.records().await;
     let report = x.killed().await;
     assert!(
