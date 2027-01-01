@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import decimal
 import hashlib
 import ipaddress
 import json
@@ -589,7 +590,7 @@ class Stack:
             if status == 200:
                 break
             time.sleep(2)
-        return {"accounts": accounts, "book": book, "leaderboard": steady(board)}
+        return {"accounts": accounts, "book": book, "leaderboard": board_totals(steady(board))}
 
     def read_keys(self):
         listed = self.psql("journal", "SELECT DISTINCT line::jsonb->>'account' FROM journal WHERE kind = 'account_opened'").split()
@@ -658,6 +659,19 @@ def steady(view):
     if isinstance(view, list):
         return [steady(v) for v in view]
     return view
+
+
+def board_totals(board):
+    if not isinstance(board, dict) or not any(isinstance(board.get(k), list) for k in ("ranked", "unranked", "operator")):
+        return board
+    out = {}
+    for section in ("ranked", "unranked", "operator"):
+        rows = [r for r in board.get(section) or [] if isinstance(r, dict)]
+        sums = {}
+        for field in ("fills", "days", "fees", "pnl", "not_counted"):
+            sums[field] = str(sum(decimal.Decimal(str(r.get(field) or 0)) for r in rows))
+        out[section] = {"rows": len(rows), **sums, "ranks": sorted(r.get("rank") for r in rows if r.get("rank") is not None)}
+    return out
 
 
 def fbx_request_status(base):
