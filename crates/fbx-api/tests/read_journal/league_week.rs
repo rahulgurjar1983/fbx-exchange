@@ -112,6 +112,16 @@ impl Tape {
 
 async fn week_server(reads: &super::Parts, seq: i64) -> (Server, Arc<ManualClock>) {
     let p = parts().await;
+    let identity = connect(&p.identity_admin).await;
+    for (account, name) in [(HOUSE_BUY, "house-buy"), (HOUSE_SELL, "house-sell")] {
+        identity
+            .execute(
+                "INSERT INTO leaderboard_profile (account, name, operator) VALUES ($1, $2, true)",
+                &[&account.get().to_be_bytes().as_slice(), &name],
+            )
+            .await
+            .expect("mark the house fixture accounts");
+    }
     let start = UtcMicros::parse(FIRST).expect("fixture date");
     let clock = Arc::new(ManualClock::new(start, HEALTHY));
     let db = JournalDb::connect(&p.journal_url, "league-week", p.lease)
