@@ -15,7 +15,7 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, MatchedPath, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
@@ -2804,17 +2804,11 @@ impl App {
             .route("/v1/rails", get(rails))
             .route("/v1/deposits", get(list_deposits))
             .route("/v1/withdrawals", post(withdrawal).get(list_withdrawals))
-            .route(
-                "/v1/withdrawals/{id}",
-                axum::routing::delete(cancel_withdrawal),
-            )
+            .route("/v1/withdrawals/{id}", delete(cancel_withdrawal))
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders/history", get(orders_history))
             .route("/v1/orders", post(place).delete(cancel_all))
-            .route(
-                "/v1/orders/{id}",
-                axum::routing::patch(modify).delete(cancel),
-            )
+            .route("/v1/orders/{id}", patch(modify).delete(cancel))
             .route("/v1/fills", get(fills))
             .route("/v1/history", get(history));
         let routes = routes.route("/v1/feedback", post(feedback));
@@ -2849,10 +2843,7 @@ impl App {
                 .route("/v1/league/weeks", get(league_weeks::league_weeks))
                 .route("/v1/league/weeks/{week}", get(league_weeks::league_week))
                 .route("/v1/agents/notes", get(agent::notes).post(agent::post_note))
-                .route(
-                    "/v1/agents/notes/{id}",
-                    axum::routing::delete(agent::delete_note),
-                )
+                .route("/v1/agents/notes/{id}", delete(agent::delete_note))
         } else {
             routes
         };
@@ -2872,15 +2863,9 @@ impl App {
                         .post(keys_make)
                         .layer(axum::middleware::map_response(uncached_response)),
                 )
-                .route(
-                    "/v1/keys/{id}",
-                    axum::routing::delete(key_revoke).patch(key_scopes),
-                )
+                .route("/v1/keys/{id}", delete(key_revoke).patch(key_scopes))
                 .route("/v1/keys/{id}/confirm", post(key_confirm))
-                .route(
-                    "/v1/keys/{id}/addresses",
-                    axum::routing::delete(key_addresses_clear),
-                )
+                .route("/v1/keys/{id}/addresses", delete(key_addresses_clear))
         } else {
             routes
         };
