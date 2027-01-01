@@ -1168,9 +1168,20 @@
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
         " ",
-        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })));
+        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
+      frontAgent());
     app.replaceChildren(front);
     watchFront(front);
+  }
+
+  function frontAgent() {
+    const tell = "Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only).";
+    return el("div", { class: "front-agent", role: "group", "aria-label": "For bots and AI agents" },
+      el("p", { text: "Your bot or AI agent gets a funded key with one call and trades BTC/USDT. Pilot, test money only." }),
+      el("p", {}, "Tell your agent: ", el("code", { id: "front-agent-text", text: tell }), " ",
+        el("button", { type: "button", id: "front-agent-copy", text: "Copy", "aria-label": "Copy the text for your agent", on: { click: (e) => copyText(e.currentTarget, tell) } })),
+      el("p", {}, "Or run it yourself: ", el("code", { id: "front-agent-curl", text: "curl -fsS -X POST https://pilot.fbatchex.com/v1/guest" })),
+      el("p", {}, el("a", { class: "touch", href: "/agents/?ref=front-agent", text: "Guide for agents" })));
   }
 
   async function startGuest() {
