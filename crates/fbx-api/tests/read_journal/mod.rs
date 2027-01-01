@@ -72,6 +72,24 @@ async fn explain_database(client: &Client) {
         .expect("capture the plans of every new connection to this test database");
 }
 
+async fn writer_with_address(p: &Parts) -> fbx_server::Writer {
+    let mut writer = custody_address_writer(p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(&mut writer).await;
+    writer
+}
+
 async fn start(p: Parts, journal: &Client) -> Server {
     let identity = connect(&p.identity_admin).await;
     journal
@@ -87,20 +105,7 @@ async fn start(p: Parts, journal: &Client) -> Server {
         )
         .await
         .expect("an identity for the existing account");
-    let mut writer = custody_address_writer(&p).await;
-    writer
-        .request_address(A, "BTC/bitcoin-regtest")
-        .expect("ask");
-    writer
-        .address(
-            A,
-            "BTC/bitcoin-regtest",
-            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
-            now_micros(),
-        )
-        .await
-        .expect("address");
-    archive_all(&mut writer).await;
+    let writer = writer_with_address(&p).await;
 
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::from([(
         COOKIE.to_owned(),

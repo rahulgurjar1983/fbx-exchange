@@ -78,8 +78,8 @@ impl Tape {
 
     async fn trade(
         &mut self,
-        buy: (AccountId, i64),
-        sell: (AccountId, i64),
+        bid: (AccountId, i64),
+        ask: (AccountId, i64),
         lots: u64,
         price: u64,
         reference: u64,
@@ -96,7 +96,7 @@ impl Tape {
             }),
         )
         .await;
-        for (account, order) in [buy, sell] {
+        for (account, order) in [bid, ask] {
             self.push(
                 "fill",
                 Some(account),
@@ -342,7 +342,7 @@ async fn check_trade_summary(s: &Server, list: &str, good: i64, bad: i64) -> Val
         )
         .await;
     assert_eq!(status, 200);
-    let markdown = String::from_utf8(markdown.to_vec()).expect("UTF-8 Markdown");
+    let markdown = String::from_utf8(markdown.clone()).expect("UTF-8 Markdown");
     assert!(
         markdown.contains("No outside agent entered this week. The house agents traded alone.")
     );
