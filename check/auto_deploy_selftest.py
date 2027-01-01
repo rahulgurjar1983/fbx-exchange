@@ -1030,6 +1030,60 @@ def a_live_stack_with_a_failed_smoke_is_the_next_releases_base(tmp):
     return problems
 
 
+def a_writer_stop_finding_names_the_deploy_issue(tmp):
+    problems = []
+    r = Rig(tmp / "writer-stops")
+    r.deployed(r.release)
+    line = "FAIL writer-stops: 2 during the rollout at 2027-01-01T19:07:23.120000000Z, 2027-01-01T19:08:27.450000000Z"
+    r.touch("pilot-rollout-out", f"PASS W8: serving\n{line}\nSTOP U7: the comparison failed with exit 35\n")
+    r.touch("pilot-rollout-rc", "35")
+    r.touch("rollout-journal", json.dumps([{"step": "W8", "event": "end", "exit": 0}, {"step": "U7", "event": "end", "exit": 35},
+                                           {"step": "all", "event": "live-closed"}]))
+    rc, out = r.go()
+    issues = r.open_issues()
+    if rc != 1 or len(issues) != 1 or issues[0]["labels"] != ["deploy-plan"]:
+        problems.append(f"a writer stop after W8 should fail the run and open one deploy-plan notice: {rc} {[(i['labels'], i['title']) for i in issues]} {out[-300:]}")
+    elif "writer stopped during the rollout" not in issues[0]["title"] or line not in issues[0]["body"]:
+        problems.append(f"the notice's title should say the writer stopped during the rollout and its body should carry the finding: {issues[0]['title']!r} {issues[0]['body'][-400:]!r}")
+    plain = Rig(tmp / "no-writer-stops")
+    plain.deployed(plain.release)
+    plain.touch("pilot-rollout-out", "PASS W8: serving\nFAIL images: lease epoch 3344 -> 3346, want unchanged\nSTOP U7: the comparison failed with exit 29\n")
+    plain.touch("pilot-rollout-rc", "29")
+    plain.touch("rollout-journal", json.dumps([{"step": "W8", "event": "end", "exit": 0}, {"step": "U7", "event": "end", "exit": 29},
+                                               {"step": "all", "event": "live-closed"}]))
+    plain.go()
+    issues = plain.open_issues()
+    if len(issues) != 1 or "writer stopped" in issues[0]["title"]:
+        problems.append(f"a finding other than writer-stops should not say the writer stopped: {[i['title'] for i in issues]}")
+    return problems
+
+
+def a_tooling_release_records_itself_and_touches_no_host(tmp):
+    problems = []
+    r = Rig(tmp / "tooling", page=True)
+    r.deployed(r.release)
+    r.touch("auto-said", "AUTO tooling")
+    rc, out = r.go()
+    pages, stacks = r.calls("page-release.sh"), r.calls("pilot-rollout.sh")
+    if rc != 0 or pages or stacks or "AUTO tooling" not in out:
+        problems.append(f"AUTO tooling should run neither page-release.sh nor a rollout and pass: {rc} {pages} {stacks} {out[-300:]}")
+    if r.lines("evidence-calls.jsonl") or r.posted() == []:
+        problems.append(f"AUTO tooling should ask for no page or stack evidence and still record a deployment: {r.lines('evidence-calls.jsonl')} {len(r.posted())}")
+    deps = deployment_states(r)
+    if len(deps) != 2 or deps[-1][1] != ["in_progress", "success"] or not (deps[-1][2][-1] or "").startswith("tooling auto-"):
+        problems.append(f"a tooling deploy should record its deployment as tooling: {deps}")
+    r.touch("auto-said", "AUTO stack")
+    r.advance()
+    rc, out = r.go()
+    stacks = r.calls("pilot-rollout.sh")
+    inputs = r.lines("auto-input-calls.jsonl")
+    if rc != 0 or len(stacks) != 1 or stacks[0]["input"]["from"] != r.release:
+        problems.append(f"a tooling deploy must not become the next rollout's base: {rc} {stacks} {out[-300:]}")
+    if any("--page-live" in args for args in inputs):
+        problems.append(f"a tooling deploy must not make a page release live: {inputs}")
+    return problems
+
+
 def a_rollout_script_older_than_the_close_is_closed_by_the_runner_after_w8(tmp):
     problems = []
     r = Rig(tmp / "old-rollout-script")
@@ -2340,7 +2394,7 @@ CASES = (halt_in_force, nothing_to_deploy, a_finding_after_a_release_opens_one_i
          a_plan_issue_does_not_stop_a_later_head, an_old_plan_halt_issue_does_not_stop_a_run, the_runner_closes_no_issue,
          a_classifier_error_opens_a_plan_issue_not_a_halt, a_failed_rollout_still_opens_a_halt_that_blocks,
          a_declined_rollout_opens_no_halt_and_the_next_run_retries, three_declines_in_a_row_open_one_notice_and_still_retry,
-         a_failure_after_the_play_still_opens_a_blocking_halt, a_live_stack_with_a_failed_smoke_is_the_next_releases_base, a_rollout_script_older_than_the_close_is_closed_by_the_runner_after_w8,
+         a_failure_after_the_play_still_opens_a_blocking_halt, a_live_stack_with_a_failed_smoke_is_the_next_releases_base, a_writer_stop_finding_names_the_deploy_issue, a_tooling_release_records_itself_and_touches_no_host, a_rollout_script_older_than_the_close_is_closed_by_the_runner_after_w8,
          a_decline_does_not_become_the_pilots_release, a_decline_keeps_a_person_resolved_failure_resolved,
          a_head_that_keeps_declining_backs_off, a_real_rollout_declined_at_w1_is_retried_by_the_next_run,
          the_gate_is_given_the_pilots_release, stack_success, stack_failure, step_lines_only_for_real_steps, page_path, unresolved_deployments_block,

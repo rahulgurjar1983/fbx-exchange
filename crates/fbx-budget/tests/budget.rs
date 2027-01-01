@@ -368,3 +368,19 @@ fn the_connections_after_a_take_fit_in_the_lease_taken() {
     );
     assert!(fbx_budget::TAKEOVER_CONNECT_BOUND < fbx_budget::TAKEOVER_BOUND);
 }
+
+#[test]
+fn a_rollout_heavy_step_waits_for_idle_io_above_a_quiet_host_and_below_the_measured_stall() {
+    assert!(
+        fbx_budget::HOST_ROLLOUT_IO_AVG10_MAX > 6 && fbx_budget::HOST_ROLLOUT_IO_AVG10_MAX < 20,
+        "a quiet host reads under 6 and the release that stalled the writer read 20 to 37"
+    );
+    assert!(
+        fbx_budget::HOST_ROLLOUT_IO_POLL < fbx_budget::HOST_ROLLOUT_IO_WAIT,
+        "a wait spans at least one poll"
+    );
+    assert!(
+        fbx_budget::HOST_ROLLOUT_IO_WAIT < fbx_budget::HOST_BACKUP_ARCHIVE_BOUND,
+        "the guard never holds a step longer than the archive's own time limit"
+    );
+}

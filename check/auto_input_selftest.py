@@ -874,6 +874,33 @@ def main():
         check("an_accumulated_range_with_a_file_shipped_to_the_host_is_a_stack_release_not_a_page_release",
               auto(repo, base, tmp, "stack-accumulated", lambda r: accumulated(r, "deploy/aws/compose.pilot.yaml"), "stack",
                    {"expected_changed_tasks": ["The stack's files", "The stack's settings", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
+        def tooling(r, *more):
+            for rel in (".github/workflows/ci.yml", "check/clearing_cases.py", "docs/pilot-runbook.md", "specs/001zzl-more-markets.md"):
+                (r / rel).parent.mkdir(parents=True, exist_ok=True)
+                (r / rel).write_text("changed\n")
+            append(r, "deploy/aws/pilot-ops.sh", "\n")
+            for rel in more:
+                append(r, rel, "\n")
+        check("a_range_of_only_docs_specs_checks_workflows_and_operator_scripts_is_a_tooling_release",
+              auto_notes(repo, base, tmp, "tooling", tooling, (), want_class="tooling"))
+        check("a_tooling_range_stays_tooling_while_a_page_release_is_live",
+              auto_notes(repo, base, tmp, "tooling-page-live", tooling, (), "--page-live", want_class="tooling"))
+        check("a_deleted_doc_is_a_tooling_release",
+              auto_notes(repo, base, tmp, "tooling-delete", lambda r: (r / "check/pilot_rollout_smoke.py").unlink(), (), want_class="tooling"))
+        check("a_tooling_range_with_a_page_file_is_a_page_release",
+              auto_notes(repo, base, tmp, "tooling-page", lambda r: tooling(r, "deploy/front/site/app.js"), (), want_class="page"))
+        check("a_tooling_range_with_a_crates_file_is_a_stack_release",
+              auto_notes(repo, base, tmp, "tooling-crates", lambda r: tooling(r, "crates/fbx-server/src/book.rs"), (), want_class="stack"))
+        check("a_tooling_range_with_a_file_shipped_to_the_host_is_a_stack_release",
+              auto_notes(repo, base, tmp, "tooling-compose", lambda r: tooling(r, "deploy/aws/compose.pilot.yaml"), (), want_class="stack"))
+        check("a_tooling_range_with_an_exchange_image_input_under_check_is_a_stack_release",
+              auto_notes(repo, base, tmp, "tooling-binary", lambda r: (tooling(r), (r / "check/production_binary.sh").write_text("changed\n")), (), want_class="stack"))
+        check("a_tooling_range_with_a_rollout_script_is_not_a_tooling_release",
+              auto_notes(repo, base, tmp, "tooling-rollout", lambda r: tooling(r, "deploy/aws/rollout/compare.py"), (), want_class="stack"))
+        check("a_tooling_range_with_the_approval_rules_is_not_a_tooling_release",
+              plan(repo, base, tmp, "tooling-rules", lambda r: (tooling(r), edit(r, APPROVALS_PY, "APPROVAL_DAYS = 14", "APPROVAL_DAYS = 30")), ["approval-rules"], exact=True))
+        check("a_tooling_range_with_a_sign_up_change_is_a_stack_release_with_its_note",
+              auto_notes(repo, base, tmp, "tooling-signup", lambda r: (tooling(r), settings(r, sign_up="invited")), ("sign-up",), want_class="stack"))
         check("a_compose_change_lists_the_stack_files_task_and_the_changed_file",
               auto(repo, base, tmp, "compose", lambda r: append(r, "deploy/aws/compose.pilot.yaml", "\n"), "stack",
                    {"expected_changed_tasks": ["The stack's files", "Restart the stack"], "expected_changed_files": ["compose.pilot.yaml"]}))
