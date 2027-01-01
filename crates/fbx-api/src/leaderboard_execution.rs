@@ -5,10 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::league_activity::WeekActivity;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Execution {
     orders: HashMap<u64, Order>,
-    seal: Option<(u64, u64)>,
+    seal: Option<(u64, Option<u64>)>,
+    previous_seal: u64,
+    latest_seal: u64,
+    activity: Option<WeekActivity>,
     batch: Option<Batch>,
     accounts: HashMap<String, Profit>,
     groups: HashMap<String, Profit>,
@@ -97,6 +102,17 @@ fn exclude<'a>(total: i128, partners: impl Iterator<Item = &'a i128>, share: i12
 }
 
 impl Execution {
+    pub(super) fn archive_weeks(&mut self) {
+        self.activity.get_or_insert_with(WeekActivity::default);
+    }
+
+    pub(super) fn take_week(&mut self, links: &HashMap<String, String>) -> WeekActivity {
+        self.finish(links);
+        self.activity
+            .as_mut()
+            .map_or_else(WeekActivity::default, std::mem::take)
+    }
+
     pub(super) fn fold(
         &mut self,
         kind: &str,
@@ -110,13 +126,26 @@ impl Execution {
         let body = &record["body"];
         let seq = record["seq"].as_u64();
         let order = body["order"].as_u64();
+        if matches!(kind, "order_accepted" | "order_replaced")
+            && let Some((activity, account)) =
+                self.activity.as_mut().zip(record["account"].as_str())
+        {
+            activity.order(account);
+        }
         match kind {
-            "seal" => self.seal = seq.zip(body["reference"].as_u64()),
+            "seal" => {
+                self.seal = seq.map(|seq| (seq, body["reference"].as_u64()));
+                self.previous_seal = self.latest_seal;
+                self.latest_seal = seq.unwrap_or(self.latest_seal);
+            }
             "outcome" => {
                 if let Some((seq, reference)) = self.seal.take()
                     && body["batch_seq"].as_u64() == Some(seq)
                 {
-                    self.batch = Some(Batch {
+                    if let Some(activity) = &mut self.activity {
+                        activity.outcome(seq, reference, body);
+                    }
+                    self.batch = reference.map(|reference| Batch {
                         reference: i128::from(reference),
                         hour,
                         complete: true,
@@ -183,8 +212,15 @@ impl Execution {
         if order.is_some_and(|order| order.lots == 0) {
             self.orders.remove(&id);
         }
+        let filled = record["account"].as_str().zip(order);
+        if let Some(activity) = &mut self.activity {
+            activity.saw_fill();
+            if let Some((account, order)) = filled {
+                activity.fill(account, order.buy, id < self.previous_seal, lots);
+            }
+        }
         let Some(batch) = &mut self.batch else { return };
-        let Some((account, order)) = record["account"].as_str().zip(order) else {
+        let Some((account, order)) = filled else {
             batch.complete = false;
             return;
         };
@@ -205,6 +241,9 @@ impl Execution {
     }
 
     fn finish(&mut self, links: &HashMap<String, String>) {
+        if let Some(activity) = &mut self.activity {
+            activity.finish();
+        }
         let Some(batch) = self.batch.take() else {
             return;
         };

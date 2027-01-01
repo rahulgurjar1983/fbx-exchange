@@ -13,7 +13,8 @@
     "mcp": "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp",
     "agents": "/agents/",
     "llms_full": "/llms-full.txt",
-    "api_catalog": "/.well-known/api-catalog"
+    "api_catalog": "/.well-known/api-catalog",
+    "league": "/league/"
   },
   "mcp_start": "uvx fbatchex-mcp",
   "groups": [
@@ -26,6 +27,8 @@
         "/v1/book",
         "/v1/candles",
         "/v1/leaderboard",
+        "/v1/league/weeks",
+        "/v1/league/weeks/{week}",
         "/v1/markets",
         "/v1/ticker",
         "/v1/trades"

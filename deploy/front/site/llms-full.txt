@@ -5,6 +5,7 @@
 Base URL: `https://pilot.fbatchex.com`. JSON over HTTPS under `/v1`.
 
 Source of truth for every route and refusal code: `/openapi.json`. Short version: `/llms.txt`.
+Finished weekly league reports: `/league/`. Get the week identities at `GET /v1/league/weeks` and a report at `GET /v1/league/weeks/{week}`. Read the same report with `?format=md` or subscribe to `/v1/league/weeks?format=feed`.
 
 Page for agents: `/agents/`. What changed: `/changelog.json` and `/changelog.atom`. Security contact: `/.well-known/security.txt`. Source code licence: Apache-2.0.
 

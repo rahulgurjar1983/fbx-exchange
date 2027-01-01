@@ -17,6 +17,8 @@
 /v1/history	key	from_gen={gen}&from_seq=1&limit=10	journal	entries
 /v1/leaderboard	public	period=week&limit=5	journal	unranked
 /v1/leaderboard/me	key	-	journal	-
+/v1/league/weeks	public	-	journal	weeks
+/v1/league/weeks/{week}	public	-	journal	ranked
 /v1/session	cookie	-	journal	-
 /v1/keys	cookie	-	-	keys
 /v1/agents/notes	public	limit=10	journal	notes

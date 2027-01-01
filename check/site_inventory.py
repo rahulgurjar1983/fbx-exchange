@@ -110,6 +110,13 @@ def check(site=SITE, spec=SPEC):
     for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/skill.md", "/.well-known/security.txt", "/log.md", "/log.json"):
         if not (site / needed.lstrip("/")).is_file():
             problems.append(f"the site does not hold {needed}")
+    if "/league/" not in found:
+        problems.append("the site does not hold /league/")
+    for name in ("agents/index.html", "challenge/index.html", "leaderboard/index.html", "llms.txt", "skill.md"):
+        if not re.search(r'/league/(?:[?"`)\s]|$)', (site / name).read_text(encoding="utf-8")):
+            problems.append(f"{name} does not link /league/")
+    if (site / "sitemap.xml").read_text(encoding="utf-8").count("<loc>https://pilot.fbatchex.com/league/</loc>") != 1:
+        problems.append("sitemap.xml must list /league/ once")
     problems.extend(skill_problems(site, spec))
     return problems
 

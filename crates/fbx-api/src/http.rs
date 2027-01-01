@@ -3,6 +3,7 @@
 mod agent;
 mod guest;
 mod leaderboard_checkpoint;
+mod league_weeks;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +15,7 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, MatchedPath, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
@@ -2803,17 +2804,11 @@ impl App {
             .route("/v1/rails", get(rails))
             .route("/v1/deposits", get(list_deposits))
             .route("/v1/withdrawals", post(withdrawal).get(list_withdrawals))
-            .route(
-                "/v1/withdrawals/{id}",
-                axum::routing::delete(cancel_withdrawal),
-            )
+            .route("/v1/withdrawals/{id}", delete(cancel_withdrawal))
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders/history", get(orders_history))
             .route("/v1/orders", post(place).delete(cancel_all))
-            .route(
-                "/v1/orders/{id}",
-                axum::routing::patch(modify).delete(cancel),
-            )
+            .route("/v1/orders/{id}", patch(modify).delete(cancel))
             .route("/v1/fills", get(fills))
             .route("/v1/history", get(history));
         let routes = routes.route("/v1/feedback", post(feedback));
@@ -2845,11 +2840,10 @@ impl App {
                     post(guest::start_guest).delete(guest::close_guest),
                 )
                 .route("/v1/account/agent", post(agent::register_agent))
+                .route("/v1/league/weeks", get(league_weeks::league_weeks))
+                .route("/v1/league/weeks/{week}", get(league_weeks::league_week))
                 .route("/v1/agents/notes", get(agent::notes).post(agent::post_note))
-                .route(
-                    "/v1/agents/notes/{id}",
-                    axum::routing::delete(agent::delete_note),
-                )
+                .route("/v1/agents/notes/{id}", delete(agent::delete_note))
         } else {
             routes
         };
@@ -2869,15 +2863,9 @@ impl App {
                         .post(keys_make)
                         .layer(axum::middleware::map_response(uncached_response)),
                 )
-                .route(
-                    "/v1/keys/{id}",
-                    axum::routing::delete(key_revoke).patch(key_scopes),
-                )
+                .route("/v1/keys/{id}", delete(key_revoke).patch(key_scopes))
                 .route("/v1/keys/{id}/confirm", post(key_confirm))
-                .route(
-                    "/v1/keys/{id}/addresses",
-                    axum::routing::delete(key_addresses_clear),
-                )
+                .route("/v1/keys/{id}/addresses", delete(key_addresses_clear))
         } else {
             routes
         };
@@ -9275,7 +9263,7 @@ async fn orders_history_page(
 }
 
 /// The records the leaderboard folds, in sequence order, after the last one it has.
-const LEADERBOARD_SQL: &str = "SELECT seq, line FROM journal WHERE kind = ANY($1::text[]) \
+const LEADERBOARD_SQL: &str = "SELECT seq, line, hash FROM journal WHERE kind = ANY($1::text[]) \
     AND seq > $2 AND seq <= $2 + LEAST($4, $3::bigint - $2) ORDER BY seq LIMIT $4";
 
 #[derive(Default)]
@@ -9402,6 +9390,8 @@ struct LeaderboardFold {
     target: Option<Position>,
     refresh_at: Duration,
     salt: Vec<u8>,
+    archive: bool,
+    closed: Option<league_weeks::ClosedWeek>,
 }
 
 impl LeaderboardFold {
@@ -9432,6 +9422,9 @@ impl LeaderboardFold {
                         if board.rules() == self.rules && board.links() == &links =>
                     {
                         self.board = board;
+                        if self.archive {
+                            self.board.archive_weeks();
+                        }
                         self.cursor = cursor;
                         self.saved = cursor;
                     }
@@ -9451,8 +9444,18 @@ impl LeaderboardFold {
         }
         let target = self.target.ok_or("no public watermark")?;
         let upper = i64::try_from(target.seq()).unwrap_or(i64::MAX);
-        if self.cursor < upper {
-            self.page(journal, upper).await?;
+        if self.cursor < upper && self.closed.is_none() {
+            self.page(journal, upper, leaderboard_now(st)).await?;
+        }
+        if let Some(closed) = &self.closed {
+            if self.salt.is_empty() {
+                self.salt = leaderboard_db(async {
+                    Keys::leaderboard_salt_on(&*identity.lock().await).await
+                })
+                .await?;
+            }
+            league_weeks::save(st, identity, &self.board, closed, &self.salt).await?;
+            self.closed = None;
         }
         if self.cursor >= upper && target.seq() <= st.public_cap_seq() {
             self.save(journal, identity, generation).await?;
@@ -9464,35 +9467,63 @@ impl LeaderboardFold {
         Ok(())
     }
 
-    async fn page(&mut self, journal: &Client, upper: i64) -> Result<(), &'static str> {
+    async fn page(&mut self, journal: &Client, upper: i64, now: i64) -> Result<(), &'static str> {
         let rows = leaderboard_db(
             journal.query(LEADERBOARD_SQL, &[&self.kinds, &self.cursor, &upper, &PAGE]),
         )
         .await?;
         let mut board = std::mem::take(&mut self.board);
+        let through = self.cursor.saturating_add(PAGE).min(upper);
+        let archive = self.archive;
         let folded = tokio::task::spawn_blocking(move || {
             for row in rows {
-                let record = serde_json::from_str(row.get::<_, &str>(1)).ok()?;
+                let record: Value = serde_json::from_str(row.get::<_, &str>(1)).ok()?;
+                if archive
+                    && let Some(start) = board
+                        .week_before(crate::leaderboard::parse_time(record["time"].as_str()?).ok()?)
+                {
+                    let seq: i64 = row.get(0);
+                    if start >= crate::leaderboard::week_start(now) {
+                        return Some((board, seq.saturating_sub(1), None));
+                    }
+                    let activity = board.take_week_activity();
+                    board.fold(&record).ok()?;
+                    return Some((
+                        board,
+                        seq,
+                        Some(league_weeks::ClosedWeek {
+                            start,
+                            seq,
+                            hash: row.get(2),
+                            activity,
+                        }),
+                    ));
+                }
                 board.fold(&record).ok()?;
             }
-            Some(board)
+            Some((board, through, None))
         })
         .await;
-        let Ok(Some(board)) = folded else {
+        let Ok(Some((board, cursor, closed))) = folded else {
             self.reset();
             return Err("journal record could not be folded");
         };
         self.board = board;
-        self.cursor = self.cursor.saturating_add(PAGE).min(upper);
+        self.cursor = cursor;
+        self.closed = closed;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.board = Board::with_rules(self.rules);
+        if self.archive {
+            self.board.archive_weeks();
+        }
         self.started = false;
         self.cursor = 0;
         self.saved = 0;
         self.target = None;
+        self.closed = None;
     }
 
     async fn save(
@@ -9593,8 +9624,13 @@ fn leaderboard_fold_start(st: &AppState) -> LeaderboardFold {
         .settings
         .get()
         .map_or_else(Rules::default, |s| s.rules);
+    let archive = st.guests_enabled();
+    let mut board = Board::with_rules(rules);
+    if archive {
+        board.archive_weeks();
+    }
     LeaderboardFold {
-        board: Board::with_rules(rules),
+        board,
         rules,
         kinds: KINDS.iter().map(|kind| (*kind).to_owned()).collect(),
         started: false,
@@ -9603,6 +9639,8 @@ fn leaderboard_fold_start(st: &AppState) -> LeaderboardFold {
         target: None,
         refresh_at: Duration::ZERO,
         salt: Vec::new(),
+        archive,
+        closed: None,
     }
 }
 
@@ -9679,8 +9717,12 @@ async fn openapi(State(st): Shared) -> Response {
     let mut document = DOCUMENT
         .get_or_init(|| serde_json::from_str(DESCRIPTION).expect("the checked OpenAPI description"))
         .clone();
-    let origin = st
-        .public_origin
+    document["servers"] = json!([{"url": public_origin(&st)}]);
+    public_no_store(Json(document).into_response())
+}
+
+fn public_origin(st: &AppState) -> &str {
+    st.public_origin
         .get()
         .map(String::as_str)
         .or_else(|| {
@@ -9689,9 +9731,7 @@ async fn openapi(State(st): Shared) -> Response {
                 .as_ref()
                 .map(|sessions| sessions.origin.as_str())
         })
-        .unwrap_or("http://127.0.0.1:8081");
-    document["servers"] = json!([{"url": origin}]);
-    public_no_store(Json(document).into_response())
+        .unwrap_or("http://127.0.0.1:8081")
 }
 
 async fn leaderboard(
