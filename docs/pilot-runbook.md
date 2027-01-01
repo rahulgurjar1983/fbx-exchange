@@ -2120,9 +2120,23 @@ newest archived one.
 bytes a row (spec 1zm section 1). At 11.2 million rows that is about 5.8 GB of heap. Plan on the
 compressed archives (1 to 2 GB), the unpacked copy files (about 6 GB), the restored database with its
 indexes and WAL (about 9 GB) and the image builds (about 10 GB): keep 40 GB free (48 GB with a dump
-and its unpacked copy). The restore takes
-about 30 minutes. The rest is the replays the rehearsal exists to measure: a full replay of 11.2
-million rows at each verifier run and at the cold first start. Expect two to four hours in all.
+and its unpacked copy).
+
+**How long the restore takes.** The first real run (2027-01-01, 11,533,562 rows, on build server 2
+while unrelated fuzz jobs held its load at 14 to 59) took 8,135 s from the first `pg_restore` to the
+end of the chain check. Of that, the `COPY` of the rows took 7,422 s (about 0.8 MB a second). The
+journal table's indexes, constraints and triggers were already in place, so each row updated them,
+and the WAL forced a checkpoint every two and a half minutes. Then `count(*)` took 106 s and the
+chain check 561 s. Placing the 501,245 young segments in the throwaway bucket took 30 more minutes.
+The tool now loads the schema without indexes, constraints or triggers (`pg_restore
+--section=pre-data --section=data`). Then it copies the rows and builds them after (`--section=post-data`,
+with `maintenance_work_mem` 512 MB). During the load, `max_wal_size` is 16 GB and `checkpoint_timeout`
+30 minutes; both are put back and a checkpoint taken before any stage measures. The count and head
+come from the chain check, not two more scans. Each part's time is in `result.json` under
+`restore_parts`. Expect roughly 20 to 40 minutes on an idle machine for the restore, plus the
+segments. A loaded host, above all one with IO pressure over 20%, can take several times as long.
+Run it on a quiet machine, or read `restore_parts` before you compare runs. The rest is the replays
+the rehearsal exists to measure. Expect three to five hours in all, one more when the seed runs.
 
 **The command from backups.** From a clean checkout that holds both commits:
 
@@ -2152,23 +2166,40 @@ credential.
 `deploy/aws/terraform/pilot/variables.tf`: 2 CPUs and 2 GiB, `cpus`, `mem_limit` and `memswap_limit`,
 read back from the running container into the result):
 
-1. a: the release starts on the restored format-1 journal. It measures restart to serving, replay
+1. `plant_restart_reason`: a start with a seal interval the exchange refuses. The stage must give up
+   within 300 s, after at most three attempts, and its failure line must carry each attempt's exit
+   code and last error line. Every start in the rehearsal reads the container's `die` and `oom`
+   events the same way, so a start that never serves says why: `exit 137, killed for memory`, or
+   the error line it printed, not only lease lines. A memory kill ends the stage at once.
+2. `a0_cold_replay`: the windowed replay (`fbx-exchange restore replay`) of the whole journal in
+   2 CPUs and 2 GiB, with no time limit. It records the rows, the seconds, rows a second and peak
+   memory.
+3. `a0_cold_start`: the writer's own start from the first record. The dump holds no snapshot (those
+   live in the pilot's records bucket), so this is the pilot's start after a restore from its
+   database when no snapshot survives. It is judged by the same bounds as any start.
+4. `a0_seed_snapshot`, only when `a0_cold_start` did not serve: the same start with the memory limit
+   lifted to the machine's (still 2 CPUs). It records the time to serve and the peak memory a cold
+   start needs, then waits up to 75 minutes for the writer's hourly snapshot and checks its object is
+   in the throwaway bucket. Stage a must then start from that snapshot. When the cold start served,
+   this stage is skipped by name. The summary's `cold start from the first record` line states the
+   result plainly.
+5. a: the release starts on the restored format-1 journal. It measures restart to serving, replay
    time and peak memory, gives every account a read key and records every balance, every open order
    in priority order, the book and the leaderboard. The verifier (`fbx-exchange restore replay`)
    replays the whole journal.
-2. Planted breaks, each on a restart that must serve on format 1, write no step record and change no
+6. Planted breaks, each on a restart that must serve on format 1, write no step record and change no
    state: no step file (`format-2 step refused: step-file: no file at ...`) and a bad signature
    (`format-2 step refused: funding: funding record 1 is refused: ...`).
-3. b: a pending seal is planted (the outcome held back, the exchange stopped), then the step runs. The
+7. b: a pending seal is planted (the outcome held back, the exchange stopped), then the step runs. The
    journal must gain exactly the seal's outcome, the `format_upgrade` of format 2, each funding
    `house_adjusted` with its house `balance` and the snapshot, beside heartbeat records. It measures
    the same numbers plus the snapshot's size and the time from the upgrade to it, compares every
    account, and runs the verifier. A restart must start from that snapshot with 0 passed over and
    write no new funding record, and a new API guest must be paid.
-4. e: the previous release starts on the format-2 journal and serves the same state (the step raises
+8. e: the previous release starts on the format-2 journal and serves the same state (the step raises
    no floor).
-5. A planted switch without a floor must refuse (`format switch refused: reader-floor: ...`).
-6. c and d, only with a reader release: the floor and grant land; a switch with the grant revoked
+9. A planted switch without a floor must refuse (`format switch refused: reader-floor: ...`).
+10. c and d, only with a reader release: the floor and grant land; a switch with the grant revoked
    refuses; with `--format3` the switch runs, the first seal names rule version 3, the encoding-6
    snapshot is measured and a restart starts from it; then the previous release must refuse to start
    (`schema floor is V28 ... roll forward`). Without a reader release these stages are listed as
@@ -2186,7 +2217,11 @@ what an approval entry's `rehearsal` field cites (see "Approving a planned chang
 **What a pass must show before each step.** Before the format-2 release: stages a, both planted
 breaks, b (with its restart and the guest) and e all PASS on a fresh dump, with the owner's own
 signed file given as `--funding-file`. Before the format switch: the same, plus c, the no-grant break,
-d and the refusal of the previous release, run with the reader release and `--format3`.
+d and the refusal of the previous release, run with the reader release and `--format3`. In both,
+`plant_restart_reason` and `a0_cold_replay` must PASS. Until issue 767 is fixed, `a0_cold_start` fails
+on the real journal (the writer's start from row 1 holds every row in memory and is killed at 2 GiB),
+so the verdict is FAIL. Every other stage must still PASS, and the approval entry names issue 767 as
+the known failure.
 
 ## A Bitcoin payment the node dropped (issue 618)
 
