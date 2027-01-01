@@ -183,8 +183,10 @@ def standing_at(rev):
         fail(f"{SETTINGS} at {rev} holds {sorted(found) if isinstance(found, dict) else found!r}; it holds exactly {list(STANDING)} and may add {list(OPTIONAL)}")
     if not isinstance(found["sign_up"], str) or type(found["account_open_max"]) is not int or type(found["compressed_snapshots"]) is not bool:
         fail(f"{SETTINGS} at {rev} has a value of the wrong type: {json.dumps(found)}")
-    if any(type(found[key]) is not bool for key in OPTIONAL if key in found):
+    if "format3_switch" in found and type(found["format3_switch"]) is not bool:
         fail(f"{SETTINGS} at {rev} has a value of the wrong type: {json.dumps(found)}")
+    if "format2_step" in found and not (isinstance(found["format2_step"], str) and re.fullmatch(r"[0-9a-f]{64}", found["format2_step"])):
+        fail(f"{SETTINGS} at {rev} has a format2_step of {json.dumps(found['format2_step'])}; it is 64 lower-case hex, the SHA-256 of the step file")
     return found
 
 

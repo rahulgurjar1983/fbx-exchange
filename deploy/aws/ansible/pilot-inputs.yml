@@ -71,8 +71,8 @@
 
 - name: format2_step, when given, is true or false, so a typo can never start record format 2 (spec 1zzk section 13)
   ansible.builtin.assert:
-    that: format2_step is not defined or (format2_step | string) in ['true', 'false', 'True', 'False']
-    fail_msg: "format2_step must be true or false, not {{ format2_step | default('') | to_json }}"
+    that: format2_step is not defined or (format2_step | string) is match('^[0-9a-f]{64}$')
+    fail_msg: "format2_step must be 64 lower-case hex, the SHA-256 of the step file, not {{ format2_step | default('') | to_json }}"
     quiet: true
 
 - name: The book's open-order limit, 190 unless the play names one (spec 1zu section 13)

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import re
@@ -195,7 +196,10 @@ def assemble(directory):
     target = out / FILE
     write_private(target, (canonical({"funding": funding, "terms": doc["terms"]}) + "\n").encode())
     print(f"wrote {target} (0600)")
-    return verify(target, keys)
+    code = verify(target, keys)
+    if code == 0:
+        print(f'the setting that names this file, for deploy/aws/pilot-settings.json: "format2_step": "{hashlib.sha256(target.read_bytes()).hexdigest()}"')
+    return code
 
 
 def decimal(text):
