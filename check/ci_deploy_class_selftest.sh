@@ -105,6 +105,38 @@ if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c "^NO
   fails=$((fails + 1))
 fi
 
+g checkout -q -B approved "$base"
+python3 -I - "$repo" <<'PY'
+import datetime
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+settings = repo / "deploy/aws/pilot-settings.json"
+settings.write_text(json.dumps({**json.loads(settings.read_text()), "format3_switch": True}) + "\n")
+part = {"kind": "setting", "key": "format3_switch", "was": False, "now": True}
+body = json.dumps({"stop": "format-switch", "evidence": [part]}, sort_keys=True, separators=(",", ":"))
+entry = {"stop": "format-switch", "evidence_sha256": hashlib.sha256(body.encode()).hexdigest(), "date": datetime.date.today().isoformat(),
+         "reason": "the owner approved the switch", "rehearsal": "selftest run"}
+(repo / "deploy/aws/rollout/approved-stops.json").write_text(json.dumps([entry], indent=2) + "\n")
+PY
+g add -A
+g commit -q -m approved
+approved="$(g rev-parse HEAD)"
+summary="$work/summary-approved"
+: > "$summary"
+set +e
+out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE approved-stop format-switch: the owner approved the switch (approved ' "$summary")" != 1 ]; then
+  echo "FAIL: an approved format switch should exit 0 with AUTO stack and one approved-stop NOTE in the step summary: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
 if [ "$fails" != 0 ]; then
   echo "$fails of $cases cases failed" >&2
   exit 1

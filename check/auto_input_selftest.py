@@ -1,3 +1,5 @@
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -10,9 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TREE = ["deploy", "Dockerfile", "check/fbx_request.py", "check/migrations_additive.py", "check/ci_release_evidence.py", "check/ci_classes.py",
         "check/ci_classes.toml", "check/pilot_rollout_smoke.py", "crates/fbx-io/migrations", "crates/fbx-api/migrations", "crates/fbx-journal/src",
-        "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src"]
+        "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src", "crates/fbx-api/src"]
 GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
 ALWAYS = ["The stack's settings", "Restart the stack"]
+APPROVAL_DAYS = 14
 STANDING = {"sign_up": "open", "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
@@ -402,6 +405,197 @@ print(answer)
         check(name, [] if sorted(got) == sorted(expected) else [f"expected_changed_tasks is {got}, want {expected}"])
 
 
+APPROVALS = "deploy/aws/rollout/approved-stops.json"
+MAIN_RS = "crates/fbx-api/src/main.rs"
+GRANT = "psql -c 'GRANT EXECUTE ON FUNCTION fbx_append_format_3_s1(bigint, text[]) TO fbx_writer'"
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def digest(stop, parts):
+    return hashlib.sha256(canon({"stop": stop, "evidence": sorted(parts, key=canon)}).encode()).hexdigest()
+
+
+def setting_part(key, was, now):
+    return {"kind": "setting", "key": key, "was": was, "now": now}
+
+
+def file_part(repo, rel):
+    return {"kind": "file", "path": rel, "sha256": hashlib.sha256((repo / rel).read_bytes()).hexdigest()}
+
+
+def days_ago(n):
+    return (datetime.date.today() - datetime.timedelta(days=n)).isoformat()
+
+
+def approve(repo, stop, sha, date=None, reason="the owner approved this change"):
+    path = repo / APPROVALS
+    held = json.loads(path.read_text()) if path.exists() else []
+    held.append({"stop": stop, "evidence_sha256": sha, "date": date or days_ago(0), "reason": reason, "rehearsal": "selftest run 1"})
+    path.write_text(json.dumps(held, indent=2) + "\n")
+
+
+def switch_on(repo):
+    settings(repo, format3_switch=True)
+
+
+def switch_digest():
+    return digest("format-switch", [setting_part("format3_switch", False, True)])
+
+
+def approved_note(repo, base, tmp, label, mutate, line):
+    to = prepare(repo, base, label, mutate)
+    if to is None:
+        return [f"the {label} fixture could not be made"]
+    out = tmp / f"{label}.json"
+    code, stdout, stderr = run(repo, base, to, out)
+    lines = stdout.splitlines()
+    if code != 0 or not lines or lines[0] != "AUTO stack":
+        return [f"want exit 0 and AUTO stack, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
+    if lines.count(line) != 1:
+        return [f"want exactly one line {line!r}, got {lines}"]
+    for script, args in (("input.py", [str(out)]), ("tasks.py", [str(out), to])):
+        c, said = tool(repo, script, *args)
+        if c != 0:
+            return [f"{script} refuses the file (exit {c}): {said}"]
+    return []
+
+
+def evidence_lines(repo, base, to):
+    r = subprocess.run([sys.executable, "-I", str(repo / "deploy" / "aws" / "rollout" / "auto_input.py"), "--evidence", base, to], capture_output=True, text=True)
+    return r.returncode, r.stdout.splitlines(), r.stderr
+
+
+def evidence_cases(repo, base, tmp):
+    to = prepare(repo, base, "evidence", switch_on)
+    code, lines, err = evidence_lines(repo, base, to)
+    want = f"EVIDENCE format-switch {switch_digest()}"
+    check("the_evidence_flag_prints_the_hash_of_a_pending_stop_as_the_runbook_defines_it",
+          [] if code == 0 and lines[:1] == [want] else [f"want exit 0 and first line {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+    code, lines, err = evidence_lines(repo, base, prepare(repo, base, "evidence-none", crates))
+    check("the_evidence_flag_prints_nothing_for_a_range_with_no_approvable_stop",
+          [] if code == 0 and lines == [] else [f"want exit 0 and no lines, got exit {code}: {lines[:3]} {err[-200:]}"])
+    terms = prepare(repo, base, "evidence-terms", launch_terms)
+    code, lines, err = evidence_lines(repo, base, terms)
+    want = f"EVIDENCE launch-terms {digest('launch-terms', [file_part(repo, 'deploy/aws/launch-terms.sh')])}"
+    check("the_evidence_of_a_launch_terms_stop_is_the_hash_of_each_changed_file",
+          [] if code == 0 and lines[:1] == [want] else [f"want {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+    record = prepare(repo, base, "evidence-record", record_format)
+    code, lines, err = evidence_lines(repo, base, record)
+    old, new = "pub const RECORD_FORMAT: u64 = 1;", "pub const RECORD_FORMAT: u64 = 2;"
+    part = {"kind": "lines", "removed": [f"crates/fbx-journal/src/record.rs:{old}"], "added": [f"crates/fbx-journal/src/record.rs:{new}"]}
+    want = f"EVIDENCE record-format {digest('record-format', [part])}"
+    check("the_evidence_of_a_record_format_stop_is_its_removed_and_added_declaration_lines",
+          [] if code == 0 and lines[:1] == [want] else [f"want {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+
+
+def garbage(repo, base, tmp):
+    to = prepare(repo, base, "ap-garbage", lambda r: (r / APPROVALS).write_text("{not json"))
+    out = tmp / "ap-garbage.json"
+    code, stdout, stderr = run(repo, base, to, out)
+    if code != 2 or stdout.strip() or not stderr.startswith("FAIL: ") or out.exists():
+        return [f"want exit 2, nothing on stdout and a FAIL line, got exit {code}: {(stdout + stderr).strip()[:300]}"]
+    return []
+
+
+def approval_cases(repo, base, tmp):
+    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)})"
+    check("an_exact_approval_lets_the_format_switch_stop_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-exact", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest())), note % "format-switch"))
+    check("an_exact_approval_of_a_launch_terms_change_lets_it_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-terms",
+                        lambda r: (launch_terms(r), approve(r, "launch-terms", digest("launch-terms", [file_part(r, "deploy/aws/launch-terms.sh")]))), note % "launch-terms"))
+    record_part = {"kind": "lines", "removed": ["crates/fbx-journal/src/record.rs:pub const RECORD_FORMAT: u64 = 1;"],
+                   "added": ["crates/fbx-journal/src/record.rs:pub const RECORD_FORMAT: u64 = 2;"]}
+    check("an_exact_approval_of_a_record_format_change_lets_it_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-record", lambda r: (record_format(r), approve(r, "record-format", digest("record-format", [record_part]))), note % "record-format"))
+    limit = digest("pilot-settings:account_open_max", [setting_part("account_open_max", 20, 30)])
+    check("an_approval_of_one_limit_value_does_not_pass_a_different_value",
+          plan(repo, base, tmp, "ap-value", lambda r: (settings(r, account_open_max=40), approve(r, "pilot-settings:account_open_max", limit)),
+               ["pilot-settings:account_open_max", "approval-without-change"], exact=True))
+    phase_on = lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", "default(false) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH",
+                              "default(true) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH")
+    check("an_approval_does_not_cover_an_extra_changed_line_for_the_same_stop",
+          plan(repo, base, tmp, "ap-extra-line", lambda r: (switch_on(r), phase_on(r), approve(r, "format-switch", switch_digest())),
+               ["format-switch", "approval-without-change"], exact=True))
+    check("an_approval_does_not_cover_an_extra_changed_key",
+          plan(repo, base, tmp, "ap-extra-key", lambda r: (switch_on(r), settings(r, account_open_max=30), approve(r, "format-switch", switch_digest())),
+               ["pilot-settings:account_open_max"], exact=True))
+    check("an_approval_of_a_different_file_hash_does_not_pass_a_launch_terms_change",
+          plan(repo, base, tmp, "ap-file", lambda r: (launch_terms(r), approve(r, "launch-terms", "0" * 64)), ["launch-terms", "approval-without-change"], exact=True))
+    check("an_approval_older_than_fourteen_days_does_not_pass_the_stop",
+          plan(repo, base, tmp, "ap-expired", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(15))), ["format-switch"], exact=True,
+               words=("outside the 14 days an approval lasts",)))
+    check("an_approval_dated_fourteen_days_ago_still_passes_the_stop",
+          approved_note(repo, base, tmp, "ap-fourteen", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(14))),
+                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)})"))
+    check("an_approval_alone_changes_nothing_and_blocks",
+          plan(repo, base, tmp, "ap-alone", lambda r: approve(r, "format-switch", switch_digest()), ["approval-without-change"], exact=True))
+    held = prepare(repo, base, "ap-held", lambda r: approve(r, "format-switch", switch_digest()))
+    check("an_approval_already_in_the_release_before_the_range_does_not_pass_a_later_change",
+          plan(repo, held, tmp, "ap-later", switch_on, ["format-switch"], exact=True,
+               words=("already in the last release and approves nothing again",)))
+    check("an_approval_that_matches_nothing_in_the_range_is_reported_as_a_note",
+          auto_notes(repo, held, tmp, "ap-unused", crates, ["unused approval"]))
+    check("an_approval_for_a_stop_that_has_no_evidence_is_invalid_and_the_stop_still_blocks",
+          plan(repo, base, tmp, "ap-wipe", lambda r: (wipe_run(r), approve(r, "wipe", "1" * 64)), ["wipe", "approval-invalid"]))
+    check("an_approval_file_that_is_not_json_exits_2",
+          garbage(repo, base, tmp))
+    check("an_approval_entry_with_a_missing_field_is_invalid",
+          plan(repo, base, tmp, "ap-field", lambda r: (r / APPROVALS).write_text(json.dumps([{"stop": "format-switch", "date": days_ago(0)}])), ["approval-invalid"], exact=True))
+    for name, label, mutate in (
+        ("a_play_template_that_defaults_the_format_switch_on_is_a_format_switch_stop", "place-phase", phase_on),
+        ("a_play_input_rule_that_gives_the_format_switch_a_value_is_a_format_switch_stop", "place-inputs",
+         lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "that: format3_switch is not defined or (format3_switch | string)",
+                        "that: format3_switch is not defined or (format3_switch | default('true') | string)")),
+        ("the_play_script_taking_a_different_format_switch_value_is_a_format_switch_stop", "place-play-sh",
+         lambda r: edit(r, "deploy/aws/pilot-play.sh", "^format3_switch=(true|false)$", "^format3_switch=(true|false|yes)$")),
+        ("the_server_reading_the_format_switch_variable_with_a_new_default_is_a_format_switch_stop", "place-server",
+         lambda r: edit(r, MAIN_RS, 'None | Some("false") => false,\n                Some("true") => true,', 'None | Some("true") => true,\n                Some("false") => false,')),
+        ("a_new_reader_of_the_format_switch_variable_in_the_server_crate_is_a_format_switch_stop", "place-new-reader",
+         lambda r: append(r, "crates/fbx-server/src/book.rs", '\nconst SWITCH: &str = "FBX_FORMAT3_SWITCH";\n')),
+    ):
+        check(name, plan(repo, base, tmp, label, mutate, ["format-switch"], exact=True))
+    check("the_compose_file_giving_the_format_switch_a_value_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-compose", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT3_SWITCH:\n", '      FBX_FORMAT3_SWITCH: "true"\n'), ["format-switch"]))
+    check("a_comment_in_the_server_crate_that_names_the_format_switch_is_no_stop",
+          auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`true` or `false` (default `false`)", "`true` or `false` (the default is `false`)"), ()))
+    check("a_play_task_that_writes_the_reader_floor_is_a_writer_path_stop",
+          plan(repo, base, tmp, "writer-floor",
+               lambda r: append(r, "deploy/aws/rollout/host/disk.sh", "docker exec fbx-postgres-1 psql -d journal -c 'INSERT INTO schema_floor VALUES (28)'\n"),
+               ["writer-path"], exact=True))
+    check("a_host_script_that_grants_the_writer_an_append_function_is_a_writer_path_stop",
+          plan(repo, base, tmp, "writer-grant", lambda r: append(r, "deploy/aws/pilot-smoke-cleanup.sh", GRANT + "\n"), ["writer-path"], exact=True))
+    grant_part = {"kind": "lines", "removed": [], "added": [f"deploy/aws/rollout/host/disk.sh:{GRANT}"]}
+    check("an_exact_approval_lets_a_writer_path_stop_through_as_a_note",
+          approved_note(repo, base, tmp, "writer-approved",
+                        lambda r: (append(r, "deploy/aws/rollout/host/disk.sh", GRANT + "\n"), approve(r, "writer-path", digest("writer-path", [grant_part]))),
+                        note % "writer-path"))
+    evidence_cases(repo, base, tmp)
+
+
+def committed_approvals_problems():
+    path = ROOT / APPROVALS
+    try:
+        held = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        return [f"{APPROVALS} is not readable JSON: {e}"]
+    if not isinstance(held, list):
+        return [f"{APPROVALS} should hold a list"]
+    problems = []
+    for entry in held:
+        try:
+            age = (datetime.date.today() - datetime.date.fromisoformat(entry["date"])).days
+        except (KeyError, TypeError, ValueError):
+            problems.append(f"an entry has no readable date: {entry!r}")
+            continue
+        if age > APPROVAL_DAYS:
+            problems.append(f"the approval of {entry.get('stop')} is {age} days old; approvals last {APPROVAL_DAYS} days, remove it")
+    return problems
+
+
 def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -704,6 +898,8 @@ def main():
                 problems.append(f"{label} should exit 2 with neither AUTO nor PLAN and say usage or FAIL, got exit {code}: {(stdout + stderr).strip()[:200]}")
         check("usage_errors_unknown_commits_an_empty_range_and_a_from_that_is_not_an_ancestor_exit_2", problems)
         registry_cases(repo, base, tmp)
+        approval_cases(repo, base, tmp)
+        check("the_committed_approval_file_holds_no_entry_older_than_the_approval_window", committed_approvals_problems())
     failed = 0
     for name, problems in results:
         print(f"{'FAIL' if problems else 'PASS'} {name}" + (f": {'; '.join(problems)}" if problems else ""))
