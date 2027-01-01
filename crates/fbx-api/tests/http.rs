@@ -26415,3 +26415,49 @@ async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
         }
     }
 }
+const FAUCET_EMPTY_SAID: &str = "nothing was credited";
+
+#[tokio::test]
+async fn an_empty_faucet_answers_faucet_empty_to_a_claim_and_to_guest_creation_and_creates_no_guest()
+ {
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let s = serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    )
+    .await;
+    let (status, answer) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("faucet_empty")),
+        "{answer}"
+    );
+    let said = answer["message"].as_str().expect("a message");
+    assert!(
+        said.contains(FAUCET_EMPTY_SAID) && said.contains("operators fund it"),
+        "{answer}"
+    );
+    let identity = connect(&s.parts.identity_admin).await;
+    for table in ["guest_account", "api_guest", "account", "api_key"] {
+        let rows: i64 = identity
+            .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+            .await
+            .expect("a count")
+            .get(0);
+        assert_eq!(rows, 0, "no unfunded guest: {table}");
+    }
+    let key = s.key(A, Scope::Trade, &[]).await;
+    let (status, claim) = s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, claim["code"].as_str()),
+        (409, Some("faucet_empty")),
+        "{claim}"
+    );
+    assert_eq!(
+        claim["message"], answer["message"],
+        "one wording for one state"
+    );
+}

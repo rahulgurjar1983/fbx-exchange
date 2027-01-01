@@ -3421,6 +3421,18 @@ impl Ledgers {
         self.terms.faucet_assets()
     }
 
+    /// Whether a `house_adjusted` or a `limits_changed` has used `nonce` (record format 2,
+    /// section 4).
+    pub(crate) fn nonce_used(&self, nonce: u128) -> bool {
+        self.nonces.contains(&nonce)
+    }
+
+    /// Whether the terms list no asset for the faucet, which closes it (plan 1zb section 16,
+    /// slice FA).
+    pub(crate) fn faucet_closed(&self) -> bool {
+        self.faucet_assets().is_some_and(<[Asset]>::is_empty)
+    }
+
     /// Whether a faucet claim would be paid: the terms list an asset and the houses cover every
     /// credit of it (plan 1zb section 16, slice FA). An empty list closes the faucet.
     pub(crate) fn faucet_payable(&self) -> bool {

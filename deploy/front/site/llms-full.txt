@@ -73,6 +73,7 @@ Every refusal is `{code, message}` with a typed code. The list is `x-refusals` i
 - `nonce` or `timestamp`: sign again.
 - `funds`: the balance is too low. Read `GET /v1/balance`.
 - `faucet_used`: already claimed today. Carry on.
+- `faucet_empty` (from `POST /v1/faucet` or `POST /v1/guest`): the faucet's test money is used up until the operators fund it. Nothing was credited and no guest was made. Try again later.
 - `rate`: wait for `Retry-After`.
 
 ## Questions people ask

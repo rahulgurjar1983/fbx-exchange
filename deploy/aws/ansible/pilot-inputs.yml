@@ -69,6 +69,12 @@
     fail_msg: "format3_switch must be true or false, not {{ format3_switch | default('') | to_json }}"
     quiet: true
 
+- name: format2_step, when given, is true or false, so a typo can never start record format 2 (spec 1zzk section 13)
+  ansible.builtin.assert:
+    that: format2_step is not defined or (format2_step | string) in ['true', 'false', 'True', 'False']
+    fail_msg: "format2_step must be true or false, not {{ format2_step | default('') | to_json }}"
+    quiet: true
+
 - name: The book's open-order limit, 190 unless the play names one (spec 1zu section 13)
   ansible.builtin.set_fact:
     pilot_book_open_max: "{{ book_open_max | default(190) }}"

@@ -489,6 +489,31 @@ def format3_switch(cert, prod):
     check("3.5e", "host_env_holds_format3_switch_only_while_the_play_sets_it_true", problems)
 
 
+def format2_step(cert, prod):
+    problems = []
+    for phase, host in (("certification", cert), ("production", prod)):
+        if "FBX_FORMAT2_STEP" in host.env():
+            problems.append(f"{phase}: a play with no format2_step wrote FBX_FORMAT2_STEP={host.env()['FBX_FORMAT2_STEP']}")
+    rc, out = cert.play("certification", format2_step="true")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_FORMAT2_STEP") != "true":
+        problems.append(f"format2_step=true exited {rc} and wrote FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}, not true: {out[-300:]}")
+    rc, out = cert.play("certification", format2_step="yes")
+    env = cert.env()
+    if rc == 0 or "format2_step must be true or false" not in out or env.get("FBX_FORMAT2_STEP") != "true":
+        problems.append(f"format2_step=yes should be refused before host.env changes: {rc} {env.get('FBX_FORMAT2_STEP')} {out[-300:]}")
+    rc, out = cert.play("certification", format2_step="false")
+    env = cert.env()
+    if rc != 0 or "FBX_FORMAT2_STEP" in env:
+        problems.append(f"format2_step=false exited {rc} and left FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {out[-300:]}")
+    rc, out = cert.play("certification", format2_step="true")
+    rc2, out2 = cert.play("certification")
+    env = cert.env()
+    if rc != 0 or rc2 != 0 or "FBX_FORMAT2_STEP" in env:
+        problems.append(f"the next play without format2_step exited {rc2} and left FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {(out + out2)[-300:]}")
+    check("3.5f", "host_env_holds_format2_step_only_while_the_play_sets_it_true", problems)
+
+
 def phase_exchange_env(host, phase, env):
     found = re.findall(r"(?m)^  test_expiry_days += ([0-9]+)$", STACK.read_text())
     if len(found) != 1:
@@ -1409,6 +1434,7 @@ def main():
         compressed_snapshots(cert, prod)
         pruned_snapshots(cert, prod)
         format3_switch(cert, prod)
+        format2_step(cert, prod)
         wipe_refuses_production(prod, cert)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
@@ -1436,7 +1462,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 21:
+    if failed or len(results) != 22:
         sys.exit(1)
 
 

@@ -6,6 +6,7 @@ mod book;
 mod encoding3;
 mod encoding4;
 mod error;
+mod format2_step;
 mod ledgers;
 mod replay;
 mod restore4;
@@ -15,6 +16,7 @@ mod writer;
 pub use book::options::{OptionAnswer, OptionOpenOrder, OptionPlace, OptionReply, OptionView};
 pub use book::{BookView, Final, RestingOrder, Resume, Settled};
 pub use error::{Reason, WriterError};
+pub use format2_step::{Format2Step, FormatStep, STEP_FILE, Steps};
 pub use ledgers::{
     AttemptView, AuthorizationView, ChainReading, Cut, DepositState, DepositView, Disposed,
     DispositionView, ExecutionView, FailureView, Gas, KeyView, Landing, LimitsUsage,

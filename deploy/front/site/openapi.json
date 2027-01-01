@@ -5582,7 +5582,7 @@
       "status": [
         409
       ],
-      "meaning": "The exchange's faucet account cannot cover the credit right now. The exchange credited nothing."
+      "meaning": "The faucet's test money is used up until the operators fund it. Nothing was credited; try again later. POST /v1/guest answers it too, before it makes a guest."
     },
     "faucet_paused": {
       "status": [

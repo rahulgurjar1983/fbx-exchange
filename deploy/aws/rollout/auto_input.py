@@ -26,7 +26,7 @@ from release import net_image
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]\n       auto_input.py --evidence <from-commit> <to-commit>"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
-OPTIONAL = ("format3_switch",)
+OPTIONAL = ("format3_switch", "format2_step")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
 SERVICE_INPUTS = {
     "exchange": EXCHANGE_INPUTS,
@@ -84,7 +84,7 @@ REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
 SWITCH_PATHS = ("deploy/aws/ansible", "deploy/aws/pilot-play.sh", "deploy/compose*.yaml", "deploy/aws/compose*.yaml", "deploy/aws/*.j2",
                 "crates/fbx-api/src", "crates/fbx-server/src")
 PLACES = (
-    ("format-switch", r"format3_switch", SWITCH_PATHS),
+    ("format-switch", r"format3_switch|format2_step", SWITCH_PATHS),
     ("launch-terms", r"FBX_LAUNCH_TERMS", PLAY_PATHS),
 )
 READ_WINDOW = 6
@@ -198,7 +198,7 @@ def standing(frm, to, stops):
     for key in STANDING + OPTIONAL:
         was, now = (before or {}).get(key, False if key in OPTIONAL else None), after.get(key, False if key in OPTIONAL else None)
         if key != "sign_up" and before is not None and was != now:
-            name = "format-switch" if key == "format3_switch" else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
+            name = "format-switch" if key in OPTIONAL else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
             stops.add(name, f"{SETTINGS} changes {key} from {json.dumps(was)} to {json.dumps(now)}", {"kind": "setting", "key": key, "was": was, "now": now})
     return before or after, after
 

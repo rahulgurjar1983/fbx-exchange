@@ -47,7 +47,7 @@
     already_expired: "the order has already expired",
     changed_by_fill: "a fill changed the order first",
     faucet_used: "the faucet was already claimed today",
-    faucet_empty: "The faucet is empty; ask the operator.",
+    faucet_empty: "The faucet's test money is used up until the operators fund it. Nothing was credited; try again later.",
     faucet_closed: "The faucet is closed on this exchange; ask the operator for test funds.",
     outcome_pending: "a batch outcome is pending; try again in a moment",
     price_range: "the price is outside the market's allowed range",

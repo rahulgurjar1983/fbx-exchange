@@ -827,11 +827,22 @@ fn refused_creation(api: bool) -> ApiError {
 }
 
 async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<Response, ApiError> {
-    if !st.guests_enabled() || !(st.band.rx.borrow().2).1 {
+    let (payable, closed) = {
+        let band = st.band.rx.borrow();
+        ((band.2).1, (band.2).3)
+    };
+    if !st.guests_enabled() || (!payable && closed) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "faucet_closed",
             "the guest faucet is closed",
+        ));
+    }
+    if !payable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "faucet_empty",
+            fbx_core::engine::Reject::FaucetEmpty.to_string(),
         ));
     }
     st.gate()?;

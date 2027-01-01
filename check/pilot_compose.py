@@ -441,6 +441,9 @@ def main():
         check("1.12a", "pilot_exchange_takes_format3_switch_from_host_env_and_none_without_it",
               compressed_snapshots_from_host_env(deploy, host_env(secrets, invites, "certification"), "FBX_FORMAT3_SWITCH")
               if not missing else [f"the play does not ship {missing}"])
+        check("1.12b", "pilot_exchange_takes_format2_step_from_host_env_and_none_without_it",
+              compressed_snapshots_from_host_env(deploy, host_env(secrets, invites, "certification"), "FBX_FORMAT2_STEP")
+              if not missing else [f"the play does not ship {missing}"])
         check("1.13", "pilot_front_alone_takes_a_page_release_image_and_the_unit_reads_it",
               front_takes_the_page_image_alone(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
         check("1.10", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",

@@ -81,6 +81,7 @@ The quickstart below has a signer in Python.
 - 2,000 accepted orders for each account in about a day. The exchange refuses one more with `too_many_orders`.
 - 20 requests a second for each account and 100 a second from each network address. The exchange refuses more with 429 `rate`.
 - The faucet has a daily limit for each network and for the whole exchange (`faucet_rate`, `faucet_paused`).
+- When the faucet's test money is used up, `POST /v1/faucet` and `POST /v1/guest` answer 409 `faucet_empty` until the operators fund it: nothing was credited and no guest was made. `GET /v1/markets` then shows `faucet` false. Try again later, or use a normal account that already holds test money.
 
 ### Not available
 

@@ -374,7 +374,7 @@ The `code` of every refusal, with its HTTP status and what it means.
 | `cursor` | 400 | The before value is not one a previous page gave. |
 | `expect_account` | 400 | expect_account is not an account id (32 lowercase hex characters). |
 | `faucet_closed` | 409 | The faucet has nothing to pay out on this exchange. |
-| `faucet_empty` | 409 | The exchange's faucet account cannot cover the credit right now. The exchange credited nothing. |
+| `faucet_empty` | 409 | The faucet's test money is used up until the operators fund it. Nothing was credited; try again later. POST /v1/guest answers it too, before it makes a guest. |
 | `faucet_paused` | 429 | The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC). |
 | `faucet_rate` | 429 | Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow. |
 | `faucet_used` | 409 | This account already claimed today or has received its one guest claim. |
