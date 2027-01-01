@@ -310,6 +310,7 @@ jobs:
             'python3 check/snapshot_encoding_4_selftest.py' \
             'python3 check/snapshot_encoding_5_selftest.py' \
             'python3 -I check/upgrade_rehearsal_selftest.py' \
+            'python3 -I check/journal_rehearsal_selftest.py' \
             'python3 -I check/fbx_request_selftest.py' \
             'python3 -I check/try_host_selftest.py' \
             'check/timing_literals_selftest.sh' \
@@ -673,8 +674,25 @@ jobs:
       - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
         run: python3 -I check/upgrade_rehearsal.py --plants --from "$FBX_UPGRADE_FROM"
 
+  journal-rehearsal:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'journal-rehearsal') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Docker pulls Docker Hub images through Google's mirror, so the shared runner address's unauthenticated pull limit does not refuse a digest-pinned pull
+        run: check/ci_docker_mirror.sh
+      - name: the journal rehearsal's guard, checksum refusal and judges (plan decision 7)
+        run: python3 -I check/journal_rehearsal_selftest.py
+      - name: the journal rehearsal on a small format-1 journal backed up and archived as the pilot host does, every stage and planted break (plan decision 7)
+        run: python3 -I check/journal_rehearsal.py selftest --release "$(git rev-parse HEAD)" --previous "$(cat deploy/aws/pilot-release)" --work "$RUNNER_TEMP/journal-rehearsal"
+
   ci-gate:
-    needs: [changes, docs, quick, check, lint-deep, selftests, journal-tools, selftests-tools, recovery, deploy-pipeline, docker-smoke, deploy-identity, page-walk, page-main, page-funds, deploy-records, deploy-production, deploy-rollout, deploy-host, deploy-play, deploy-node, deploy-cert, fuzz-smoke, mcp, upgrade-rehearsal]
+    needs: [changes, docs, quick, check, lint-deep, selftests, journal-tools, selftests-tools, recovery, deploy-pipeline, docker-smoke, deploy-identity, page-walk, page-main, page-funds, deploy-records, deploy-production, deploy-rollout, deploy-host, deploy-play, deploy-node, deploy-cert, fuzz-smoke, mcp, upgrade-rehearsal, journal-rehearsal]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -1864,6 +1864,105 @@ such as its hash in the setting, is a before-real-money item.
 Rollback: the step raises no reader floor, so the previous release still starts on the format-2
 head. That stops being true only with the format-3 readers-first release (section 12).
 
+## Rehearsing the upgrades on a copy of the real journal
+
+The owner decided on 2027-01-01 (plan decision 7) that both one-way steps are rehearsed on a copy of
+the real journal before either runs. `check/journal_rehearsal.py` does this on a work machine with
+Docker. It never reaches the pilot, its buckets or AWS. The operator fetches the backups; the tool
+only reads the files it is given.
+
+**What it needs.** The host backups are incremental. Each `fbx-<id>` directory holds
+`journal-rows-from-<N>.copy`, the rows after row N, so the whole journal is every backup from the
+first one (`journal-rows-from-0.copy`) on. Fetch every archived backup, oldest first, with its
+manifest. On a machine that holds the operator's AWS access (these commands are for the operator to
+run):
+
+```bash fetch-archived-backups
+bucket=fbx-pilot-database-backup-688090942172-us-west-2-an
+region=us-west-2
+dest=~/fbx-rehearsal-backups
+mkdir -p "$dest"
+aws s3 ls "s3://$bucket/host-backups/" --region "$region" | awk '{print $4}' | grep -E '^fbx-.*[.](tar[.]gz|manifest[.]json)$' > "$dest/list"
+while read -r key; do aws s3 cp "s3://$bucket/host-backups/$key" "$dest/$key" --region "$region"; done < "$dest/list"
+```
+
+The tool checks each archive's SHA-256 and byte count against its manifest before it opens any of
+them, and refuses a mismatch (`checksum differs: manifest <hash>, file <hash>`). It then refuses a
+chain with a gap or a wrong link (`fetch every backup between`). The archived backups end about two days back: the
+newest ten stay on the host (`pilot-ops.sh backup-list`), so the copy is the real journal up to the
+newest archived one.
+
+**Disk and time.** The repository's own measure is 549 MB of heap for 1,057,993 rows, about 519
+bytes a row (spec 1zm section 1). At 11.2 million rows that is about 5.8 GB of heap. Plan on the
+compressed archives (1 to 2 GB), the unpacked copy files (about 6 GB), the restored database with its
+indexes and WAL (about 9 GB) and the image builds (about 10 GB): keep 40 GB free. The restore takes
+about 30 minutes. The rest is the replays the rehearsal exists to measure: a full replay of 11.2
+million rows at each verifier run and at the cold first start. Expect two to four hours in all.
+
+**The command.** From a clean checkout that holds both commits:
+
+```bash
+python3 -I check/journal_rehearsal.py run --backup ~/fbx-rehearsal-backups \
+  --release <commit of the format-2 step release> --previous <commit the pilot runs> --work ~/fbx-rehearsal-work
+```
+
+`--work` must be empty or new. Add `--funding-file <the owner's signed format2-step.json>` to rehearse
+the exact file the pilot will read; without it the tool makes two throwaway operator keys in the work
+directory and signs its own file. The real keys are not needed: the pilot's format-1 journal holds no
+operator keys, and the step checks the signatures against the keys the file's own terms name. Add
+`--reader-release <commit>` once the readers-first release (the V28 floor and the
+`fbx_append_format_3_s1` grant) exists, and `--format3` to run the switch. `--format3` without a
+reader release refuses at once.
+
+**What keeps it off the pilot.** The stack is its own Docker project (`fbx-jr-<time>-<random>`), with
+its own Postgres, MinIO, Kratos and ports, and secrets made fresh by `deploy/make-secrets.sh`. Before
+anything starts, the tool renders the compose configuration and refuses it if any port is published
+on an address other than loopback, if any URL, host or endpoint setting names something that is not
+a service of the project or loopback, if an S3 key has no endpoint inside the project, if any AWS
+profile, token or credentials file is set, if a service uses host networking or extra hosts, or if a
+private directory (`~/.aws`, `~/.ssh`, `~/.config/fbx`) is mounted. No container holds an AWS
+credential.
+
+**What it runs, in order**, with the exchange container held to the pilot's size (`t3.small` in
+`deploy/aws/terraform/pilot/variables.tf`: 2 CPUs and 2 GiB, `cpus`, `mem_limit` and `memswap_limit`,
+read back from the running container into the result):
+
+1. a: the release starts on the restored format-1 journal. It measures restart to serving, replay
+   time and peak memory, gives every account a read key and records every balance, every open order
+   in priority order, the book and the leaderboard. The verifier (`fbx-exchange restore replay`)
+   replays the whole journal.
+2. Planted breaks, each on a restart that must serve on format 1, write no step record and change no
+   state: no step file (`format-2 step refused: step-file: no file at ...`) and a bad signature
+   (`format-2 step refused: funding: funding record 1 is refused: ...`).
+3. b: a pending seal is planted (the outcome held back, the exchange stopped), then the step runs. The
+   journal must gain exactly the seal's outcome, the `format_upgrade` of format 2, each funding
+   `house_adjusted` with its house `balance` and the snapshot, beside heartbeat records. It measures
+   the same numbers plus the snapshot's size and the time from the upgrade to it, compares every
+   account, and runs the verifier. A restart must start from that snapshot with 0 passed over and
+   write no new funding record, and a new API guest must be paid.
+4. e: the previous release starts on the format-2 journal and serves the same state (the step raises
+   no floor).
+5. A planted switch without a floor must refuse (`format switch refused: reader-floor: ...`).
+6. c and d, only with a reader release: the floor and grant land; a switch with the grant revoked
+   refuses; with `--format3` the switch runs, the first seal names rule version 3, the encoding-6
+   snapshot is measured and a restart starts from it; then the previous release must refuse to start
+   (`schema floor is V28 ... roll forward`). Without a reader release these stages are listed as
+   skipped, with the reason.
+
+Every start must serve within `START_BOUND` (60 s), no writer statement may reach
+`WRITER_TRANSACTION_BOUND` (2 s, read from the Postgres statement log) and peak memory must stay under
+2 GiB. All three bounds are read from the code; a value over one fails the rehearsal.
+
+**Reading the result.** The tool prints one screen: each stage with PASS, FAIL or SKIP, its measures
+and its first problems. `result.json` in the work directory holds every number, the start lines, the
+container flags, the backups' checksums and the commits; `result.sha256` holds its hash. The hash is
+what an approval entry's `rehearsal` field cites (see "Approving a planned change").
+
+**What a pass must show before each step.** Before the format-2 release: stages a, both planted
+breaks, b (with its restart and the guest) and e all PASS on the newest backups, with the owner's own
+signed file given as `--funding-file`. Before the format switch: the same, plus c, the no-grant break,
+d and the refusal of the previous release, run with the reader release and `--format3`.
+
 ## A Bitcoin payment the node dropped (issue 618)
 
 The mainnet and staging nodes run with `walletbroadcast=0`: Core's wallet never sends a payment again
