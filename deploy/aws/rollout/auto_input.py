@@ -1,4 +1,5 @@
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -95,6 +96,8 @@ READ_WINDOW = 6
 NAMES_ONLY = re.compile(r"usage:|takes only")
 WRITER_EFFECT = re.compile(r"schema_floor|\bGRANT\s+(?:ALL|EXECUTE|SELECT|INSERT|UPDATE|DELETE|USAGE|CREATE|CONNECT|TRIGGER|REFERENCES|TRUNCATE)\b"
                            r"|fbx_append|\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+journal\b|format_upgrade", re.I)
+CODEOWNERS_FILES = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+PR_ENV = "FBX_APPROVAL_PR"
 WRITER_PATHS = ("deploy", ":(exclude)deploy/front", ":(exclude)deploy/staging", ":(exclude)deploy/aws/rollout/*.py")
 
 
@@ -692,6 +695,98 @@ def valid_entry(entry):
     return day
 
 
+class Unreviewed(Exception):
+    pass
+
+
+def gh_answer(path, paginate=False):
+    command = ["gh", "api", path] + (["--paginate", "--jq", ".[] | tojson"] if paginate else [])
+    try:
+        r = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    except OSError as e:
+        raise Unreviewed(f"could not run gh: {e.strerror}")
+    if r.returncode != 0:
+        raise Unreviewed(f"gh api {path} failed (exit {r.returncode}): {' '.join(r.stderr.split())[:200]}")
+    try:
+        return [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip()] if paginate else json.loads(r.stdout)
+    except ValueError:
+        raise Unreviewed(f"the answer of gh api {path} is not JSON")
+
+
+def code_owners(frm):
+    for where in CODEOWNERS_FILES:
+        text = show(frm, where)
+        if text is None:
+            continue
+        owners = []
+        for line in text.splitlines():
+            words = line.split("#")[0].split()
+            if len(words) > 1 and fnmatch.fnmatch(APPROVALS, words[0].lstrip("/").rstrip("/") + ("/*" if words[0].endswith("/") else "")):
+                owners = [w[1:].lower() for w in words[1:] if w.startswith("@") and "/" not in w]
+        return owners
+    return []
+
+
+def entry_commit(frm, to, entry):
+    r = git("log", "--reverse", "--format=%H", f"{frm}..{to}", "--", APPROVALS)
+    if r.returncode != 0:
+        raise Unreviewed(f"git log {frm}..{to} failed: {r.stderr.strip()}")
+    for sha in r.stdout.split():
+        try:
+            held = json.loads(show(sha, APPROVALS) or "[]")
+        except ValueError:
+            continue
+        if canon(entry) in {canon(e) for e in held}:
+            return sha
+    raise Unreviewed(f"no commit in {frm}..{to} adds the approval")
+
+
+def review_problem(frm, to, entry):
+    try:
+        owners = code_owners(frm)
+        if not owners:
+            raise Unreviewed(f"{frm} names no code owner for {APPROVALS}, so no review can approve it")
+        number = os.environ.get(PR_ENV, "")
+        if number:
+            if not re.fullmatch(r"[0-9]+", number):
+                raise Unreviewed(f"{PR_ENV} is not a pull request number")
+        else:
+            sha = entry_commit(frm, to, entry)
+            found = [p for p in gh_answer(f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls", True)
+                     if isinstance(p, dict) and p.get("merged_at") and (p.get("base") or {}).get("ref") == "main"]
+            if len(found) != 1:
+                raise Unreviewed(f"no merged pull request into main (or more than one) holds the commit {sha[:12]} that adds the approval")
+            number = str(found[0]["number"])
+        pull = gh_answer(f"repos/{{owner}}/{{repo}}/pulls/{number}")
+        author, head = pull["user"]["login"].lower(), pull["head"]["sha"]
+        if os.environ.get(PR_ENV):
+            if head != to:
+                raise Unreviewed(f"the head {head[:12]} of pull request {number} is not the range head {to[:12]}")
+        elif not pull.get("merged_at"):
+            raise Unreviewed(f"pull request {number} is not merged")
+        latest = {}
+        for item in gh_answer(f"repos/{{owner}}/{{repo}}/pulls/{number}/reviews", True):
+            if item["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[item["user"]["login"].lower()] = item
+        reasons = []
+        for login, item in sorted(latest.items()):
+            if item["state"] != "APPROVED":
+                reasons.append(f"the last review of {login} is {item['state']}")
+            elif item["commit_id"] != head:
+                reasons.append(f"{login} approved an older commit than the head commit {head[:12]}")
+            elif login == author:
+                reasons.append(f"{login} is the author of the pull request")
+            elif login not in owners:
+                reasons.append(f"{login} is not a code owner of {APPROVALS}")
+            else:
+                return None
+        raise Unreviewed("no approving review counts: " + ("; ".join(reasons) or "no approving review"))
+    except Unreviewed as e:
+        return str(e)
+    except (KeyError, TypeError, AttributeError):
+        return "an answer of the GitHub API has an unexpected shape"
+
+
 def annotate(stops, name, text):
     stops[:] = [(n, f"{d}; {text}" if n == name else d) for n, d in stops]
 
@@ -715,6 +810,10 @@ def settle(frm, to, stops):
         matched = present.get(name) == sha
         if matched and new:
             if -1 <= (when - day).days <= APPROVAL_DAYS:
+                why = review_problem(frm, to, entry)
+                if why:
+                    stops.append(("approval-not-reviewed", f"the approval of {name} has no code owner's review: {why}"))
+                    continue
                 approved.add(name)
                 notes.append((f"approved-stop {name}", f"{' '.join(entry['reason'].split())} (approved {entry['date']})"))
             else:

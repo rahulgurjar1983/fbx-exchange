@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
@@ -86,6 +87,8 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          FBX_APPROVAL_PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: check/ci_deploy_class.sh "$BASE" "$HEAD"
       - name: no commit message, title or body of this pull request holds a GitHub skip word, which would start no workflow on main after the squash
         if: github.event_name == 'pull_request'
