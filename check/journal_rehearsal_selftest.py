@@ -256,6 +256,8 @@ def the_pending_seal_holds_only_its_own_outcome():
     text = (HERE / "journal_rehearsal.py").read_text()
     need("OUTCOME_BLOCK.format(after=int(before), client_id=int(client_id))" in text and "kind = 'seal' AND seq > {accepted}" in text,
          "the plant waits for the seal of its own order, not any seal")
+    need('book.get("as_of")' in text and text.index('book.get("as_of")') < text.index("book = steady(book)"),
+         "a state is read only once the exchange has published its book view (as_of set), not the empty answer before the first view")
     need("except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:" in text,
          "a refused connection to the stack ends the run as a FAIL with its result and logs, not a traceback")
 
