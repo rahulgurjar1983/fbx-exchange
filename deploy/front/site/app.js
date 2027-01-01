@@ -1119,6 +1119,7 @@
       noref: "No reference price now, so orders are refused.", outage: "Not answering now. This page keeps trying." }[state]);
     setText("front-pitch", `FbatchEx collects BTC/USDT orders and matches them together${s.market ? `, ${pace(Number(s.market.seal_interval_ms))}` : " in batches"}.`);
     renderFacts();
+    renderAgent();
     renderOutside();
   }
 
@@ -1174,12 +1175,20 @@
     watchFront(front);
   }
 
+  const agentTest = () => MODE === null || certification();
+  const agentPromise = () => `Your bot or AI agent gets a funded key with one call and trades BTC/USDT. ${agentTest() ? "Pilot, test money only." : "Pilot."}`;
+  const agentTell = () => `Read https://pilot.fbatchex.com/${["skill", "md"].join(".")} and trade on FbatchEx${agentTest() ? " (test money only)." : "."}`;
+
+  function renderAgent() {
+    setText("front-agent-promise", agentPromise());
+    setText("front-agent-text", agentTell());
+  }
+
   function frontAgent() {
-    const tell = `Read https://pilot.fbatchex.com/${["skill", "md"].join(".")} and trade on FbatchEx (test money only).`;
     return el("div", { class: "front-agent", role: "group", "aria-label": "For bots and AI agents" },
-      el("p", { text: "Your bot or AI agent gets a funded key with one call and trades BTC/USDT. Pilot, test money only." }),
-      el("p", {}, "Tell your agent: ", el("code", { id: "front-agent-text", text: tell }), " ",
-        el("button", { type: "button", id: "front-agent-copy", text: "Copy", "aria-label": "Copy the text for your agent", on: { click: (e) => copyText(e.currentTarget, tell) } })),
+      el("p", { id: "front-agent-promise", text: agentPromise() }),
+      el("p", {}, "Tell your agent: ", el("code", { id: "front-agent-text", text: agentTell() }), " ",
+        el("button", { type: "button", id: "front-agent-copy", text: "Copy", "aria-label": "Copy the text for your agent", on: { click: (e) => copyText(e.currentTarget, document.getElementById("front-agent-text").textContent) } })),
       el("p", {}, "Or run it yourself: ", el("code", { id: "front-agent-curl", text: "curl -fsS -X POST https://pilot.fbatchex.com/v1/guest" })),
       el("p", {}, el("a", { class: "touch", href: "/agents/?ref=front-agent", text: "Guide for agents" })));
   }
