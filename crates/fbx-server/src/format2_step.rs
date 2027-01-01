@@ -93,7 +93,7 @@ pub enum FormatStep {
     Off,
     /// A check failed before any write; the start went on in record format `on`.
     Refused {
-        /// The failed check: `mode`, `step-file`, `terms` or `funding`.
+        /// The failed check: `mode`, `step-file`, `terms`, `funding` or `new-journal`.
         check: &'static str,
         /// Why it failed.
         reason: String,

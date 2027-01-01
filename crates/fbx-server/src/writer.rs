@@ -733,6 +733,13 @@ impl Writer {
         {
             return Ok(format2_step::refused(check, reason, 1));
         }
+        if self.launched {
+            return Ok(format2_step::refused(
+                "new-journal",
+                "this start launched the journal at record format 1; the step waits for the next start",
+                1,
+            ));
+        }
         let opening = crate::ledgers::opening(&self.book.engine)?;
         let (upgraded, record) =
             self.chain

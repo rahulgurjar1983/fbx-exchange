@@ -1126,6 +1126,9 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
       (`Ledgers::adjust`). So both signatures must verify against the terms' two operator keys,
       no nonce may repeat, a seed must be positive, and the amount must be within the ceiling.
       The houses must then cover at least one faucet claim.
+    - `new-journal`: the start did not itself launch the journal. A start on an empty journal
+      launches format 1 in the generation it was given, and the upgrade needs a new one, so the
+      step waits for the next start.
     This path needs no new trust. The keys are the ones the file's terms name, and the host's
     data directory is as trusted as the host's launch terms. The signatures are checked by the
     code that checks them on the route.
