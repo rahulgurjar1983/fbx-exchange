@@ -710,7 +710,7 @@ def gh_answer(path, paginate=False):
     try:
         return [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip()] if paginate else json.loads(r.stdout)
     except ValueError:
-        raise Unreviewed(f"the answer of gh api {path} is not JSON")
+        raise Unreviewed(f"the gh api {path} answer is not JSON")
 
 
 def code_owners(frm):
