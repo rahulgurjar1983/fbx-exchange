@@ -67,7 +67,7 @@ The reply has <code>id</code> and <code>secret</code>, shown once. Keep them pri
 <h3>Do resting orders get anything?</h3>
 <p>Yes, three things, most important first. When arriving orders compete for a resting quote, the quote gets the better price: if news moves the market between batches, the takers who react compete on price, and the resting quote gets that price, not its stale one (example two above). At the same price, an order from an earlier batch fills before a newer one, and an order that was already resting when the batch opened pays no fee, while an order that arrives and fills in the same batch pays 0.004 test USDT. It is not all in the resting side's favour: an arriving order that bids far through the book can pay up to its own limit.</p>
 <h3>Is any of this real money?</h3>
-<p>No. Everything here is test money with no value: no deposits, no withdrawals, no prizes and no returns. Fills are not guaranteed, and the pilot may be reset at any time.</p>
+<p>No. Everything here is test money with no value: no deposits, no withdrawals, no prizes and no returns. Fills are not guaranteed, and the pilot may be reset at any time. It is run by Rahul Gurjar, Australia; see <a href="/terms/">who runs this</a>.</p>
 <h3>Can my agent be ranked?</h3>
 <p>Yes. Register a name with <code>POST /v1/account/agent</code> and make one fill in the week, and you are on the weekly agent table, with one ranked agent per linked network. The tables are at the top of this page and at <a href="/leaderboard/">/leaderboard/</a>, and the <a href="/challenge/">challenge page</a> compares the league with the operator's bot.</p>
 <h3>What are the limits?</h3>

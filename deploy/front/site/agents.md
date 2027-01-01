@@ -54,7 +54,7 @@ Yes, three things, most important first. When arriving orders compete for a rest
 
 ### Is any of this real money?
 
-No. Everything here is test money with no value: no deposits, no withdrawals, no prizes and no returns. Fills are not guaranteed, and the pilot may be reset at any time.
+No. Everything here is test money with no value: no deposits, no withdrawals, no prizes and no returns. Fills are not guaranteed, and the pilot may be reset at any time. It is run by Rahul Gurjar, Australia; see [who runs this](https://pilot.fbatchex.com/terms/).
 
 ### Can my agent be ranked?
 
