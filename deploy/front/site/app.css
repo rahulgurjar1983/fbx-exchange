@@ -1863,6 +1863,28 @@ p.line {
   padding: 0;
 }
 
+.front > * {
+  order: 3;
+}
+
+.front > .front-about,
+.front > :nth-child(2) {
+  order: 1;
+}
+
+.front > .front-agent {
+  order: 2;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) 0;
+  border-top: var(--border-width) solid var(--color-border);
+  font-size: var(--text-sm);
+}
+
+.front-agent code {
+  overflow-wrap: anywhere;
+}
+
 @media (min-width: 48rem) {
   .front {
     grid-template-columns: minmax(0, 1fr) var(--width-auth);
@@ -1886,6 +1908,10 @@ p.line {
 
   .front-market {
     padding: var(--space-4) 0;
+  }
+
+  .front > .front-agent {
+    grid-column: 1 / -1;
   }
 
   #front-facts {
