@@ -7,37 +7,49 @@ Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the c
 ## Purpose
 
 A frequent batch auction exchange. Orders collect in a batch and clear together at one price on a
-fixed clock, so being faster within a batch wins nothing. Every order, modify, cancel, seal and
-outcome is journaled, hash-chained and archived write-once before it is acknowledged, so the
-records alone prove what happened. Spec 1 (`specs/001-crypto-batch-demo.md`) opens it with one market,
-BTC/USDT, for market makers and retail traders, in a certification environment with test assets.
+fixed clock. So being faster within a batch wins nothing. The exchange journals every order, modify, cancel, seal and
+outcome. It hash-chains each one and archives it write-once before it acknowledges it. So the
+records alone prove what happened. Spec 1 (`specs/001-crypto-batch-demo.md`) opens it with one market, BTC/USDT.
+The market is for market makers and retail traders, in a certification environment with test assets.
 
-Built so far: the matching core, the journal and its archive, the writer, the signed REST API and
-the server, the image, a local Compose stack and, in that stack only, the web page's first phase
-(sign up, a second factor, the faucet, orders, history and API keys; `specs/001h-web-page.md`). Not built
-yet: the page's market data, the backup bucket in a second region and its replication watcher, the access log, and the
-alarms that page the operator (spec 1, later milestones).
+Built so far:
+
+- the matching core
+- the journal and its archive
+- the writer
+- the signed REST API and the server
+- the image
+- a local Compose stack
+- in that stack only, the web page's first phase (`specs/001h-web-page.md`), with sign up, a second factor, the faucet, orders, history and API keys
+
+Not built yet (spec 1, later milestones):
+
+- the page's market data
+- the backup bucket in a second region and its replication watcher
+- the access log
+- the alarms that page the operator
 
 - `specs/` holds the product specs and the production needs they build toward.
-- `crates/` holds the Rust workspace; `deploy/` the image and the Compose stack.
+- `crates/` holds the Rust workspace.
+- `deploy/` holds the image and the Compose stack.
 - `check/` holds the Python ground truth for the clearing rules, the seal commitment and the
-  journal's record lines, the test environment, the Docker smoke and `repodocs.py`.
+  journal's record lines. It also holds the test environment, the Docker smoke and `repodocs.py`.
 - `docs/` holds the architecture model and the RACI that the sections below are made from.
 
 ## Use it
 
 - **Build and test:** `env=$(check/test_env.sh) && eval "$env"` starts PostgreSQL 17 and MinIO in
-  memory; then `cargo test --workspace --locked`. Each claim and its command is under Verify.
+  memory. Then run `cargo test --workspace --locked`. Each claim and its command is under Verify.
 - **Run a local shard:** `check/docker_smoke.sh` builds the image, makes the secrets, starts the
-  Compose stack in `deploy/` and checks it; read it for the exact commands and settings.
+  Compose stack in `deploy/` and checks it. Read it for the exact commands and settings.
 - **Identity (spec 1 part 2):** `-f deploy/compose.identity.yaml` added to the Compose command
-  runs Ory Kratos and Mailpit beside the shard; verification codes land in Mailpit at
-  `http://127.0.0.1:8025`. Kratos is reached only through the exchange's `/auth/` proxy, on the
+  runs Ory Kratos and Mailpit beside the shard. Verification codes land in Mailpit at
+  `http://127.0.0.1:8025`. You reach Kratos only through the exchange's `/auth/` proxy, on the
   stack's own port. The try host does not run Kratos until spec 2. For invite-only registration, add
-  `-f deploy/compose.invites.yaml` after the identity overlay and set `FBX_INVITES_DIR` to a host
-  directory containing `invites`, one email per line; the overlay sets `FBX_REGISTRATION_INVITES`
+  `-f deploy/compose.invites.yaml` after the identity overlay. Set `FBX_INVITES_DIR` to a host
+  directory containing `invites`, one email per line. The overlay sets `FBX_REGISTRATION_INVITES`,
   and changes to the file take effect without a restart. Write the new list to a second file in the
-  same directory and rename it over `invites`; the overlay mounts the directory for this purpose.
+  same directory and rename it over `invites`. The overlay mounts the directory for this purpose.
 - **Use the web page:** with the identity overlay, open the stack's port in a browser
   (`http://127.0.0.1:8080/` by default): sign up, enter the emailed code from Mailpit, sign in,
   add the shown key to an authenticator app, then claim the faucet and trade. The page lives in
