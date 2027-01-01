@@ -192,6 +192,9 @@ AGENT_EXCHANGE_LOG = "\n".join([
     '2026-12-29T09:00:05.100000000Z {"kind":"answer","route":"/v1/guest","method":"POST","status":200,"code":null}',
     '2026-12-29T09:00:06.100000000Z {"kind":"answer","route":"/v1/guest/upgrade","method":"POST","status":429,"code":"guest_rate"}',
     '2026-12-29T09:00:07.100000000Z {"kind":"answer","route":"/v1/orders","method":"POST","status":429,"code":"guest_rate"}',
+    '2026-12-29T09:00:08.100000000Z {"kind":"guest_cap","route":"/v1/guest","cap":"api_day"}',
+    '2026-12-29T09:00:09.100000000Z {"kind":"guest_cap","route":"/v1/guest","cap":"api_day"}',
+    '2026-12-28T09:00:10.100000000Z {"kind":"guest_cap","route":"/v1/guest/browser","cap":"day"}',
     '{"kind":"answer","route":"/v1/guest","method":"POST","status":429,"code":"guest_rate"}',
     "not json",
 ]) + "\n"
@@ -419,6 +422,14 @@ def check_agents(op):
                     ("2026-12-29", "browser", "429", "guest_rate", "1"), ("2026-12-28", "API", "409", "faucet_closed", "1")}
     if refused != want_refused:
         fail(f"agents refusals are {sorted(refused)}, not {sorted(want_refused)}: {lines}")
+    caps = set()
+    for line in lines:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}) (API|browser) (api_day|day) (\d+)$", line)
+        if m:
+            caps.add(m.groups())
+    want_caps = {("2026-12-29", "API", "api_day", "2"), ("2026-12-28", "browser", "day", "1")}
+    if caps != want_caps:
+        fail(f"agents daily quota refusals are {sorted(caps)}, not {sorted(want_caps)}: {lines}")
     files = set()
     for line in lines:
         m = re.match(r"^(\d{4}-\d{2}-\d{2}) (/\S*) (\S+) (\d+)$", line)
