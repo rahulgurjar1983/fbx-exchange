@@ -171,7 +171,7 @@ pub struct Profile {
     pub name: Option<String>,
     /// Whether the account asked not to be listed.
     pub hidden: bool,
-    /// Whether the account is the operator's bot.
+    /// Whether the account belongs to the operator.
     pub operator: bool,
 }
 
@@ -293,6 +293,7 @@ impl Entry {
             excluded,
             linked: false,
             guest: false,
+            operator_since: None,
             agent: None,
             shares_network: false,
             min_days,
@@ -345,6 +346,8 @@ pub struct Row {
     excluded: i128,
     linked: bool,
     guest: bool,
+    #[serde(skip)]
+    pub(crate) operator_since: Option<i64>,
     #[serde(skip)]
     agent: Option<AgentProfile>,
     #[serde(skip)]
@@ -1258,7 +1261,7 @@ fn challenge_week<S: BuildHasher>(
     })
 }
 
-/// The same public return scores, compared with the visible operator's bot.
+/// The same public return scores, compared with the earliest eligible operator.
 #[must_use]
 pub fn challenge<S: BuildHasher>(
     all: &[Row],
@@ -1273,7 +1276,7 @@ pub fn challenge<S: BuildHasher>(
         .filter(|row| row.claimed > 0 && !row.guest)
         .filter_map(|row| profiles.get(&row.account).map(|profile| (row, profile)))
         .filter(|(_, profile)| profile.operator && !profile.hidden)
-        .min_by_key(|(row, _)| row.account.as_str())
+        .min_by_key(|(row, _)| (row.operator_since, row.account.as_str()))
         .map(|(row, profile)| Listed::new(row, profile.clone(), salt, Period::All));
     let bot_id = bot.as_ref().map(|row| row.row.account.as_str());
     let start = week_start(now);
@@ -1318,6 +1321,7 @@ pub fn standing<S: BuildHasher>(
         excluded: 0,
         linked: false,
         guest: false,
+        operator_since: None,
         agent: None,
         shares_network: false,
         min_days: MIN_DAYS,
@@ -1413,6 +1417,62 @@ impl Keys {
                 )
             })
             .collect())
+    }
+
+    pub(crate) async fn leaderboard_backfill_operators_on(
+        journal: &Client,
+        identity: &Client,
+    ) -> Result<(), KeyError> {
+        let pending: Vec<String> = identity
+            .query(
+                "SELECT encode(account, 'hex') FROM leaderboard_profile
+                 WHERE operator AND operator_since IS NULL",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (accounts, times): (Vec<String>, Vec<String>) = journal
+            .query(
+                "SELECT line::jsonb ->> 'account', min((line::jsonb ->> 'time')::timestamptz)::text
+                 FROM journal WHERE kind = 'account_opened'
+                 AND line::jsonb ->> 'account' = ANY($1) GROUP BY 1",
+                &[&pending],
+            )
+            .await?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .unzip();
+        identity
+            .execute(
+                "UPDATE leaderboard_profile p
+                 SET operator_since = coalesce(opened.at::timestamptz, p.named_at, '-infinity')
+                 FROM unnest($1::text[]) AS pending(id)
+                 LEFT JOIN unnest($2::text[], $3::text[]) AS opened(id, at) USING (id)
+                 WHERE p.account = decode(pending.id, 'hex') AND p.operator
+                 AND p.operator_since IS NULL",
+                &[&pending, &accounts, &times],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn leaderboard_operator_times_on(
+        client: &Client,
+    ) -> Result<HashMap<String, i64>, KeyError> {
+        let rows = client
+            .query(
+                "SELECT encode(account, 'hex'),
+                    (extract(epoch FROM operator_since) * 1000000)::bigint
+                 FROM leaderboard_profile WHERE operator AND isfinite(operator_since)",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
     }
 
     /// When an account may next change its name, if it must wait.

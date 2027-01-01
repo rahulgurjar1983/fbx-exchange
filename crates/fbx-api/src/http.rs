@@ -9457,7 +9457,7 @@ impl LeaderboardFold {
         if self.cursor >= upper && target.seq() <= st.public_cap_seq() {
             self.save(journal, identity, generation).await?;
             if target.seq() <= st.public_cap_seq() {
-                self.publish(st, identity, target).await?;
+                self.publish(st, journal, identity, target).await?;
                 self.target = None;
             }
         }
@@ -9532,15 +9532,17 @@ impl LeaderboardFold {
     async fn publish(
         &mut self,
         st: &AppState,
+        journal: &Client,
         identity: &tokio::sync::Mutex<Client>,
         watermark: Position,
     ) -> Result<(), &'static str> {
         let _update = st.leaderboard.profile_update.lock().await;
-        let (profiles, guests, agents) = leaderboard_db(async {
+        let (profiles, guests, agents, operator_times) = leaderboard_db(async {
             let client = identity.lock().await;
             if self.salt.is_empty() {
                 self.salt = Keys::leaderboard_salt_on(&client).await?;
             }
+            Keys::leaderboard_backfill_operators_on(journal, &client).await?;
             Ok::<_, KeyError>((
                 Keys::leaderboard_profiles_on(&client).await?,
                 Keys::guest_board_on(&client).await?,
@@ -9549,6 +9551,7 @@ impl LeaderboardFold {
                 } else {
                     HashMap::new()
                 },
+                Keys::leaderboard_operator_times_on(&client).await?,
             ))
         })
         .await?;
@@ -9559,13 +9562,16 @@ impl LeaderboardFold {
             .or(self.board.reference());
         let now = leaderboard_now(st);
         let (week, league, last_week) = self.board.league_week(reference, now, &profiles, &agents);
-        let rows = [
+        let mut rows = [
             self.board
                 .linked_rows(reference, Period::All, now, &profiles),
             self.board
                 .linked_rows(reference, Period::Day, now, &profiles),
             week,
         ];
+        for row in &mut rows[0] {
+            row.operator_since = operator_times.get(&row.account).copied();
+        }
         *st.leaderboard.view_mut() = LeaderboardView {
             rows,
             last_week,
