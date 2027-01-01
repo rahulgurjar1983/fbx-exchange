@@ -288,9 +288,15 @@ def judge(directory, spec, budget):
         if found is None or found.group(1) != "0":
             j.fail("chain", f"{key} {found.group(1) if found else 'missing'}, want 0")
     head_b, head_a = number(r"(?m)^J_HEAD (\d+) ", rec_b), number(r"(?m)^J_HEAD (\d+) ", rec_a)
-    count_a = number(r"(?m)^J_HEAD \d+ count (\d+)", rec_a)
+    count_a = number(r"(?m)^J_HEAD \d+ count (\d+)$", rec_a)
+    unproven_a = re.search(r"(?m)^J_HEAD \d+ count unproven beyond (\d+) tail (\d+) of (\d+)$", rec_a)
     if j.both("chain", "J_HEAD", head_b, head_a):
-        if head_a != count_a:
+        if unproven_a and unproven_a[2] != unproven_a[3]:
+            j.fail("chain", f"J_HEAD {head_a}: the last {unproven_a[3]} rows below the head hold {unproven_a[2]}: a gap")
+        elif unproven_a:
+            j.notes.append(f"J_HEAD count unproven: the archive walk is at {unproven_a[1]}, {head_a - int(unproven_a[1])} rows behind the head; "
+                           f"the last {unproven_a[3]} rows below the head are whole")
+        elif head_a != count_a:
             j.fail("chain", f"J_HEAD {head_a} is not the row count {count_a}: a gap")
         if head_a < head_b:
             j.fail("chain", f"the head went from {head_b} to {head_a}")

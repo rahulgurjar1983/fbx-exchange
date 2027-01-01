@@ -1653,6 +1653,10 @@ def roll_w8_and_compare(rig):
         ("bad-hash", 23, "after", "chain", "bad_hash=0", "bad_hash=1"),
         ("bad-prev", 23, "after", "chain", "bad_prev=0", "bad_prev=1"),
         ("head-not-count", 23, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3041556 count 3041500"),
+        ("head-unproven-with-a-whole-tail-passes", 0, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3041556 count unproven beyond 1000000 tail 200000 of 200000"),
+        ("head-unproven-before-passes", 0, "taken", "record", "J_HEAD 3030045 count 3030045", "J_HEAD 3030045 count unproven beyond 1000000 tail 200000 of 200000"),
+        ("head-unproven-with-a-gap-in-the-tail", 23, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3041556 count unproven beyond 1000000 tail 199999 of 200000"),
+        ("head-unproved-prefix", 23, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3041556 count unproved-prefix"),
         ("head-went-back", 23, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3000000 count 3000000"),
         ("generation", 23, "after", "record", "J_GEN 14640d6f", "J_GEN deadbeef"),
         ("walk-breach", 23, "after", "record", "breach NULL", "breach 2712000"),
@@ -4215,6 +4219,25 @@ def host_record_on_a_fresh_host(rig):
     if rc == 0 or out.rstrip().endswith("DONE"):
         problems.append(f"record.sh with the account query failing should exit non-zero without DONE: {rc}")
     check("H.6", "record_and_sessions_print_zero_on_a_fresh_host_and_fail_on_a_failed_query", problems)
+
+
+def host_record_with_the_walk_far_behind(rig):
+    problems = []
+    h = HostRig(rig.tmp / "walk-behind")
+    h.state["containers"]["fbx-kratos-1"] = {}
+    base = {"'J_GEN '": "J_GEN 14640d6f", "'SEG '": "SEG max_last 11514909", "'WALK through '": "WALK through 9545513 breach NULL",
+            "'REFINERY '": "REFINERY 27", "'KRATOS_SESSIONS active '": "KRATOS_SESSIONS active 0 total 0 identities_with_active 0",
+            "'NOW '": "NOW 1765300000", "'KRATOS_IDENTITIES '": "KRATOS_IDENTITIES 0"}
+    for head, ok in (("J_HEAD 11514909 count unproven beyond 9545513 tail 200000 of 200000", True),
+                     ("J_HEAD 11514909 count unproven beyond 9545513 tail 199999 of 200000", True),
+                     ("J_HEAD 11514909 count unproved-prefix", False)):
+        h.state["tx"] = {"'J_HEAD '": head, **base}
+        h.save()
+        rc, out, err = h.run("record")
+        done = rc == 0 and out.rstrip().splitlines()[-1:] == ["DONE"] and head in out
+        if done != ok:
+            problems.append(f"record.sh with {head!r} should {'print it and finish with DONE' if ok else 'fail without DONE'}: {rc} {(out + err)[-200:]}")
+    check("H.15", "record_sh_gives_the_head_when_the_archive_walk_is_far_behind_and_fails_an_unproved_prefix", problems)
 
 
 def roll_host_scripts_are_files(rig):
@@ -7964,7 +7987,7 @@ def main():
                 roll_u10_tidies_the_host_after_the_smoke_and_never_fails_for_it, roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_release_recorded_by_github_deployments,
                 roll_u1_takes_a_commit_on_main_in_automatic_mode, roll_runs_compares_the_host_with_a_release_and_writes_nothing, roll_page_state_reads_the_host_page_and_writes_nothing, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_snapshots_print_every_snapshot_line, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable, host_watcher_sees_an_exchange_restart_with_the_unit_active, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_follows_a_changed_order,
+                host_watcher_is_bounded_and_stoppable, host_watcher_sees_an_exchange_restart_with_the_unit_active, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host, host_record_with_the_walk_far_behind, host_record_follows_a_changed_order,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_w8_failure_before_or_after_the_restart_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p18_input,
                 pilot_release_pointer, deploy_records_checkout_has_history, input_tasks_follow_the_diff, roll_u1_refuses_tasks_the_diff_contradicts,

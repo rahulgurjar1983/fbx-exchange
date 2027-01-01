@@ -1413,9 +1413,11 @@ What the record now says:
 
 - `J_GEN` lists the generations of the start records (`launch`, `format_upgrade`,
   `region_loss_recovery`) and the head row's generation.
-- `J_HEAD <head> count <n>` adds the rows above the archive walk's `through` to `through`. A walk
-  that lags more than `HOST_ROLLOUT_JOURNAL_TAIL_ROWS` rows gives `count over-budget`, and the rollout
-  stops before it changes anything. Check the archive walk (`pilot-ops.sh status`) first.
+- `J_HEAD <head> count <n>` adds the rows above the archive walk's `through` to `through`. When the
+  walk lags more than `HOST_ROLLOUT_JOURNAL_TAIL_ROWS` rows, or has no row, it says
+  `J_HEAD <head> count unproven beyond <through> tail <n> of <tail>`. The comparison passes it with a
+  note when `n` equals `tail`, and fails it as a gap otherwise. A walk that far behind is its own
+  finding: check it with `pilot-ops.sh status`.
 - `SEG max_last <n>` holds no segment count any more.
 - `ORDERS_WINDOW first <seq> head <seq>` names the rows that `OPEN_GTC_ORDERS` and
   `JOURNAL_ACCOUNTS_OPENED` were replayed from: the last `HOST_ROLLOUT_JOURNAL_ROWS` rows.

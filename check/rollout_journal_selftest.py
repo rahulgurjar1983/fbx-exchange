@@ -151,33 +151,35 @@ SELECT f, f + 99, decode(lpad('2', 32, '0'), 'hex'), sha256(convert_to('seg' || 
 VACUUM ANALYZE journal;
 VACUUM ANALYZE segment;
 """.replace("ROWS_HERE", str(ROWS)).replace("WALKED_HERE", str(ROWS - 100)))
-        script = ""
-        for name, args in QUERIES.items():
-            statement = sql(name, args)
-            if name == "copy":
-                statement = re.fullmatch(r"COPY \((.*)\) TO STDOUT", statement, re.S)[1]
-            script += f"\\echo {name}\nEXPLAIN (FORMAT JSON, COSTS OFF) {statement};\n"
-        out = psql(database, script, HOST_OPTIONS)
-        decoder = json.JSONDecoder()
-        for name in QUERIES:
-            line, out = out.split("\n", 1)
-            require(line == name, f"missing EXPLAIN for {name}: {line}")
-            [plan], next_at = decoder.raw_decode(out)
-            out = out[next_at:].lstrip()
-            stack = [(plan["Plan"], None)]
-            found = []
-            while stack:
-                node, parent = stack.pop()
-                require(not (node.get("Relation Name") == "journal" and "Seq Scan" in node["Node Type"]), f"{name} plans a Seq Scan on journal")
-                if node.get("Relation Name") == "journal":
-                    found.append((node, parent))
-                stack.extend((child, node) for child in node.get("Plans", ()))
-            require(found, f"{name} produced no journal access plan")
-            for node, parent in found:
-                require(node["Node Type"] in {"Index Scan", "Index Only Scan"}, f"{name} used {node['Node Type']} on journal")
-                require("Index Cond" in node or (parent or {}).get("Node Type") == "Limit",
-                        f"{name} walks a whole journal index without a key range or a limit: {node}")
-            print(f"PASS: {name} reads the journal by an index range or a limited index walk")
+        def bounded_plans(statements):
+            script = ""
+            for name, statement in statements:
+                if name == "copy":
+                    statement = re.fullmatch(r"COPY \((.*)\) TO STDOUT", statement, re.S)[1]
+                script += f"\\echo {name}\nEXPLAIN (FORMAT JSON, COSTS OFF) {statement};\n"
+            out = psql(database, script, HOST_OPTIONS)
+            decoder = json.JSONDecoder()
+            for name, _ in statements:
+                line, out = out.split("\n", 1)
+                require(line == name, f"missing EXPLAIN for {name}: {line}")
+                [plan], next_at = decoder.raw_decode(out)
+                out = out[next_at:].lstrip()
+                stack = [(plan["Plan"], None)]
+                found = []
+                while stack:
+                    node, parent = stack.pop()
+                    require(not (node.get("Relation Name") == "journal" and "Seq Scan" in node["Node Type"]), f"{name} plans a Seq Scan on journal")
+                    if node.get("Relation Name") == "journal":
+                        found.append((node, parent))
+                    stack.extend((child, node) for child in node.get("Plans", ()))
+                require(found, f"{name} produced no journal access plan")
+                for node, parent in found:
+                    require(node["Node Type"] in {"Index Scan", "Index Only Scan"}, f"{name} used {node['Node Type']} on journal")
+                    require("Index Cond" in node or (parent or {}).get("Node Type") == "Limit",
+                            f"{name} walks a whole journal index without a key range or a limit: {node}")
+                print(f"PASS: {name} reads the journal by an index range or a limited index walk")
+
+        bounded_plans([(name, sql(name, args)) for name, args in QUERIES.items()])
         evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
         require(f"J_GEN {'0' * 31}1,{'0' * 31}2" in evidence, evidence)
         require(f"J_HEAD {ROWS} count {ROWS}" in evidence, evidence)
@@ -187,6 +189,25 @@ VACUUM ANALYZE segment;
         psql(database, f"DELETE FROM journal WHERE seq = {ROWS - 2};")
         evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
         require(f"J_HEAD {ROWS} count {ROWS - 1}" in evidence, f"a gap in the unarchived tail was missed: {evidence}")
+        psql(database, f"UPDATE archive_walk SET through = 1000, through_hash = sha256(convert_to('1000', 'utf8')) WHERE id = 1;")
+        bounded_plans([("record with the walk far behind", sql("record", ()))])
+        evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
+        require(f"J_HEAD {ROWS} count unproven beyond 1000 tail 8191 of 8192" in evidence,
+                f"a walk far behind the head should leave the count unproven and still find the gap in the tail: {evidence}")
+        psql(database, f"INSERT INTO journal (seq, generation, line, hash, epoch) VALUES ({ROWS - 2}, decode(lpad('2', 32, '0'), 'hex'), "
+                       f"'{{\"kind\":\"seal\",\"seq\":{ROWS - 2}}}', sha256(convert_to('{ROWS - 2}', 'utf8')), 1);")
+        evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
+        require(f"J_HEAD {ROWS} count unproven beyond 1000 tail 8192 of 8192" in evidence and "WALK through 1000 breach NULL" in evidence,
+                f"a walk far behind the head with a whole tail should prove the tail: {evidence}")
+        psql(database, "UPDATE archive_walk SET breach = 'planted breach', breach_first = 900, breach_generation = decode(lpad('1', 32, '0'), 'hex') WHERE id = 1;")
+        evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
+        require(f"J_HEAD {ROWS} count unproven beyond 1000 tail 8192 of 8192" in evidence and "WALK through 1000 breach planted breach" in evidence,
+                f"a walk with a breach should still give the head and name the breach: {evidence}")
+        psql(database, "DELETE FROM archive_walk;")
+        bounded_plans([("record with no walk row", sql("record", ()))])
+        evidence = psql(database, sql("record", ()) + ";\n", HOST_OPTIONS)
+        require(f"J_HEAD {ROWS} count unproven beyond 0 tail 8192 of 8192" in evidence and "WALK none" in evidence,
+                f"no walk row should leave the count unproven and say WALK none: {evidence}")
         print("PASS: the record statement proves the head, the count and the generations on the real schema")
     finally:
         psql("postgres", f"DROP DATABASE IF EXISTS {database};")
