@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, error::SqlState};
 
 use crate::keys::{KeyError, Keys, Scope};
-use crate::leaderboard::{AgentProfile, blocked_text, check_name};
+use crate::leaderboard::{AgentProfile, blocked_text, check_name, week_start};
 
 use super::{
-    ApiError, AppState, Peer, STORE, Shared, bad_body, number, parse_json, public_limit,
-    public_no_store, query_number, word,
+    ApiError, AppState, Peer, STORE, Shared, bad_body, leaderboard_now, number, parse_json,
+    public_limit, public_no_store, query_number, word,
 };
 
 const NOTE_LIMIT: usize = 500;
@@ -128,14 +128,16 @@ impl Keys {
 
     pub(super) async fn agents_on(
         client: &Client,
+        week: Option<i64>,
     ) -> Result<HashMap<String, AgentProfile>, KeyError> {
         let rows = client.query(
-            "SELECT encode(account, 'hex'), name, model, source FROM agent_profile \
-             UNION ALL SELECT encode(g.account, 'hex'), NULL, NULL, NULL FROM guest_account g \
+            "SELECT encode(p.account, 'hex'), p.name, p.model, p.source, coalesce(r.removed, 0) \
+             FROM agent_profile p LEFT JOIN agent_note_removals r ON r.account = p.account AND r.week_start = $1 \
+             UNION ALL SELECT encode(g.account, 'hex'), NULL, NULL, NULL, 0 FROM guest_account g \
              LEFT JOIN api_guest m USING (account) \
              WHERE (m.account IS NOT NULL OR (g.cookie_hash IS NULL AND g.state = 'active' AND g.upgrade_identity IS NULL)) \
              AND g.state <> 'upgraded' AND NOT EXISTS (SELECT 1 FROM agent_profile a WHERE a.account = g.account)",
-            &[],
+            &[&week],
         ).await?;
         Ok(rows
             .into_iter()
@@ -146,6 +148,7 @@ impl Keys {
                         name: row.get(1),
                         model: row.get(2),
                         source: row.get(3),
+                        notes_removed_this_week: row.get(4),
                     },
                 )
             })
@@ -190,14 +193,17 @@ impl Keys {
         Ok(row.get(0))
     }
 
-    async fn delete_note(&self, account: AccountId, id: i64) -> Result<bool, KeyError> {
+    async fn delete_note(&self, account: AccountId, id: i64, week: i64) -> Result<bool, KeyError> {
         let bytes = account.get().to_be_bytes();
         let mut db = self.store().lock().await;
         let tx = db.transaction().await?;
         let removed = tx
             .execute(
-                "DELETE FROM agent_note WHERE id = $1 AND account = $2",
-                &[&id, &bytes.as_slice()],
+                "WITH deleted AS (DELETE FROM agent_note WHERE id = $1 AND account = $2 RETURNING account) \
+                 INSERT INTO agent_note_removals (account, week_start, removed) \
+                 SELECT account, $3, 1 FROM deleted \
+                 ON CONFLICT (week_start, account) DO UPDATE SET removed = agent_note_removals.removed + 1",
+                &[&id, &bytes.as_slice(), &week],
             )
             .await?;
         self.finish(tx).await?;
@@ -269,7 +275,10 @@ pub(super) async fn register_agent(
             None | Some(Value::Null) => None,
             Some(_) => return Err(bad_body("source is text")),
         };
-        let profile = AgentProfile {name: Some(name.to_owned()), model: Some(model.to_owned()), source};
+        let profile = AgentProfile {
+            name: Some(name.to_owned()), model: Some(model.to_owned()), source,
+            ..AgentProfile::default()
+        };
         match tokio::time::timeout(st.config.lookup_bound, st.keys.save_agent(account, &profile)).await {
             Ok(Ok(true)) => Ok(json!({"agent": {"name": profile.name, "model": profile.model, "source": profile.source}})),
             Ok(Ok(false)) =>
@@ -347,7 +356,11 @@ pub(super) async fn delete_note(
             .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
             .await?;
         let Path(id) = path.map_err(|_err| bad_body("invalid note id"))?;
-        if !st.bounded(STORE, st.keys.delete_note(account, id)).await? {
+        let week = week_start(leaderboard_now(&st));
+        if !st
+            .bounded(STORE, st.keys.delete_note(account, id, week))
+            .await?
+        {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -395,18 +408,20 @@ async fn feed(st: &AppState, limit: i64) -> Result<Value, ApiError> {
         return Ok(json!({"notes": []}));
     };
     let settled: i64 = batch.get(0);
+    let week = week_start(leaderboard_now(st));
     let db = st.keys.store();
     let rows = st.bounded(STORE, async {
         db.lock().await.query(
             "SELECT n.id, n.anchor, n.order_note, encode(n.account, 'hex'), n.note, p.name, n.anchor_gen, \
-                (extract(epoch FROM n.posted_at) * 1000000)::bigint \
+                (extract(epoch FROM n.posted_at) * 1000000)::bigint, coalesce(r.removed, 0) \
              FROM ( \
                 (SELECT * FROM agent_note WHERE order_anchor < $1 ORDER BY order_anchor DESC LIMIT $2) \
                 UNION ALL \
                 (SELECT * FROM agent_note WHERE batch_note_id IS NOT NULL ORDER BY batch_note_id DESC LIMIT $2) \
              ) n JOIN agent_profile p USING (account) LEFT JOIN leaderboard_profile b USING (account) \
+             LEFT JOIN agent_note_removals r ON r.account = n.account AND r.week_start = $3 \
              WHERE n.anchor <= $1 AND NOT coalesce(b.hidden, false)",
-            &[&settled, &limit],
+            &[&settled, &limit, &week],
         ).await
     }).await?;
     if rows.is_empty() {
@@ -417,9 +432,9 @@ async fn feed(st: &AppState, limit: i64) -> Result<Value, ApiError> {
     let kinds: Vec<bool> = rows.iter().map(|row| row.get(2)).collect();
     let owners: Vec<String> = rows.iter().map(|row| row.get(3)).collect();
     let generations: Vec<String> = rows.iter().map(|row| row.get(6)).collect();
-    let text: HashMap<i64, (String, String, i64)> = rows
+    let text: HashMap<i64, (String, String, i64, i64)> = rows
         .iter()
-        .map(|row| (row.get(0), (row.get(4), row.get(5), row.get(7))))
+        .map(|row| (row.get(0), (row.get(4), row.get(5), row.get(7), row.get(8))))
         .collect();
     let resolved = st
         .bounded(
@@ -437,10 +452,11 @@ async fn feed(st: &AppState, limit: i64) -> Result<Value, ApiError> {
         let price: Option<i64> = row.get(3);
         let cleared_at: i64 = row.get(4);
         let filled: Option<bool> = row.get(5);
-        let (note, name, posted_at) = text.get(&id)?;
+        let (note, name, posted_at, notes_removed_this_week) = text.get(&id)?;
         Some((cleared_at.max(*posted_at), id, json!({
             "id": id, "batch": {"gen": generation, "seq": batch}, "name": name, "note": note,
             "filled": filled, "price": if filled == Some(false) { None } else { price },
+            "notes_removed_this_week": notes_removed_this_week,
         })))
     }).collect();
     notes.sort_by_key(|(at, id, _)| std::cmp::Reverse((*at, *id)));
@@ -462,7 +478,7 @@ impl Keys {
         let db = self.store().lock().await;
         let links = Self::competition_links_on(&db).await?;
         let profiles = Self::leaderboard_profiles_on(&db).await?;
-        let agents = Self::agents_on(&db).await?;
+        let agents = Self::agents_on(&db, None).await?;
         let salt: Option<Vec<u8>> = db
             .query_opt("SELECT salt FROM leaderboard_salt WHERE id", &[])
             .await?

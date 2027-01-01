@@ -19,6 +19,10 @@
     return {status: response.status, body: response.ok ? await response.json() : null};
   }
 
+  function showRemovals(node, count) {
+    if (count > 0) node.append(el("small", ` · ${count} ${count === 1 ? "note" : "notes"} removed this week`));
+  }
+
   function nameCell(row) {
     const cell = el("td");
     cell.append(document.createTextNode(row.name));
@@ -29,6 +33,7 @@
       link.rel = "noreferrer";
       cell.append(document.createTextNode(" · "), link);
     }
+    showRemovals(cell, row.notes_removed_this_week);
     return cell;
   }
 
@@ -54,7 +59,9 @@
       const item = el("li");
       const result = note.filled === true ? "Filled" : note.filled === false ? "No fill" : "Batch note";
       const at = note.price === null ? "" : ` · ${price.format(note.price / 100)} USDT`;
-      item.append(el("strong", note.name), el("small", ` · Batch ${note.batch.seq} · ${result}${at}`), el("p", note.note));
+      item.append(el("strong", note.name), el("small", ` · Batch ${note.batch.seq} · ${result}${at}`));
+      showRemovals(item, note.notes_removed_this_week);
+      item.append(el("p", note.note));
       return item;
     }));
   }

@@ -9537,6 +9537,8 @@ impl LeaderboardFold {
         watermark: Position,
     ) -> Result<(), &'static str> {
         let _update = st.leaderboard.profile_update.lock().await;
+        let now = leaderboard_now(st);
+        let week_start = crate::leaderboard::week_start(now);
         let (profiles, guests, agents, operator_times) = leaderboard_db(async {
             let client = identity.lock().await;
             if self.salt.is_empty() {
@@ -9547,7 +9549,7 @@ impl LeaderboardFold {
                 Keys::leaderboard_profiles_on(&client).await?,
                 Keys::guest_board_on(&client).await?,
                 if st.guests_enabled() {
-                    Keys::agents_on(&client).await?
+                    Keys::agents_on(&client, Some(week_start)).await?
                 } else {
                     HashMap::new()
                 },
@@ -9560,7 +9562,6 @@ impl LeaderboardFold {
             .ok()
             .flatten()
             .or(self.board.reference());
-        let now = leaderboard_now(st);
         let (week, league, last_week) = self.board.league_week(reference, now, &profiles, &agents);
         let mut rows = [
             self.board
@@ -9576,7 +9577,7 @@ impl LeaderboardFold {
             rows,
             last_week,
             league,
-            week_start: Some(crate::leaderboard::week_start(now)),
+            week_start: Some(week_start),
             salt: self.salt.clone(),
             profiles,
             reference,
