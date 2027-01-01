@@ -339,7 +339,7 @@ body > header {
 
 .sitenav a[hidden],
 .sitemenu nav a[hidden] {
-  display: inline-flex;
+  display: inline-flex !important;
   visibility: hidden;
 }
 
