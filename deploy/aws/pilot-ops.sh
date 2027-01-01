@@ -271,8 +271,8 @@ house_name() {
   [[ "$1" =~ ^[a-z0-9-]{3,24}$ ]] || fail "house-account name must be 3 to 24 lower-case letters, digits or hyphens"
 }
 
-house_account() (
-  local name out="" resume=no apply=no unmark=no account
+house_account() {
+  local name out="" resume=no apply=no unmark=no account staged
   if [ "$#" = 1 ] && [ "$1" = --list ]; then to_host house-list; return; fi
   [ "$#" -gt 0 ] || fail "$house_usage"
   name="$1"
@@ -336,7 +336,7 @@ print(row["account"])
   trap - EXIT
   echo "house-account $name: credentials saved"
   to_host house-mark "$name" "$account"
-)
+}
 
 house_identity() {
   local LC_ALL=C
