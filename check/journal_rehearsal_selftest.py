@@ -195,6 +195,9 @@ def the_row_judge():
     need(any("no snapshot record" in p for p in jr.judge_new_rows(rows[:2], required)), "a missing snapshot after the step is a failure")
     wrong = [(2, "format_upgrade", rec("format_upgrade", fmt=3)), (4, "snapshot", rec("snapshot"))]
     need(any("unexpected format_upgrade" in p for p in jr.judge_new_rows(wrong, required)), "an upgrade of the wrong format is a failure")
+    drained = [(1, "outcome", rec("outcome")), (2, "order_expired", rec("order_expired", account="bb")), (3, "fee_released", rec("fee_released", account="bb")),
+               (4, "balance", rec("balance", account="bb"))] + rows[1:]
+    need(jr.judge_new_rows(drained, required) == [], "an unfilled order's expiry and fee release in a drained outcome are heartbeat records")
     need(any("unexpected house_adjusted" in p for p in jr.judge_new_rows([(1, "house_adjusted", rec("house_adjusted"))], [])), "a refused plant leaves no step record")
 
 
