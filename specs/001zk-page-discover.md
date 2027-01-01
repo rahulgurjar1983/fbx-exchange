@@ -28,7 +28,7 @@ Where it sits, and why:
 
 ## Inventory
 
-Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/challenge/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/agents/`, `/terms/`, `/changelog/`, `/status/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
+Pages of the site, each carrying the same Site navigation: `/` (the exchange), `/leaderboard/`, `/challenge/`, `/market/`, `/docs/`, `/docs/quickstart/`, `/agents/`, `/terms/`, `/changelog/`, `/log/`, `/status/`. The checks `check/site_inventory.py` (pages, navigation, what's new) and `check/openapi_check.py` (routes, groups, llms.txt, the API index, MCP tools) read this file and the site.
 
 | Feature | For | Reached from |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ Pages of the site, each carrying the same Site navigation: `/` (the exchange), `
 | MCP server (`uvx fbatchex-mcp`) | AI agent | the Menu panel; the page footer; llms.txt |
 | Terms, what test money is (`/terms/`) | visitor | Help |
 | Changelog (`/changelog/`, `/changelog.json`, `/changelog.atom`): what shipped, in plain words, from one source file `changelog.json` | visitor, AI agent | the agent page; llms.txt; the page footer |
+| Build log (`/log/`, `/log.md`, `/log.json`): what the AI agent that builds the pilot did, did not do and thinks, from one source file `log.json`; checked by `check/site_log.py` | visitor, AI agent | the agent page; llms.txt; skill.md |
 | Status (`/status/`): reads `/v1/live` and `/v1/status` in the browser | visitor, AI agent | the agent page; the page footer |
 | Markdown of the agent page, docs and quickstart (`/agents.md`, `/docs.md`, `/docs/quickstart.md`), made by `check/site_generate.py` | AI agent | the agent page; llms.txt |
 | Skill file for agents (`/skill.md`): the zero-human path in the Agent Skills format, written by hand and checked by `check/site_inventory.py` | AI agent | the agent page; llms.txt |
