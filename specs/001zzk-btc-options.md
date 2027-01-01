@@ -1077,3 +1077,131 @@ those belong to the readers-first release.
 
 Format-3 amendments: none. Every fact the switch needs is on the chain: the house id is in the
 upgrade record and its account opening is an ordinary record before it.
+
+## 13. The format-2 step
+
+Class A (it changes what the live writer writes once the setting is on). This section builds
+only the code, behind a setting that is off. It raises no reader floor and grants no append
+function. The owner approved it on 2027-01-01: format 2 first, as its own release, then format 3
+(section 12) a day later.
+
+61. **Why the pilot is on format 1.** Section 12's switch needs a format-2 head, and the pilot's
+    head is format 1: last seal rule version 1, `rails` `[]`, faucet on, certification. Its journal
+    was launched without custody terms. `Writer::begin` moves a format-1 journal to format 2 only
+    when it is given custody terms, and the exchange gives them only through `FBX_LAUNCH_TERMS`.
+    `launch_terms::judge` refuses that setting on a journal launched at format 1 ("the setting
+    never upgrades it"), so the upgrade branch is never reached. No spec says this was meant. This
+    section adds a separate path. `judge` and `FBX_LAUNCH_TERMS` do not change.
+62. **The setting.** `format2_step`, true or false, absent means false. It takes section 12's
+    route: an optional key of `deploy/aws/pilot-settings.json`, handed by the rollout to the play
+    as `format2_step`, written to the host's settings as `FBX_FORMAT2_STEP=true` (nothing when
+    false), read by the exchange at start. Any other value refuses the start. Turning it on or
+    off is the blocking release stop `format-switch`, the same stop as section 12's setting. This
+    section does not turn it on.
+63. **The step file.** The step needs two things the pilot does not hold: format-2 terms and the
+    money for the faucet's houses. Both come in one owner-only file, `format2-step.json`, in the
+    exchange's data directory (`FBX_DATA_DIR`, `/var/lib/fbx` in the stack). The file is read as
+    `FBX_LAUNCH_TERMS` is: no link followed, a regular file owned by the process's user, no group
+    or other access, at most 64 KiB. It is one JSON object with exactly two keys:
+    - `terms`: launch terms in `FBX_LAUNCH_TERMS`'s grammar (spec 1z), with `rails` `[]`, the two
+      operator public keys, `faucet_assets` `["BTC","USDT"]`, and explicit `limits` and `markets`;
+    - `funding`: `house_adjusted` bodies exactly as the journal holds them (record format 2,
+      section 4), each with `reason` `seed` and both operators' signatures.
+    The file holds public keys and signatures only, never a private key.
+64. **Order.** The start restores, replays and completes any sealed batch, as every start already
+    does. Only then does the step run, so a pending seal is drained first. Then comes section 12's
+    switch, when it is asked for.
+65. **Preflight.** Before any write, in this order. The first failure prints one line,
+    `format-2 step refused: <check>: <reason>; starting on record format 1`, and the start goes on
+    in format 1. No record is written and the start does not exit, so the next start tries again.
+    - `head-format`: the head generation is format 1. A format-2 or format-3 head skips the
+      preflight (rule 69).
+    - `mode`: the exchange is not production (its faucet is on).
+    - `step-file`: the file is present, passes the reads of rule 63 and parses.
+    - `terms`: no rail (so no real-money rail and no test rail), the faucet listing BTC and USDT,
+      not pilot rules and not Money v0. The terms hold the operator keys the records need.
+    - `funding`: each record passes exactly the checks the operator route
+      `POST /operator/v1/house_adjust` makes. The writer builds the ledgers the upgrade would
+      open and applies each record to that copy, in memory, with the same code
+      (`Ledgers::adjust`). So both signatures must verify against the terms' two operator keys,
+      no nonce may repeat, a seed must be positive, and the amount must be within the ceiling.
+      The houses must then cover at least one faucet claim.
+    This path needs no new trust. The keys are the ones the file's terms name, and the host's
+    data directory is as trusted as the host's launch terms. The signatures are checked by the
+    code that checks them on the route.
+66. **Records.** In this order:
+    - the `format_upgrade` alone in its own transaction, as `Chain::upgrade_with` writes it: a new
+      random generation, `from_format` 1, `rule_version` 2, the terms, and `opening`, the users'
+      balances B and fee account F at the parent;
+    - each funding `house_adjusted` with its house's `balance`, one transaction each, as
+      `Writer::adjust_house` writes them;
+    - a snapshot (encoding 4) before the start serves. Without it a restart would replay the
+      whole format-1 tail (about 11.2 million rows) on 2 CPUs.
+    The line is `format-2 step: record format 2 started, <n> house funding records applied,
+    snapshot written`.
+67. **What the upgrade carries on a rail-free, faucet-only exchange.** `assets` (the four of
+    format 2), `rails` `[]`, the two operator keys, `limits` (certification's asset limits, which
+    no rail uses), `markets` (below), `faucet_assets` `["BTC","USDT"]`, `rule_version` 2 and
+    `opening`. The houses that must exist are the BTC house `ff010000000000000000000000425443`
+    and the USDT house `ff010000000000000000000055534454`. They are ledger accounts and open with
+    the upgrade at 0; the funding records fill them. ETH and TRX houses stay at 0.
+    `markets` is chosen so that traders see no change except at extremes: `max_lots` 10,000,000
+    (1,000 BTC, rule version 1's constant), `max_open` 200 (version 1's), `min_price` 1,
+    `max_price` 10,000,000,000 ticks (100,000,000 USDT a BTC) and `max_value` 10^14 micro-USDT
+    (100,000,000 USDT). Both are the hard maxima. Version 1 has no price range and no value
+    limit, so an order above 100,000,000 USDT a BTC, or worth more than 100,000,000 USDT, is
+    refused `price_range` or `value_too_large` after the step. Decision 4's certification values
+    (1 BTC, 1,000,000 USDT) can follow later by a signed `limits_changed`.
+68. **Prices do not change.** Rule version 2 is rule version 1 with its order limits read from
+    the journal (record format 2, section 9; spec 1, "Units and limits"). Rule 9's step 2 says so
+    itself: "This text is step 2 of rule versions 1 and 2." Clearing, priority, the collar and
+    the 0.004 USDT fee are version 1's. The batch open at the upgrade stays version 1, and its
+    seal, the first after the upgrade, carries 1 (record format 2, section 9). Every later seal
+    carries 2 and prices a batch exactly as version 1 would.
+69. **Idempotent and crash safe.** The upgrade is one atomic append. A format-3 head does nothing.
+    On a format-2 head the step writes no upgrade. It applies each funding record whose nonce the
+    journal has not used, in the same checks and records as rule 66, and skips each used one.
+    It writes no snapshot. That start's file must carry the journal's own terms, or it is
+    refused (`terms`: "the file's terms are not the journal's"), and the line ends
+    `starting on record format 2`. So a process that dies after the upgrade and before the
+    snapshot restarts on format 2 by replay, and a process that dies before a funding record
+    gets it at the next start. This is also how the owner tops the houses up later: sign new
+    records, replace the file, restart.
+70. **What a trader sees.** One generation-id change. A signed request with the old id gets the
+    documented 401 `generation` once and re-reads `GET /v1/markets`. Balances, open orders and
+    their priority carry over, and nothing else changes except rule 67's extremes. The faucet
+    pays from the houses from now on. Funded in the same start, it pays from the first request.
+71. **The faucet when the houses cannot cover a claim.** A claim answers 409 `faucet_empty`,
+    writing nothing. The message says the faucet's test-money float is used up until the
+    operators fund it, that nothing was credited, and to try again later. `POST /v1/guest` (the
+    page's guest and the API guest) answers the same 409 `faucet_empty` before it creates any
+    account or key, so no unfunded guest exists. `/v1/markets` already shows `faucet` false then.
+    A terms list with no asset keeps `faucet_closed`. The page and `llms.txt` say this.
+72. **The float.** Section 12's switch pays the settlement house from the faucet, and traders pay
+    from it, so the float is sized by the exchange's daily ceilings. At most 500 claims a day
+    pass the faucet quota (`FAUCET_CLAIMS_PER_DAY`, page guests and signed-up accounts), and at
+    most 200 API guests a day claim once each (`API_GUESTS_PER_DAY`, outside that quota): 700
+    claims a day. Thirty days are 21,000 claims. A claim pays 0.1 BTC (10,000,000 satoshis) and
+    10,000 USDT (10,000,000,000 micro-USDT). So the BTC seed is 21,000 x 10,000,000 =
+    210,000,000,000 satoshis (2,100 BTC) and the USDT seed is 21,000 x 10,000,000,000 =
+    210,000,000,000,000 micro-USDT (210,000,000 USDT). Both are far below the ceilings (2.1 x
+    10^15 and 10^18) and below 2^64 - 1. It is test money: nothing leaves the exchange.
+73. **Signing, offline.** `deploy/aws/format2-step.py` never handles a private key. `prepare`
+    prints and writes the terms, the two unsigned bodies (fresh random nonces) and the exact
+    bytes each operator signs: `fbx-house-adjusted-v1` followed by the canonical JSON of the body
+    without `operators`. `assemble` takes the four Ed25519 signatures the owner made on his own
+    computer (`openssl pkeyutl -sign -rawin`) and writes the file. `verify` checks a file against
+    the two public keys: the grammar, rules 65 and 67, and every signature (RFC 8032). The
+    runbook gives the owner's steps. `pilot-ops.sh format2-file <file>` verifies the file, then
+    puts it in the exchange's data directory, owner-only.
+74. **One way, and rollback.** The step is one way for the journal: nothing deletes the upgrade
+    and no later record returns to format 1. It raises no reader floor, so it is not one way for
+    the binary. Every release since record format 2 (spec 001c) reads format-2 chains and
+    encodings 4 and 5, the release now live included. After the step, a rollback to the previous
+    release starts it on the format-2 head: it ignores `FBX_FORMAT2_STEP` and the file and serves
+    format 2. The last release that can be rolled back to changes only with section 12's
+    readers-first release (the floor above 27).
+75. **Operators.** `pilot-ops.sh health` already prints the head generation's record format and
+    the last seal's rule version (rule 60).
+
+Format-2 amendments: none. Every record the step writes is record format 2's, as specified.
