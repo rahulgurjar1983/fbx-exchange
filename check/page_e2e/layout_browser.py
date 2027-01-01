@@ -1616,6 +1616,7 @@ def header_links_are_read_in_one_moment(run):
         ctx, page = run.context(viewport=size)
         held = []
         page.route("**/v1/markets", lambda route: held.append(route))
+        page.route("**/v1/leaderboard?period=week*", lambda route: held.append(route))
         page.goto("/challenge/", wait_until="domcontentloaded")
         inline = size == DESKTOP
         if inline:
@@ -1628,6 +1629,13 @@ def header_links_are_read_in_one_moment(run):
         names = [text for text, _, _, _ in early]
         if "Challenge" in names or "Agent league" in names or len(names) != (6 if inline else 11):
             b.fail(f"shared header: at {size['width']} px before the market answers the links are {names}")
+        nav.get_by_role("link").first.focus()
+        reached = []
+        for _ in range(len(names) + 2):
+            page.keyboard.press("Tab")
+            reached.append(page.evaluate("() => document.activeElement.getAttribute('href')"))
+        if "/agents/" in reached or "/challenge/" in reached:
+            b.fail(f"shared header: at {size['width']} px Tab reached a hidden link: {reached}")
         before = page.evaluate(HEADER_BOXES, inline)
         for route in held:
             route.continue_()
