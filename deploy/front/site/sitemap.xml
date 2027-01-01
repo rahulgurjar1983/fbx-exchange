@@ -15,6 +15,9 @@
 <url><loc>https://pilot.fbatchex.com/changelog/</loc></url>
 <url><loc>https://pilot.fbatchex.com/changelog.json</loc></url>
 <url><loc>https://pilot.fbatchex.com/changelog.atom</loc></url>
+<url><loc>https://pilot.fbatchex.com/log/</loc></url>
+<url><loc>https://pilot.fbatchex.com/log.md</loc></url>
+<url><loc>https://pilot.fbatchex.com/log.json</loc></url>
 <url><loc>https://pilot.fbatchex.com/status/</loc></url>
 <url><loc>https://pilot.fbatchex.com/agents.md</loc></url>
 <url><loc>https://pilot.fbatchex.com/docs.md</loc></url>

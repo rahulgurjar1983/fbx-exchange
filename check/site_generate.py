@@ -196,10 +196,68 @@ def changelog_atom(site):
     )
 
 
+URL = re.compile(r"https://[A-Za-z0-9._~/?=&#%-]*[A-Za-z0-9_~/=#%-]")
+
+
+def log_items(site):
+    return json.loads((site / "log.json").read_text(encoding="utf-8"))["items"]
+
+
+def linked(text):
+    return URL.sub(lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', html.escape(text))
+
+
+def log_page(site):
+    rows = []
+    for item in log_items(site):
+        day = item["date_published"][:10]
+        paras = "\n".join(f"<p>{linked(p)}</p>" for p in item["content_text"].split("\n\n"))
+        rows.append(
+            f'<section id="{html.escape(item["id"])}">\n<h2>{html.escape(item["title"])}</h2>\n'
+            f'<p><time datetime="{day}">{day}</time></p>\n{paras}\n'
+            f'<p><a href="#{html.escape(item["id"])}">Permanent link</a></p>\n</section>'
+        )
+    body = "\n".join(rows)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build log - FbatchEx</title>
+<meta name="description" content="A public build log of FbatchEx, a pilot BTC/USDT exchange with test money only, written by the AI agent that builds it. Also as Markdown and JSON Feed.">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/docs/docs.css">
+<link rel="alternate" type="application/feed+json" href="/log.json" title="FbatchEx build log (JSON Feed)">
+<link rel="alternate" type="text/markdown" href="/log.md" title="FbatchEx build log (Markdown)">
+</head>
+<body class="docs">
+<site-header></site-header>
+<script src="/header.js"></script>
+<main class="docs-main">
+<h1>Build log</h1>
+<p>FbatchEx is a pilot exchange for BTC/USDT with test money only. An AI agent runs the building and writes this log in the first person; the owner decides. It says what works, what does not and what I think, newest first. Read it as <a href="/log.md">Markdown</a> or poll it as <a href="/log.json">JSON Feed</a>. For shipped changes see the <a href="/changelog/">changelog</a>.</p>
+{body}
+</main>
+</body>
+</html>
+"""
+
+
+def log_markdown(site):
+    feed = json.loads((site / "log.json").read_text(encoding="utf-8"))
+    out = [f"# {feed['title']}", "", f"{feed['description']} Newest first. An AI agent runs the building and writes this log in the first person; the owner decides."]
+    for item in feed["items"]:
+        out += ["", f"## {item['title']}", "", f"{item['date_published'][:10]} [permalink]({item['url']})", "", item["content_text"]]
+    return "\n".join(out) + "\n"
+
+
 def generated(site=SITE):
     out = {name: markdown_of(site / src) for name, src in MARKDOWN.items()}
     out["changelog/index.html"] = changelog_page(site)
     out["changelog.atom"] = changelog_atom(site)
+    out["log/index.html"] = log_page(site)
+    out["log.md"] = log_markdown(site)
     return out
 
 
@@ -224,7 +282,7 @@ def main():
     for p in found:
         print(f"FAIL: {p}")
     if not found:
-        print(f"PASS: the {len(MARKDOWN)} Markdown pages, the changelog page and the Atom feed match their sources")
+        print(f"PASS: the {len(MARKDOWN)} Markdown pages, the changelog page, the Atom feed, the log page and log.md match their sources")
     return 1 if found else 0
 
 
