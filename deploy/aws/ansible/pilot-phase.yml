@@ -73,7 +73,7 @@
       {% endif %}
       {% if (format3_switch | default(false) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH=true
       {% endif %}
-      {% if format2_step is defined %}FBX_FORMAT2_STEP={{ format2_step }}
+      {% if (format2_step | default(false) | string | lower) == 'true' %}FBX_FORMAT2_STEP=true
       {% endif %}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}

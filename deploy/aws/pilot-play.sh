@@ -45,7 +45,7 @@ for setting in "$@"; do
     compressed_snapshots=*) [[ "$setting" =~ ^compressed_snapshots=(true|false)$ ]] || { echo "compressed_snapshots takes true or false" >&2; exit 1; } ;;
     pruned_snapshots=*) [[ "$setting" =~ ^pruned_snapshots=(true|false)$ ]] || { echo "pruned_snapshots takes true or false" >&2; exit 1; } ;;
     format3_switch=*) [[ "$setting" =~ ^format3_switch=(true|false)$ ]] || { echo "format3_switch takes true or false" >&2; exit 1; } ;;
-    format2_step=*) [[ "$setting" =~ ^format2_step=[0-9a-f]{64}$ ]] || { echo "format2_step takes 64 lower-case hex, the SHA-256 of the step file" >&2; exit 1; } ;;
+    format2_step=*) [[ "$setting" =~ ^format2_step=(true|false)$ ]] || { echo "format2_step takes true or false" >&2; exit 1; } ;;
     *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, account_order_max, order_window, format3_switch, format2_step, compressed_snapshots, pruned_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")

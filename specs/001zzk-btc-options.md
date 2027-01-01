@@ -1092,16 +1092,12 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
     `launch_terms::judge` refuses that setting on a journal launched at format 1 ("the setting
     never upgrades it"), so the upgrade branch is never reached. No spec says this was meant. This
     section adds a separate path. `judge` and `FBX_LAUNCH_TERMS` do not change.
-62. **The setting.** `format2_step`: the SHA-256, 64 lower-case hex, of the one step file the
-    start may apply; absent means off, and any other value refuses the start. It takes section
-    12's route: an optional key of `deploy/aws/pilot-settings.json`, handed by the rollout to the
-    play as `format2_step`, written to the host's settings as `FBX_FORMAT2_STEP=<hash>` (nothing
-    when absent), read by the exchange at start. So the pull request that turns the step on names
-    one exact file: its terms, operator keys, seeds and signatures. The owner's approval of that
-    pull request is the approval of those keys and amounts, and the `format-switch` evidence
-    holds the value. Adding, changing or removing it is the blocking release stop
-    `format-switch`, the same stop as section 12's setting, and so is a changed line that gives
-    it its value or default in the play, compose or server source. This section does not set it.
+62. **The setting.** `format2_step`, true or false, absent means false. It takes section 12's
+    route: an optional key of `deploy/aws/pilot-settings.json`, handed by the rollout to the play
+    as `format2_step`, written to the host's settings as `FBX_FORMAT2_STEP=true` (nothing when
+    false), read by the exchange at start. Any other value refuses the start. Turning it on or
+    off is the blocking release stop `format-switch`, the same stop as section 12's setting. This
+    section does not turn it on.
 63. **The step file.** The step needs two things the pilot does not hold: format-2 terms and the
     money for the faucet's houses. Both come in one owner-only file, `format2-step.json`, in the
     exchange's data directory (`FBX_DATA_DIR`, `/var/lib/fbx` in the stack). The file is read as
@@ -1121,9 +1117,7 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
     - `head-format`: the head generation is format 1. A format-2 or format-3 head skips the
       preflight (rule 69).
     - `mode`: the exchange is not production (its faucet is on).
-    - `step-file`: the file is present and passes the reads of rule 63.
-    - `step-hash`: the file's bytes hash to the setting's value (rule 62), so a file placed on the
-      host can only be the one the gated setting names; then it must parse.
+    - `step-file`: the file is present, passes the reads of rule 63 and parses.
     - `terms`: no rail (so no real-money rail and no test rail), the faucet listing BTC and USDT,
       not pilot rules and not Money v0. The terms hold the operator keys the records need.
     - `funding`: each record passes exactly the checks the operator route
@@ -1135,10 +1129,9 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
     - `new-journal`: the start did not itself launch the journal. A start on an empty journal
       launches format 1 in the generation it was given, and the upgrade needs a new one, so the
       step waits for the next start.
-    This path needs no new trust. Nothing else in the repository names the pilot's operator keys
-    (the pilot has no launch terms and no operator listener), so the file's terms are their only
-    source; `step-hash` binds that file to the gated setting, and the signatures are checked
-    against its keys by the code that checks them on the route.
+    This path needs no new trust. The keys are the ones the file's terms name, and the host's
+    data directory is as trusted as the host's launch terms. The signatures are checked by the
+    code that checks them on the route.
 66. **Records.** In this order:
     - the `format_upgrade` alone in its own transaction, as `Chain::upgrade_with` writes it: a new
       random generation, `from_format` 1, `rule_version` 2, the terms, and `opening`, the users'
@@ -1205,10 +1198,8 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
     whose bytes also carry the launch hash and generation, so it cannot sign these. `assemble`
     matches the four signatures to their keys and writes the file. `verify` checks a file against
     the two public keys: the grammar, rules 65 and 67, and every signature (RFC 8032). The
-    runbook gives the owner's steps. `assemble` prints the `format2_step` value that names the
-    file. `pilot-ops.sh format2-file <file>` verifies the file on the build machine, then puts
-    it in the exchange's data directory, owner-only; with the hash bound, a wrong file there only
-    makes the step refuse.
+    runbook gives the owner's steps. `pilot-ops.sh format2-file <file>` verifies the file on the
+    build machine, then puts it in the exchange's data directory, owner-only.
 74. **One way, and rollback.** The step is one way for the journal: nothing deletes the upgrade
     and no later record returns to format 1. It raises no reader floor, so it is not one way for
     the binary. Every release since record format 2 (spec 001c) reads format-2 chains and

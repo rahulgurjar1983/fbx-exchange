@@ -77,7 +77,7 @@ LEGIT = {
     "FBX_COMPRESSED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_PRUNED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_FORMAT3_SWITCH": ("true or false", lambda v: v in ("true", "false")),
-    "FBX_FORMAT2_STEP": ("64 lower-case hex", lambda v: re.fullmatch(r"[0-9a-f]{64}", v) is not None),
+    "FBX_FORMAT2_STEP": ("true or false", lambda v: v in ("true", "false")),
     "FBX_TERMS_COMPOSE": ("empty or a list of -f overlays", _terms),
     "FBX_ARCHIVE_EXPIRY_DAYS": ("a whole number of days", _positive),
     "FBX_HOLDER": ("a name, not empty, 0 or -", _plain),
@@ -426,8 +426,8 @@ def judge(directory, spec, budget):
             host, exch = (got + ["unread", "unread"])[:2]
             j.fail("limits", f"{name} after W8 is {host} in host.env and {exch} in the exchange, want {want} in both")
     for key, name in (("compressed_snapshots", "FBX_COMPRESSED_SNAPSHOTS"), ("pruned_snapshots", "FBX_PRUNED_SNAPSHOTS"), *((("format3_switch", "FBX_FORMAT3_SWITCH"),) if spec.get("format3_switch") is True else ()),
-                      *((("format2_step", "FBX_FORMAT2_STEP"),) if isinstance(spec.get("format2_step"), str) else ())):
-        want = "true true" if spec.get(key) is True else f"{spec[key]} {spec[key]}" if isinstance(spec.get(key), str) else "- -"
+                      *((("format2_step", "FBX_FORMAT2_STEP"),) if spec.get("format2_step") is True else ())):
+        want = "true true" if spec.get(key) is True else "- -"
         got = value(set_a, f"VALUE {name}")
         if got != want:
             j.fail("limits", f"{name} after W8 is {got or 'unread'} (host.env, exchange), want {want}")

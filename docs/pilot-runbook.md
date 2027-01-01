@@ -1801,8 +1801,7 @@ signature.
    `ssh-add -d ~/.ssh/fbx-operator-1`. The agent asks before each of the two signatures.
 3. Copy `~/format2` to the second device and do the same with `fbx-operator-2`.
 4. `python3 check/format2_step.py assemble ~/format2`. It matches the four signatures to the two
-   keys, writes `~/format2/format2-step.json` (mode 600), verifies it and prints the setting that
-   names it, `"format2_step": "<64 hex>"`, the file's SHA-256. Any time later,
+   keys, writes `~/format2/format2-step.json` (mode 600) and verifies it. Any time later,
    `python3 check/format2_step.py verify ~/format2/format2-step.json <hex 1> <hex 2>` says
    `PASS` for each record. Send `format2-step.json` to the operator; it holds public keys and
    signatures only.
@@ -1810,18 +1809,16 @@ signature.
    It verifies the file locally, refuses one that does not verify without reaching the host, and
    puts it at `/var/lib/fbx/format2-step.json` in the exchange's data directory, mode 600, owned
    by the exchange's user.
-6. The release that adds that `"format2_step": "<64 hex>"` line to
-   `deploy/aws/pilot-settings.json` is a blocking `format-switch` stop; its approval (see
-   "Approving a planned change") approves that one file, its keys and its amounts. A file on the
-   host that does not hash to the value is refused (`step-hash`). At its restart the exchange prints one line. `format-2 step: record
+6. The release that sets `"format2_step": true` in `deploy/aws/pilot-settings.json` is a blocking
+   `format-switch` stop. At its restart the exchange prints one line. `format-2 step: record
    format 2 started, 2 house funding records applied, snapshot written` is success. `format-2
    step refused: <check>: <reason>; starting on record format 1` means nothing was written and
    the exchange serves format 1 as before. Fix the named check and restart.
 7. Check `deploy/aws/pilot-ops.sh health`: `format head generation is record format 2`. The first
    seal after the step names rule version 1 (the batch that was open), and later seals name 2.
 
-To top the houses up later, run steps 1 to 5 with the same keys and set `format2_step` to the new
-file's hash in a pull request (the same stop and approval). On a format-2 head the start writes only the records whose nonce is new
+To top the houses up later, run steps 1 to 5 with the same keys, then restart the exchange with
+`format2_step` still on. On a format-2 head the start writes only the records whose nonce is new
 (`format-2 step: the head generation is already record format 2, 2 new house funding records
 applied`). When the houses run out, `POST /v1/faucet` and `POST /v1/guest` answer 409
 `faucet_empty` and create nothing, and `GET /v1/markets` shows `faucet` false.

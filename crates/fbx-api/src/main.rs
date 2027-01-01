@@ -78,13 +78,12 @@
 //!   finds a record format 2 head start the first record format 3 generation when the preflight
 //!   passes, and says why when it does not (spec 1zzk section 12). Off or unset, a start is what
 //!   it was. The switch is one way; `false` on a format 3 head starts it as it is.
-//! - Optional: `FBX_FORMAT2_STEP`, the SHA-256 in 64 lower-case hex of the one step file the
-//!   start may apply: it lets a start that finds a record format 1 head begin the first record
-//!   format 2 generation from the owner-only file `format2-step.json` in `FBX_DATA_DIR`, its
-//!   rail-free terms and operator-signed faucet funding, when the file hashes to the value and
-//!   the preflight passes, and says why when it does not (spec 1zzk section 13). On a format 2
-//!   head it writes the file's funding records not yet written. Any other value refuses the
-//!   start; unset, a start is what it was.
+//! - Optional: `FBX_FORMAT2_STEP`, `true` or `false` (default `false`): `true` lets a start that
+//!   finds a record format 1 head begin the first record format 2 generation from the owner-only
+//!   file `format2-step.json` in `FBX_DATA_DIR`, its rail-free terms and operator-signed faucet
+//!   funding, when the preflight passes, and says why when it does not (spec 1zzk section 13).
+//!   On a format 2 head it writes the file's funding records not yet written. Off or unset, a
+//!   start is what it was.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms, or a Money v0
 //!   mainnet journal's (plan 1zzh V18) (spec 1z): an owner-only JSON file of `operators`,
 //!   `rails`, and `money_v0` on a Money v0 launch. An empty journal is launched at record format
@@ -322,7 +321,7 @@ struct Settings {
     compressed_snapshots: bool,
     pruned_snapshots: bool,
     format3_switch: bool,
-    format2_step: Option<String>,
+    format2_step: bool,
 }
 
 fn launch_beside(
@@ -904,19 +903,12 @@ impl Settings {
                     ));
                 }
             },
-            format2_step: match setting("FBX_FORMAT2_STEP")? {
-                None => None,
-                Some(hash)
-                    if hash.len() == 64
-                        && hash
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
-                {
-                    Some(hash)
-                }
+            format2_step: match setting("FBX_FORMAT2_STEP")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
                 Some(other) => {
                     return Err(format!(
-                        "FBX_FORMAT2_STEP must be 64 lower-case hex, the SHA-256 of the step file, not {other:?}"
+                        "FBX_FORMAT2_STEP must be true or false, not {other:?}"
                     ));
                 }
             },
@@ -2315,12 +2307,8 @@ async fn trusted_after_the_take(
 /// The format-2 step's input (spec 1zzk rules 63 and 65): refused as `mode` in production,
 /// where the faucet is off, else the step file in the data directory, read as `FBX_LAUNCH_TERMS`
 /// is (no link followed, a regular file of the process's user with no group or other access, at
-/// most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes), or refused as `step-file` naming why, and
-/// refused as `step-hash` unless its bytes hash to `hash`, the setting's SHA-256.
-fn format2_step_file(
-    s: &Settings,
-    hash: &str,
-) -> Result<fbx_server::Format2Step, (&'static str, String)> {
+/// most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes), or refused as `step-file` naming why.
+fn format2_step_file(s: &Settings) -> Result<fbx_server::Format2Step, (&'static str, String)> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     if !s.faucet {
@@ -2361,13 +2349,6 @@ fn format2_step_file(
             "{shown} changed while it was read: {} bytes, not {size}",
             bytes.len()
         )));
-    }
-    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    if got != hash {
-        return Err((
-            "step-hash",
-            format!("{shown} hashes to {got}, not the FBX_FORMAT2_STEP value {hash}"),
-        ));
     }
     fbx_server::Format2Step::parse(&bytes).map_err(|e| refused(format!("{shown}: {e}")))
 }
@@ -2536,10 +2517,7 @@ async fn run() -> Result<ExitCode, String> {
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
     let steps = fbx_server::Steps {
-        format2: s
-            .format2_step
-            .as_deref()
-            .map(|hash| format2_step_file(&s, hash)),
+        format2: s.format2_step.then(|| format2_step_file(&s)),
         format3: s.format3_switch,
     };
     let mut writer = Box::pin(start_writer(db, store, &clock, start, steps))

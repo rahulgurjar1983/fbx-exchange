@@ -53,14 +53,14 @@ def main():
         fail(f"has a pruned_snapshots of {json.dumps(spec['pruned_snapshots'])}; it is true or false, and leaving it out means false")
     if "format3_switch" in spec and type(spec["format3_switch"]) is not bool:
         fail(f"has a format3_switch of {json.dumps(spec['format3_switch'])}; it is true or false, and leaving it out means false")
-    if "format2_step" in spec and not (isinstance(spec["format2_step"], str) and re.fullmatch(r"[0-9a-f]{64}", spec["format2_step"])):
-        fail(f"has a format2_step of {json.dumps(spec['format2_step'])}; it is 64 lower-case hex, the SHA-256 of the step file, and leaving it out means off")
+    if "format2_step" in spec and type(spec["format2_step"]) is not bool:
+        fail(f"has a format2_step of {json.dumps(spec['format2_step'])}; it is true or false, and leaving it out means false")
     exceptions = spec.get("expected_task_exceptions", {})
     if not isinstance(exceptions, dict) or not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in exceptions.items()):
         fail(f"has expected_task_exceptions of {json.dumps(exceptions)}; it maps each task name U1 should not judge to a non-empty reason")
     if len(sys.argv) == 3:
         v = spec.get(sys.argv[2], "invited" if sys.argv[2] == "sign_up" else "")
-        if sys.argv[2] in ("compressed_snapshots", "pruned_snapshots", "format3_switch"):
+        if sys.argv[2] in ("compressed_snapshots", "pruned_snapshots", "format3_switch", "format2_step"):
             v = "true" if v is True else ""
         print(v if isinstance(v, (str, int)) else json.dumps(v))
 
