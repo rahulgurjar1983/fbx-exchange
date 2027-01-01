@@ -57,7 +57,9 @@ LINES = {
     "switched": "format switch: record format 3 started, settlement house opened, snapshot written",
 }
 OUTCOME_BLOCK = ("CREATE FUNCTION public.rehearsal_hold_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-                 "IF (NEW.line::jsonb)->>'kind' = 'outcome' THEN RAISE EXCEPTION 'rehearsal: the outcome waits'; END IF; RETURN NEW; END $$; "
+                 "IF (NEW.line::jsonb)->>'kind' = 'outcome' AND EXISTS (SELECT 1 FROM public.journal j WHERE j.seq > {after} "
+                 "AND j.seq < ((NEW.line::jsonb)->'body'->>'batch_seq')::bigint AND j.kind = 'order_accepted' "
+                 "AND (j.line::jsonb)->'body'->>'client_id' = '{client_id}') THEN RAISE EXCEPTION 'rehearsal: the outcome waits'; END IF; RETURN NEW; END $$; "
                  "CREATE TRIGGER rehearsal_hold_outcome BEFORE INSERT ON public.journal FOR EACH ROW EXECUTE FUNCTION public.rehearsal_hold_outcome()")
 OUTCOME_UNBLOCK = "DROP TRIGGER rehearsal_hold_outcome ON public.journal; DROP FUNCTION public.rehearsal_hold_outcome()"
 
@@ -629,14 +631,16 @@ class Stack:
         return fbx_request.signed(self.base, str(self.trader[1]), "POST", "/v1/orders", body)
 
     def pending_seal(self, client_id):
-        self.psql("journal", OUTCOME_BLOCK)
+        before = self.head()[0]
+        self.psql("journal", OUTCOME_BLOCK.format(after=int(before), client_id=int(client_id)))
         try:
-            before = self.head()[0]
             status, answer = self.ioc(client_id)
             if status != 200:
                 raise Refused(f"the pending-seal order answered {status} {answer}")
+            accepted = (f"(SELECT min(seq) FROM journal WHERE seq > {int(before)} AND kind = 'order_accepted' "
+                        f"AND (line::jsonb)->'body'->>'client_id' = '{int(client_id)}')")
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and self.psql("journal", f"SELECT count(*) FROM journal WHERE seq > {before} AND kind = 'seal'") == "0":
+            while time.monotonic() < deadline and self.psql("journal", f"SELECT count(*) FROM journal WHERE kind = 'seal' AND seq > {accepted}") == "0":
                 time.sleep(0.25)
             self.compose("stop", "exchange", "front", timeout=900)
         finally:
@@ -1116,7 +1120,7 @@ def run(args, built=None, stages=True, keep_images=False):
         result["rows_restored"], result["restore_s"] = restore(stack, copies, head, newest, images, shared)
         if stages:
             Run(stack, result).go(doc, images, trees, args)
-    except (Refused, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+    except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:
         result["error"] = str(e)[-2000:]
         say(f"FAIL: {result['error']}")
     finally:
