@@ -109,6 +109,9 @@ def accepted(tmp):
             fail(f"{before} became {after}, not {before}?v={digest}")
     if VERSION.sub("", out) != source:
         fail("fingerprint.sh changed index.html beyond the ?v= of each reference")
+    log_digest = hashlib.sha256((site / "log/index.html").read_bytes()).hexdigest()
+    if f'<a class="touch" href="/log/index.html?v={log_digest}" data-to="/log/">Build log</a>' not in out:
+        fail("the footer must link to the fingerprinted build log file and use /log/ after the app loads")
     for name in ("app.css", "app.js", "icon.svg", "vendor/qrcode.js"):
         if (site / name).read_bytes() != (SITE / name).read_bytes():
             fail(f"fingerprint.sh changed {name}")
@@ -139,6 +142,11 @@ def expected_header(front, relative):
         if header.count(link) != 2:
             fail(f"the shared header must carry {link} once in the Site navigation and once in the Menu")
         header = header.replace(link, f'<a href="{href}" aria-current="page">')
+    if relative == "log/index.html":
+        link = '<a href="/log/">'
+        if header.count(link) != 1:
+            fail("Build log must appear once in the shared header's Menu")
+        header = header.replace(link, '<a href="/log/" aria-current="page">')
     if relative == "agents/index.html":
         if header.count(AGENT) != 2:
             fail("Agent league must appear once in the Site navigation and once in the Menu")
