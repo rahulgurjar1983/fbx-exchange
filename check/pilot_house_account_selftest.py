@@ -82,7 +82,9 @@ def fake_docker(args):
     if command == "ps":
         assert args[:3] == ["-q", "--filter", "label=com.docker.compose.project=fbx"]
         assert args[3] == "--filter"
-        print(args[4].split("=", 1)[1])
+        label, key, service = args[4].split("=", 2)
+        assert (label, key) == ("label", "com.docker.compose.service")
+        print(service)
     elif command == "inspect":
         assert args[0] == "-f" and args[-1] == "exchange"
         print("FBX_OPEN_REGISTRATION=false")
