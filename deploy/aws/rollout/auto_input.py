@@ -84,7 +84,7 @@ REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
 SWITCH_PATHS = ("deploy/aws/ansible", "deploy/aws/pilot-play.sh", "deploy/compose*.yaml", "deploy/aws/compose*.yaml", "deploy/aws/*.j2",
                 "crates/fbx-api/src", "crates/fbx-server/src")
 PLACES = (
-    ("format-switch", r"format3_switch", SWITCH_PATHS),
+    ("format-switch", r"format3_switch|format2_step", SWITCH_PATHS),
     ("launch-terms", r"FBX_LAUNCH_TERMS", PLAY_PATHS),
 )
 READ_WINDOW = 6
