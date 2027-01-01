@@ -62,6 +62,7 @@ cannot remove a bucket that holds a locked version. Each test object below stays
 | Replication rule | `pilot-records`, every key, RTC 15 minutes, metrics, delete markers |
 | Roles | `fbx-pilot-writer` (exchange host), `fbx-pilot-verifier` (verifier host), `fbx-pilot-replication` (S3), `fbx-pilot-operator` (holds; trusts the management account's MFA sign-ins) |
 | Alerts | SNS topic `fbx-pilot-alerts`; alarms `fbx-pilot-replication-failure` and `fbx-pilot-replication-latency`; S3 events `s3:Replication:OperationFailedReplication` and `s3:Replication:OperationMissedThreshold` on the primary |
+| Availability alarm | `fbx-pilot-exchange-down`: a Route 53 HTTPS health check on `https://pilot.fbatchex.com/v1/markets` (port 443, every 30 s, three failures) and its CloudWatch alarm in us-east-1; pages `fbx-pilot-alerts` on ALARM, on OK and on missing data |
 | Hosts | `fbx-pilot-exchange` (us-east-1); `fbx-pilot-verifier` (us-west-2) only with `verifier_host = true` |
 | Budget | `fbx-pilot-records-monthly`, `budget_usd` a month on the tag `fbx-part=records`, emails at 50, 80 and 100% |
 
