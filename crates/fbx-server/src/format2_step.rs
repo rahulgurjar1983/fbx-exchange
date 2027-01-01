@@ -167,10 +167,10 @@ pub(crate) fn preflight(
             "the terms' faucet does not pay BTC and USDT".to_owned(),
         ));
     }
-    if terms.is_pilot_rules() || terms.is_mainnet() || terms.is_money_v0() {
+    if terms.is_pilot_rules() || terms.is_money_v0() {
         return Err((
             "terms",
-            "the terms are a mainnet or Money v0 journal's".to_owned(),
+            "the terms are a pilot-rules or Money v0 journal's".to_owned(),
         ));
     }
     check_pilot_launch(terms, false)
