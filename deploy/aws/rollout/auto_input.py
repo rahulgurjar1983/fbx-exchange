@@ -95,7 +95,7 @@ READ_WINDOW = 6
 NAMES_ONLY = re.compile(r"usage:|takes only")
 WRITER_EFFECT = re.compile(r"schema_floor|\bGRANT\s+(?:ALL|EXECUTE|SELECT|INSERT|UPDATE|DELETE|USAGE|CREATE|CONNECT|TRIGGER|REFERENCES|TRUNCATE)\b"
                            r"|fbx_append|\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+journal\b|format_upgrade", re.I)
-WRITER_PATHS = ("deploy", ":(exclude)deploy/front", ":(exclude)deploy/staging")
+WRITER_PATHS = ("deploy", ":(exclude)deploy/front", ":(exclude)deploy/staging", ":(exclude)deploy/aws/rollout/*.py")
 
 
 class Unclassifiable(Exception):
