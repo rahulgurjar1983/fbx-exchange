@@ -525,6 +525,9 @@ jobs:
       - *mirror
       - *tools-cache
       - *tools
+      - *test-env
+      - name: journal evidence uses bounded index plans and excludes operator dumps
+        run: python3 -I check/rollout_journal_selftest.py
       - name: the rollout command and the Terraform apply on fake tools (plan 1zv)
         run: check/pilot_deploy.sh rollout
 

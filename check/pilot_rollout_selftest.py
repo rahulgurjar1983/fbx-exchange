@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 AWS = ROOT / "deploy" / "aws"
+JOURNAL_SCRIPTS = ("backup", "chain", "facts", "full_replay", "pgstate", "record", "snapshots")
 SCRIPT = AWS / "pilot-rollout.sh"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 WRITES = ("batch-delete-image", "delete-access-key", "update-access-key", "change-resource-record-sets", "delete-object",
@@ -226,8 +227,11 @@ cat "$FAKE/docker-ps" 2>/dev/null || true
     "ssh": r"""#!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$FAKE/log"
 if [[ "$*" == *"bash -s"* ]]; then
-  body="$(cat)"; name=unknown
-  for f in "$(cat "$FAKE/hostdir")"/*.sh; do if [ "$(cat "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi; done
+  body="$(cat)"; name=unknown; library="$(cat "$(cat "$FAKE/hostdir")/../journal.sh" 2>/dev/null)"
+  for f in "$(cat "$FAKE/hostdir")"/*.sh; do
+    if [ "$(cat "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
+    if [ -n "$library" ] && [ "$(cat "$(cat "$FAKE/hostdir")/../journal.sh" "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
+  done
   all="$*"; args=""; [[ "$all" != *"bash -s -- "* ]] || args="${all#*bash -s -- }"
   printf 'hostscript %s %s\n' "$name" "$args" >> "$FAKE/log"
   if [ "$name" = full_replay ]; then
@@ -255,6 +259,8 @@ if [[ "$*" == *"bash -s"* ]]; then
   if [ -e "$FAKE/stall-$name.$n" ]; then echo x > "$FAKE/hanging"; sleep 30.5; fi
   if [ "$name" = lock ] && [ -e "$FAKE/real-lock" ]; then
     read -r -a given <<<"$args"
+    envs="${all#*sudo -n }"; envs="${envs%%bash -s*}"
+    if [[ "$envs" == "env "* ]]; then read -r -a pairs <<<"${envs#env }"; export "${pairs[@]}"; fi
     sed "s|/opt/fbx/release.lock|$FAKE/release.lock|" <<<"$body" > "$FAKE/lock-run.sh"
     bash "$FAKE/lock-run.sh" "${given[@]}"
     exit $?
@@ -311,7 +317,8 @@ class Rig:
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         (self.repo / "rollout").mkdir(exist_ok=True)
-        shutil.copy(AWS / "rollout" / "outage.py", self.repo / "rollout" / "outage.py")
+        for name in ("outage.py", "journal.sh"):
+            shutil.copy(AWS / "rollout" / name, self.repo / "rollout" / name)
         (self.repo / "ansible").mkdir()
         for name in ("pilot.yml", "pilot-inputs.yml", "pilot-common.yml", "pilot-phase.yml", "pilot-unit.yml", "pilot-resolved.yml"):
             shutil.copy(AWS / "ansible" / name, self.repo / "ansible" / name)
@@ -2782,13 +2789,17 @@ elif a[0] == "ps":
     print("\n".join(st["containers"]))
 elif a[0] == "exec":
     rest = a[1:]
+    env = {**os.environ, "PATH": os.environ["FAKE_PG"] + ":" + os.environ["PATH"]}
     while rest and rest[0].startswith("-"):
-        rest = rest[2:] if rest[0] == "-u" else rest[1:]
+        if rest[0] == "-e":
+            key, _, value = rest[1].partition("=")
+            env[key] = value
+        rest = rest[2:] if rest[0] in ("-u", "-e") else rest[1:]
     name, cmd = rest[0], rest[1:]
     if name == "fbx-exchange-1" and cmd[:1] == ["cat"]:
         sys.stdout.write(st["tcp"])
         sys.exit(0)
-    sys.exit(subprocess.run(cmd, env={**os.environ, "PATH": os.environ["FAKE_PG"] + ":" + os.environ["PATH"]}).returncode)
+    sys.exit(subprocess.run(cmd, env=env).returncode)
 else:
     sys.exit(f"fake docker: unexpected {a}")
 """
@@ -2798,6 +2809,13 @@ st = json.load(open(os.path.join(os.environ["FAKE_HOST"], "state.json")))
 a = sys.argv[1:]
 db = a[a.index("-d") + 1]
 sql = a[a.index("-c") + 1] if "-c" in a else sys.stdin.read()
+if "\\setenv FBX_ROLLOUT_BACKEND" in sql:
+    assert "renice -n 19" in sql and "ionice -c 3" in sql and "\\if :SHELL_ERROR" in sql
+    assert "-c statement_timeout=3000" in os.environ["PGOPTIONS"] and "-c lock_timeout=250" in os.environ["PGOPTIONS"]
+    sql = sql.split("\\endif\n", 1)[1].strip()
+if "BACKUP_COPY FAIL" in sql:
+    assert "BEGIN READ ONLY;" in sql and "renice -n 19" in sql and "ionice -c 3" in sql
+    sql = next(line.rstrip(";") for line in sql.splitlines() if line.startswith("COPY ("))
 if "BEGIN" in sql:
     if "tx" not in st:
         sys.exit("fake psql: this fake answers single statements only")
@@ -2826,10 +2844,24 @@ if db == "identity" and "refinery_schema_history" in sql:
 elif db != "journal":
     sys.exit(f"fake psql: unexpected database {db}")
 elif sql.startswith("COPY ("):
-    start = max(seq(r"seq > (\d+)") + 1, j["min"])
-    for n in [n for n in range(start, j["head"] + 1) if not j.get("skip") or not j["skip"][0] <= n <= j["skip"][1]]:
-        print(f"{n}\t\\\\x0a\t{{\"prev\":\"{h(n - 1)}\"}}\t\\\\x{h(n)}\t13")
-elif sql == "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE kind IN ('launch', 'format_upgrade', 'region_loss_recovery') ORDER BY seq":
+    for statement in sql.splitlines():
+        window = re.search(r"seq > (\d+) AND seq <= (\d+)", statement)
+        start, end = map(int, window.groups()) if window else (seq(r"seq > (\d+)"), j["head"])
+        for n in range(max(start + 1, j["min"]), min(end, j["head"]) + 1):
+            if not j.get("skip") or not j["skip"][0] <= n <= j["skip"][1]:
+                print(f"{n}\t\\\\x0a\t{{\"prev\":\"{h(n - 1)}\"}}\t\\\\x{h(n)}\t13")
+elif "'J_HEAD '" in sql and "'J_GEN '" in sql:
+    default = {"'J_HEAD '": f"J_HEAD {j['head']} count {j['head']}", "'J_GEN '": f"J_GEN {TEST_GEN}"}
+    for key in ("'J_HEAD '", "'J_GEN '", "'SEG '", "'WALK through '", "'REFINERY '"):
+        print(st.get("tx", {}).get(key, default.get(key, "")))
+elif "'SNAPSHOTS_LAST_3 '" in sql:
+    for key in ("'HEAD '", "'NEWEST_SNAPSHOT", "'SNAPSHOTS_LAST_3"):
+        print(st["tx"][key])
+elif "'SNAPSHOT_SEQ '" in sql:
+    sys.exit("ERROR: planted failure")
+elif sql.startswith("SELECT line FROM journal\nWHERE seq > "):
+    print(st.get("tx", {}).get("SELECT line FROM journal", ""))
+elif sql.startswith("SELECT encode(generation, 'hex') || chr(9) || line"):
     for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]):
         try:
             kind = json.loads(line).get("kind")
@@ -2837,17 +2869,17 @@ elif sql == "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHE
             kind = None
         if kind in ("launch", "format_upgrade", "region_loss_recovery"):
             print(f"{gen}\t{line}")
-elif sql == "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1":
+elif sql.rstrip(";") == "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1":
     rows = j.get("rows", [[TEST_GEN, TEST_LAUNCH]])
     if rows:
         print(rows[-1][0])
-elif m := re.fullmatch(r"SELECT count\(\*\) FROM journal WHERE kind = 'attempt_resolved' AND line::jsonb #>> '\{body,outcome\}' = 'not_paid' AND encode\(generation, 'hex'\) IN \(('[0-9a-f]{32}'(?:,'[0-9a-f]{32}')*)\)", sql):
-    gens = set(re.findall(r"[0-9a-f]{32}", m.group(1)))
+elif "'not_paid'" in sql and "kind BETWEEN 'attempt_resolved'" in sql:
+    gens = set(re.findall(r"[0-9a-f]{32}", sql))
     found = [json.loads(line) for gen, line in j.get("rows", [[TEST_GEN, TEST_LAUNCH]]) if gen in gens]
     print(sum(1 for r in found if r["kind"] == "attempt_resolved" and r["body"].get("outcome") == "not_paid"))
-elif "max(seq) FROM journal" in sql:
+elif "max(seq) FROM journal" in sql or "SELECT coalesce((SELECT seq FROM journal ORDER BY seq DESC LIMIT 1)" in sql:
     print(j["head"])
-elif "min(seq) FROM journal" in sql:
+elif "min(seq) FROM journal" in sql or "SELECT coalesce((SELECT seq FROM journal ORDER BY seq LIMIT 1)" in sql:
     print(j["min"])
 elif "encode(hash, 'hex') FROM journal WHERE seq" in sql:
     n = seq(r"seq = (\d+)")
@@ -2860,7 +2892,7 @@ elif "pg_get_functiondef" in sql:
     print("CREATE OR REPLACE FUNCTION public.fbx_append()\n AS $$ x $$")
 elif "pg_stat_user_tables" in sql:
     print("212 seq_tup_read 0")
-elif "->'body'->>'format' FROM journal WHERE kind = 'snapshot'" in sql:
+elif "->'body'->>'format' FROM journal WHERE kind BETWEEN 'snapshot'" in sql:
     print(j.get("newest_format", "4"))
 else:
     sys.exit(f"fake psql: unexpected SQL {sql[:80]}")
@@ -2886,7 +2918,9 @@ a = sys.argv[1:]
 with open(os.path.join(root, "docker.log"), "a") as log:
     log.write(" ".join(a) + "\n")
 def save():
-    json.dump(st, open(path, "w"))
+    with open(path + ".part", "w") as f:
+        json.dump(st, f)
+    os.replace(path + ".part", path)
 def note(**entry):
     with open(os.path.join(root, "replay.log"), "a") as log:
         log.write(json.dumps(entry) + "\n")
@@ -2981,7 +3015,7 @@ flags, env = options(rest)
 container, cmd = rest[0], rest[1:]
 if container != pgc:
     sys.exit("Error: No such container: " + container)
-read_only = env.get("PGOPTIONS") == "-c default_transaction_read_only=on"
+read_only = "-c default_transaction_read_only=on" in env.get("PGOPTIONS", "")
 bounded = False
 while cmd and cmd[0] in ("timeout", "nice", "ionice"):
     bounded = True
@@ -2998,12 +3032,9 @@ def opt(name):
     return cmd[cmd.index(name) + 1] if name in cmd else None
 db = opt("-d")
 if tool == "pg_dump":
-    note(db=db, tool=tool, read_only=read_only, bounded=bounded, write=False)
-    rows = list(st["dbs"][db]["rows"])
-    if st.get("short") == "tail":
-        rows = rows[:-1]
-    elif st.get("short") == "gap":
-        rows = rows[:5] + rows[6:]
+    schema_only = "--exclude-table-data=journal" in cmd
+    note(db=db, tool=tool, read_only=read_only, bounded=bounded, write=False, schema_only=schema_only)
+    rows = [] if schema_only else list(st["dbs"][db]["rows"])
     sys.stdout.write("".join(f"ROW {n}\n" for n in rows))
     sys.exit(0)
 if tool == "pg_restore":
@@ -3020,7 +3051,19 @@ if tool != "psql":
     sys.exit(f"fake docker: unexpected tool {cmd}")
 role = opt("-U") or "postgres"
 tcp = opt("-h") is not None
-script = [opt("-c")] if "-c" in cmd else [s for s in sys.stdin.read().split("\n") if s.strip()]
+if (opt("-c") or "").startswith("COPY public.journal"):
+    if db == "journal" or read_only:
+        sys.exit("the replay tried to load rows into the live or read-only database")
+    st["dbs"][db]["rows"] = [int(row.split("\t", 1)[0]) for row in sys.stdin]
+    note(db=db, tool=tool, role=role, read_only=read_only, write=True, sql=opt("-c"), bounded=bounded)
+    save()
+    sys.exit(0)
+source = "" if "-c" in cmd else sys.stdin.read()
+if "\\setenv FBX_ROLLOUT_BACKEND" in source:
+    assert all(f"-c {option}" in env["PGOPTIONS"] for option in ("statement_timeout=3000", "lock_timeout=250"))
+    assert "renice -n 19" in source and "ionice -c 3" in source and bounded and read_only
+    source = source.split("\\endif\n", 1)[1]
+script = [opt("-c")] if "-c" in cmd else [s for s in source.splitlines() if s.strip()]
 variables = {}
 statements = []
 for line in script:
@@ -3048,8 +3091,15 @@ for sql in statements:
         out(st["size"])
     elif sql == "SELECT coalesce(sum(size), 0) FROM pg_ls_waldir()":
         out(st["wal"])
-    elif sql == "SELECT coalesce(max(seq), 0) FROM journal":
+    elif sql in ("SELECT coalesce(max(seq), 0) FROM journal", "SELECT coalesce((SELECT seq FROM journal ORDER BY seq DESC LIMIT 1), 0)"):
         out(max(rows, default=0))
+    elif sql == "SELECT coalesce((SELECT seq FROM journal ORDER BY seq LIMIT 1), 0)":
+        out(min(rows, default=0))
+    elif m := re.fullmatch(r"COPY \(SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > (\d+) AND seq <= (\d+) ORDER BY seq\) TO STDOUT", sql):
+        low, high = map(int, m.groups())
+        for i, n in enumerate(rows):
+            if low < n <= high and not (st.get("short") == "tail" and i == len(rows) - 1 or st.get("short") == "gap" and i == 5):
+                out(f"{n}\tcopy")
     elif sql == "SELECT count(*) || ' ' || coalesce(min(seq), 0) || ' ' || coalesce(max(seq), 0) FROM journal":
         out(f"{len(rows)} {min(rows, default=0)} {max(rows, default=0)}")
     elif m := re.fullmatch(r"SELECT count\(\*\) \|\| ' ' \|\| coalesce\(min\(seq\), 0\) FROM journal WHERE seq <= (\d+)", sql):
@@ -3174,6 +3224,8 @@ class HostRig:
 
     def script(self, name, bounds=()):
         body = (AWS / "rollout" / "host" / f"{name}.sh").read_text()
+        if name in JOURNAL_SCRIPTS:
+            body = (AWS / "rollout" / "journal.sh").read_text() + body
         for old, new in (("/opt/fbx/", f"{self.tmp}/opt/fbx/"), ("/var/backups", f"{self.tmp}/var/backups"), ("/var/tmp/fbx-", f"{self.tmp}/var/tmp/fbx-"),
                          ("/etc/systemd/system/", f"{self.tmp}/etc/systemd/system/"), *bounds):
             body = body.replace(old, new)
@@ -3184,7 +3236,10 @@ class HostRig:
         return target
 
     def env(self):
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_HOST": str(self.tmp), "FAKE_PG": str(self.pg)}
+        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_HOST": str(self.tmp), "FAKE_PG": str(self.pg),
+                "FBX_RELEASE_LOCK": str(self.tmp / "opt/fbx/release.lock"), "FBX_ROLLOUT_DUMP_WAIT": "0",
+                "FBX_ROLLOUT_JOURNAL_STATEMENT_MS": "3000", "FBX_ROLLOUT_JOURNAL_LOCK_MS": "250",
+                "FBX_ROLLOUT_JOURNAL_ROWS": "4096", "FBX_ROLLOUT_JOURNAL_TAIL_ROWS": "8192", "FBX_ROLLOUT_JOURNAL_COPY_ROWS": "100"}
 
     def run(self, name, *args, bounds=(), timeout=60):
         r = subprocess.run(["bash", str(self.script(name, bounds)), *args], env=self.env(), capture_output=True, text=True, timeout=timeout)
@@ -4629,8 +4684,11 @@ def host_full_replay_copies_replays_and_drops_and_never_writes_the_live_journal(
     restore = [e for e in log if e.get("tool") == "pg_restore"]
     dump = [e for e in log if e.get("tool") == "pg_dump"]
     if len(restore) != 1 or restore[0]["db"] != REPLAY_SCRATCH or "--single-transaction" not in restore[0]["flags"] or not restore[0]["bounded"] \
-            or len(dump) != 1 or dump[0]["db"] != "journal" or not dump[0]["bounded"]:
-        problems.append(f"one bounded pg_dump of journal into one bounded single-transaction pg_restore into the scratch database: {dump} {restore}")
+            or len(dump) != 1 or dump[0]["db"] != "journal" or not dump[0]["bounded"] or not dump[0]["schema_only"]:
+        problems.append(f"one bounded journal schema dump into one bounded single-transaction scratch restore: {dump} {restore}")
+    copies = [e["sql"] for e in journal if e.get("sql", "").startswith("COPY (")]
+    if len(copies) != 3 or not any("seq > 200 AND seq <= 300" in c for c in copies):
+        problems.append(f"the live copy should use bounded ranges up to the pinned head: {copies}")
     restore_options = (restore[0].get("pgoptions") or "") if restore else ""
     if not all(f"-c {s}=" in restore_options for s in ("maintenance_work_mem", "work_mem", "statement_timeout")):
         problems.append(f"the restore's own backend should run under maintenance_work_mem, work_mem and statement_timeout: {restore_options!r}")

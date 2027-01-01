@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SCRIPT = ROOT / "deploy" / "aws" / "pilot-ops.sh"
 BACKUP = ROOT / "deploy" / "aws" / "rollout" / "host" / "backup.sh"
+ROLLOUT_JOURNAL = BACKUP.parents[1] / "journal.sh"
 sys.path.insert(0, str(HERE))
 import journal_dump as jd
 
@@ -225,11 +226,14 @@ class Box:
         Health.answers, Health.seen = list(flags.get("answers", ())), []
 
     def run(self, *args, delay=0, lock=None, timeout=120):
-        backup = BACKUP.read_text()
-        copy = re.search(r'-c "(COPY \(SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > \$from ORDER BY seq\) TO STDOUT)"', backup).group(1)
+        copy = re.search(r'"(COPY \(SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > \$2 AND seq <= \$3 ORDER BY seq\) TO STDOUT;)"',
+                         ROLLOUT_JOURNAL.read_text())
+        if copy is None:
+            raise AssertionError("the host backup does not export the bounded journal COPY")
+        dump_copy = copy[1].replace("$2 AND seq <= $3", "0")
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_SSH_LOG": str(self.state / "ssh.log"), "FAKE_STATE": str(self.state),
                "FAKE_BIN": str(self.bin), "FAKE_HOST_ROOT": str(self.host), "FAKE_CONTAINER": CONTAINER, "FAKE_ROWS": str(self.rows),
-               "FAKE_ROW_DELAY": str(delay), "FAKE_COPY_SQL": copy.replace("$from", "0") + ";", "FBX_PILOT_CONFIG": str(self.config),
+               "FAKE_ROW_DELAY": str(delay), "FAKE_COPY_SQL": dump_copy, "FBX_PILOT_CONFIG": str(self.config),
                "FBX_PILOT_ORIGIN": f"http://127.0.0.1:{self.port}", "FBX_RELEASE_LOCK": str(lock or self.tmp / "no-release.lock")}
         env.pop("FBX_PROJECT", None)
         t0 = time.monotonic()
@@ -326,7 +330,8 @@ def the_dump_arrives_whole(box):
     need(list(box.host.iterdir()) == [], "nothing is written in the host's working or temporary directory")
     ssh = box.read("ssh.log")
     need(ssh.count("sudo -n bash -s -- journal-dump-db") == 3 and ssh.count("sudo -n bash -s -- journal-dump-rows 67108864") == 1
-         and "StrictHostKeyChecking=yes" in ssh and "BatchMode=yes" in ssh, f"four ssh calls with the pinned host key: {ssh}")
+         and ssh.count("sudo -n bash -s -- journal-dump-lock") == 1
+         and "StrictHostKeyChecking=yes" in ssh and "BatchMode=yes" in ssh, f"five ssh calls with the pinned host key: {ssh}")
     need(Health.seen and all(p == "/v1/live" for p in Health.seen), f"the health route is /v1/live: {Health.seen}")
     need("pg_cancel_backend" in box.read("cancel.log") and "application_name = 'fbx-journal-dump-" in box.read("cancel.log"),
          "at the end the host side cancels any session of the copy that is left")
@@ -393,9 +398,10 @@ def the_host_side_writes_nothing():
          and text.index("journal-dump-rows)") < text.index("here_on_host \"$@\" </dev/null"),
          "the host runs the dump before here_on_host, which makes a temporary directory")
     backup = BACKUP.read_text()
-    need("COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $from ORDER BY seq) TO STDOUT" in backup
+    need('journal_copy "$copy_from" "$head"' in backup
+         and "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $2 AND seq <= $3 ORDER BY seq) TO STDOUT" in ROLLOUT_JOURNAL.read_text()
          and "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > 0 ORDER BY seq) TO STDOUT;" in text,
-         "the dump's COPY is the host backup's, from row 0")
+         "the dump and the chunked host backup keep the same COPY column order")
 
 
 def the_wiring():
