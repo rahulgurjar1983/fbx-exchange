@@ -1131,7 +1131,9 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
       step waits for the next start.
     This path needs no new trust. The keys are the ones the file's terms name, and the host's
     data directory is as trusted as the host's launch terms. The signatures are checked by the
-    code that checks them on the route.
+    code that checks them on the route. At pilot stage the step file is trusted by host access
+    (owner's decision, 2027-01-01): only the owner and the operator can reach the host; binding
+    the file to a gated value, such as its hash in the setting, is a before-real-money item.
 66. **Records.** In this order:
     - the `format_upgrade` alone in its own transaction, as `Chain::upgrade_with` writes it: a new
       random generation, `from_format` 1, `rule_version` 2, the terms, and `opening`, the users'

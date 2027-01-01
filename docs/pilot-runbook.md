@@ -1823,6 +1823,10 @@ To top the houses up later, run steps 1 to 5 with the same keys, then restart th
 applied`). When the houses run out, `POST /v1/faucet` and `POST /v1/guest` answer 409
 `faucet_empty` and create nothing, and `GET /v1/markets` shows `faucet` false.
 
+Trust: at pilot stage the step file is trusted by host access, since only the owner and the
+operator can reach the host (owner's decision, 2027-01-01); binding the file to a gated value,
+such as its hash in the setting, is a before-real-money item.
+
 Rollback: the step raises no reader floor, so the previous release still starts on the format-2
 head. That stops being true only with the format-3 readers-first release (section 12).
 
