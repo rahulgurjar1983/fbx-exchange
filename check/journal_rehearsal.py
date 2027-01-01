@@ -587,9 +587,13 @@ class Stack:
                              "orders": ur.bare(orders).get("orders", []) if s2 == 200 and isinstance(orders, dict) else [{"status": s2}]}
         with ThreadPoolExecutor(max_workers=8) as pool:
             accounts = dict(pool.map(one, self.accounts))
-        book = steady(fbx_request.call(self.base, "GET", "/v1/book?depth=3")[1])
-        board = None
         deadline = time.monotonic() + 300
+        status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
+        while not (status == 200 and isinstance(book, dict) and book.get("as_of")) and time.monotonic() < deadline:
+            time.sleep(0.25)
+            status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
+        book = steady(book)
+        board = None
         while time.monotonic() < deadline:
             status, board = fbx_request.call(self.base, "GET", "/v1/leaderboard")
             if status == 200:
