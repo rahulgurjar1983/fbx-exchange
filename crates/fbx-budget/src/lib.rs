@@ -298,6 +298,8 @@ pub const API_GUESTS_PER_DAY: i32 = 200;
 pub const GUEST_OPEN_ORDERS: usize = 4;
 /// A guest that has not placed an accepted order in this long is closed.
 pub const GUEST_IDLE: Duration = ms(604_800_000);
+/// A browser guest's cookie ends this long after the guest was created, active or not.
+pub const GUEST_COOKIE_LIFETIME: Duration = ms(2_592_000_000);
 /// How often the exchange looks for idle guests or unfinished closures.
 pub const GUEST_SWEEP_EVERY: Duration = ms(60_000);
 /// The most accounts a guest expiry sweep attempts to close.

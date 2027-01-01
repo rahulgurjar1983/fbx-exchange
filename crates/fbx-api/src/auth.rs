@@ -543,7 +543,11 @@ pub(crate) fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';').map(str::trim))
-        .filter(|part| !part.is_empty() && !part.starts_with("fbx_guest="))
+        .filter(|part| {
+            !part.is_empty()
+                && !part.starts_with("fbx_guest=")
+                && !part.starts_with("__Host-fbx_guest=")
+        })
         .collect();
     if parts.is_empty() {
         return None;
