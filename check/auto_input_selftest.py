@@ -575,6 +575,14 @@ def main():
                    ["format-switch", "removed-setting:FBX_FORMAT3_SWITCH"], exact=True))
         check("a_format_switch_left_false_is_no_stop",
               auto_notes(repo, base, tmp, "switch-false", lambda r: settings(r, format3_switch=False), ()))
+        check("turning_the_format2_step_on_is_a_blocking_format_switch_stop",
+              plan(repo, base, tmp, "step-on", lambda r: settings(r, format2_step=True), ["format-switch"], exact=True))
+        stepped = prepare(repo, base, "step-was-on", lambda r: settings(r, format2_step=True))
+        check("turning_the_format2_step_off_again_is_a_blocking_format_switch_stop",
+              plan(repo, stepped, tmp, "step-off", lambda r: settings(r, format2_step=False),
+                   ["format-switch", "removed-setting:FBX_FORMAT2_STEP"], exact=True))
+        check("a_format2_step_left_false_is_no_stop",
+              auto_notes(repo, base, tmp, "step-false", lambda r: settings(r, format2_step=False), ()))
         check("an_unknown_stop_name_blocks", module_reviewed_problems(ROOT)
               + plan(repo, base, tmp, "unknown-extra", lambda r: (stack_unit(r), settings(r, account_open_max=30)),
                      ["pilot-settings:account_open_max"], exact=True))

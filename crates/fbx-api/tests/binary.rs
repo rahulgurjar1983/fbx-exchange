@@ -6549,6 +6549,170 @@ async fn a_start_with_the_format3_switch_off_prints_no_switch_line() {
     }
 }
 
+#[tokio::test]
+async fn a_format2_step_setting_other_than_true_or_false_stops_the_start() {
+    for (value, said) in [
+        ("yes", "true or false"),
+        ("1", "true or false"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_FORMAT2_STEP", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_FORMAT2_STEP") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_binary_says_why_a_format2_step_without_its_file_was_refused_and_serves_on_format_1() {
+    let mut x = exchange_with(SYNCED, &[("FBX_FORMAT2_STEP", "true")]).await;
+    x.serving().await;
+    let head = x.records().await.pop().expect("a head");
+    let report = x.killed().await;
+    assert!(
+        report.contains("format-2 step refused: step-file: no file at ")
+            && report.contains("format2-step.json; starting on record format 1"),
+        "{report}"
+    );
+    assert_eq!(head.format, fbx_journal::RecordFormat::One);
+}
+
+#[tokio::test]
+async fn a_start_with_the_format2_step_off_prints_no_step_line() {
+    for value in [None, Some("false")] {
+        let overrides: Vec<(&str, &str)> = value
+            .map(|v| vec![("FBX_FORMAT2_STEP", v)])
+            .unwrap_or_default();
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let report = x.killed().await;
+        assert!(!report.contains("format-2 step"), "{value:?}: {report}");
+    }
+}
+
+fn step_seed(asset: fbx_journal::Asset, amount: i128, nonce: u128) -> Value {
+    use ed25519_dalek::Signer;
+    let evidence = "format-2 step: the faucet's float".to_owned();
+    let unsigned = fbx_journal::CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason: fbx_journal::AdjustReason::Seed,
+        nonce,
+        evidence: evidence.clone(),
+        operators: [fbx_journal::OperatorSignature {
+            operator: fbx_journal::OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        }; 2],
+    };
+    let message = unsigned.signed_message().expect("a house_adjusted");
+    let mut operators =
+        [vector_operator(0), vector_operator(1)].map(|key| fbx_journal::OperatorSignature {
+            operator: fbx_journal::OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+            signature: key.sign(&message).to_bytes(),
+        });
+    operators.sort_by_key(|s| s.operator);
+    fbx_journal::CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason: fbx_journal::AdjustReason::Seed,
+        nonce,
+        evidence,
+        operators,
+    }
+    .body_value()
+    .expect("a body")
+}
+
+fn step_file(dir: &Path, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut operators: Vec<String> = [vector_operator(0), vector_operator(1)]
+        .iter()
+        .map(|key| fbx_journal::OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string())
+        .collect();
+    operators.sort();
+    let file = json!({
+        "funding": [
+            step_seed(fbx_journal::Asset::Btc, 210_000_000_000, 0x0f2a),
+            step_seed(fbx_journal::Asset::Usdt, 210_000_000_000_000, 0x0f2b),
+        ],
+        "terms": {
+            "faucet_assets": ["BTC", "USDT"],
+            "limits": {
+                "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+                "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+                "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+                "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null}
+            },
+            "markets": {"BTC-USDT": {"max_lots": 10_000_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "100000000000000", "min_price": 1}},
+            "operators": operators,
+            "rails": []
+        }
+    });
+    let path = write(dir, "format2-step.json", &file.to_string());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("the mode");
+    path
+}
+
+#[tokio::test]
+async fn the_binary_steps_a_format_1_journal_to_format_2_from_a_signed_file_in_its_data_directory()
+{
+    let data = tempfile::tempdir().expect("a data directory");
+    step_file(data.path(), 0o600);
+    let dir = data.path().display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[("FBX_FORMAT2_STEP", "true"), ("FBX_DATA_DIR", dir.as_str())],
+    )
+    .await;
+    x.serving().await;
+    let records = x.records().await;
+    let report = x.killed().await;
+    assert!(
+        report.contains(
+            "format-2 step: record format 2 started, 2 house funding records applied, snapshot written"
+        ),
+        "{report}"
+    );
+    assert!(
+        matches!(records[0].body, Body::Launch { custody: None, .. }),
+        "launched at format 1"
+    );
+    let upgrade = records
+        .iter()
+        .position(|r| matches!(r.body, Body::FormatUpgrade { .. }))
+        .expect("the upgrade");
+    assert_eq!(records[upgrade].format, fbx_journal::RecordFormat::Two);
+    assert!(
+        records[upgrade..]
+            .iter()
+            .any(|r| matches!(r.body, Body::Snapshot { .. })),
+        "the step's snapshot"
+    );
+}
+
+#[tokio::test]
+async fn a_step_file_others_may_read_is_refused_and_the_start_serves_on_format_1() {
+    let data = tempfile::tempdir().expect("a data directory");
+    step_file(data.path(), 0o644);
+    let dir = data.path().display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[("FBX_FORMAT2_STEP", "true"), ("FBX_DATA_DIR", dir.as_str())],
+    )
+    .await;
+    x.serving().await;
+    let head = x.records().await.pop().expect("a head");
+    let report = x.killed().await;
+    assert!(
+        report.contains("format-2 step refused: step-file: ")
+            && report.contains("group or other access is refused"),
+        "{report}"
+    );
+    assert_eq!(head.format, fbx_journal::RecordFormat::One);
+}
+
 /// A journal launched a few seconds ago, two seals and their outcomes, each put to `bucket`, and
 /// a snapshot of the head written at the old key, as the release before plan 1zz S1 writes it.
 async fn journal_with_a_snapshot(journal_url: &str, bucket: &str) -> fbx_journal::Position {

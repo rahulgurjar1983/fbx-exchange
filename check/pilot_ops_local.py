@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -5,11 +6,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ed25519_rfc8032
 import fbx_request
 import kratos_flows as k
 import page_e2e
@@ -21,7 +24,7 @@ SCRIPT = AWS / "pilot-ops.sh"
 HOST = "203.0.113.10"
 MID = 10_000_000
 BOOK_MAX = 190
-WANT = ["O.1", "O.2", "O.3", "O.4", "O.5", "O.6", "O.6a"]
+WANT = ["O.1", "O.2", "O.3", "O.4", "O.5", "O.6", "O.6a", "O.7"]
 SSH = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_SSH_LOG"
 while [ "$#" -gt 0 ] && [ "$1" != sudo ]; do shift; done
@@ -331,6 +334,58 @@ def leaderboard_commands(op, stack, operator, other):
     print("PASS: operator, clear-link and restore-link update the identity store", flush=True)
 
 
+STEP_SECRETS = ["14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8", "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d"]
+
+
+def signed_step_file(tmp):
+    directory = tmp / "format2"
+    keys = [ed25519_rfc8032.secret_to_public(bytes.fromhex(s)).hex() for s in STEP_SECRETS]
+    tool = [sys.executable, "-I", str(ROOT / "check" / "format2_step.py")]
+    made = subprocess.run([*tool, "prepare", *keys, str(directory)], capture_output=True, text=True, check=False)
+    if made.returncode != 0:
+        k.fail(f"format2_step.py prepare exited {made.returncode}: {made.stderr[-300:]}")
+    for asset in ("BTC", "USDT"):
+        data = (directory / f"sign-{asset}.bin").read_bytes()
+        for n, secret in enumerate(STEP_SECRETS, 1):
+            (directory / f"{asset}.{n}.sig").write_bytes(ed25519_rfc8032.sign(bytes.fromhex(secret), data))
+    made = subprocess.run([*tool, "assemble", str(directory)], capture_output=True, text=True, check=False)
+    if made.returncode != 0:
+        k.fail(f"format2_step.py assemble exited {made.returncode}: {made.stderr[-300:]}")
+    return directory / "format2-step.json"
+
+
+def format2_file(op, stack, tmp):
+    problems = []
+    good = signed_step_file(tmp)
+    bad = tmp / "format2-bad.json"
+    doc = json.loads(good.read_text())
+    doc["funding"][0]["amount"] = str(int(doc["funding"][0]["amount"]) + 1)
+    bad.write_text(json.dumps(doc))
+    reached = op.log.read_text()
+    r = op.run("format2-file", str(bad))
+    if r.returncode == 0 or "does not verify" not in r.stderr:
+        problems.append(f"a file whose signature does not verify exited {r.returncode}: {r.stderr[-300:]}")
+    if op.log.read_text() != reached:
+        problems.append("a file that does not verify reached the host")
+    r = op.run("format2-file", str(good))
+    if r.returncode != 0 or "placed" not in r.stdout:
+        problems.append(f"a verified file exited {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
+    container = stack.compose("ps", "-q", "exchange").stdout.strip()
+    user = subprocess.run(["docker", "inspect", "-f", "{{.Config.User}}", container], capture_output=True, text=True, check=False).stdout.strip()
+    got = subprocess.run(["docker", "cp", f"{container}:/var/lib/fbx/format2-step.json", "-"], capture_output=True, check=False)
+    if got.returncode != 0:
+        problems.append(f"the exchange's data directory holds no format2-step.json: {got.stderr[-300:]!r}")
+    else:
+        with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tar:
+            member = tar.getmembers()[0]
+            body = tar.extractfile(member).read()
+        if body != good.read_bytes():
+            problems.append("the placed file is not the verified file")
+        if member.mode & 0o777 != 0o600 or f"{member.uid}:{member.gid}" != user:
+            problems.append(f"the placed file is mode {member.mode & 0o777:o} of {member.uid}:{member.gid}, not 600 of the exchange's user {user}")
+    pil.check("O.7", "format2_file_verifies_the_signed_file_before_the_host_and_puts_it_owner_only_in_the_exchanges_data_directory", problems)
+
+
 def run(stack, tmp, keys):
     op = Operator(stack, tmp)
     refusals(op, tmp)
@@ -361,6 +416,7 @@ def run(stack, tmp, keys):
     leaderboard_commands(op, stack, mallory, bob)
     health(op)
     health_format(op)
+    format2_file(op, stack, tmp)
     told = "\n".join(op.said)
     shown = [line for line in told.splitlines() if re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]", line)]
     if shown or any(user["address"].split("@")[0] in told for user in (mallory, bob)):

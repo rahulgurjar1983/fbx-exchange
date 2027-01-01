@@ -394,6 +394,7 @@ jobs:
           parallel --will-cite --keep-order --jobs 4 ::: \
             'python3 -I check/auto_deploy_selftest.py' \
             'python3 -I check/auto_input_selftest.py' \
+            'python3 -I check/format2_step_selftest.py' \
             'python3 check/ci_jobs_selftest.py' \
             'python3 -I check/ci_release_evidence_selftest.py' \
             'check/ci_changes_selftest.sh' \
