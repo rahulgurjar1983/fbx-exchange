@@ -1588,9 +1588,21 @@ HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/do
                 ("/market/", "Market", True)]
 
 
-HEADER_LINKS = """nav => [...nav.querySelectorAll("a")].filter((a) => !a.hidden && a.getClientRects().length).map((a) => ({
+HEADER_LINKS = """nav => [...nav.querySelectorAll("a")].filter((a) => a.getClientRects().length && getComputedStyle(a).visibility !== "hidden").map((a) => ({
     text: a.textContent.trim(), href: a.getAttribute("href").split("?v=")[0],
     current: a.getAttribute("aria-current") === "page", height: a.getBoundingClientRect().height}))"""
+
+
+HEADER_BOXES = """inline => {
+    const nav = document.querySelector(inline ? 'nav[aria-label="Site"]' : 'nav[aria-label="Site menu"]');
+    const boxes = {};
+    for (const a of nav.querySelectorAll("a")) {
+      const box = a.getBoundingClientRect();
+      boxes[a.getAttribute("href")] = [box.x, box.y, box.width, box.height];
+    }
+    for (const href of ["/agents/", "/challenge/"]) delete boxes[href];
+    return boxes;
+  }"""
 
 
 def header_links(page, nav, settled=True):
@@ -1600,24 +1612,36 @@ def header_links(page, nav, settled=True):
 
 
 def header_links_are_read_in_one_moment(run):
-    ctx, page = run.context(viewport=DESKTOP)
-    held = []
-    page.route("**/v1/markets", lambda route: held.append(route))
-    page.goto("/challenge/", wait_until="domcontentloaded")
-    nav = page.get_by_role("navigation", name="Site", exact=True)
-    expect(nav).to_be_visible()
-    early = [text for text, _, _, _ in header_links(page, nav, settled=False)]
-    if "Challenge" in early or "Agent league" in early or len(early) != 6:
-        b.fail(f"shared header: before the market answers the links are {early}, wanted the six that are always shown")
-    expect(page.locator("body")).to_be_visible()
-    for route in held:
-        route.continue_()
-    rows = header_links(page, nav)
-    seen = [(text, href) for text, href, _, _ in rows]
-    if seen != SITE_PRIMARY:
-        b.fail(f"shared header: after the market answers the links are {seen}, wanted {SITE_PRIMARY}")
-    run.close(ctx)
-    b.passed("shared header: the links are read in one moment after the Challenge link appears, so a late market answer cannot split the list")
+    for size in (PHONE, DESKTOP):
+        ctx, page = run.context(viewport=size)
+        held = []
+        page.route("**/v1/markets", lambda route: held.append(route))
+        page.goto("/challenge/", wait_until="domcontentloaded")
+        inline = size == DESKTOP
+        if inline:
+            nav = page.get_by_role("navigation", name="Site", exact=True)
+        else:
+            page.locator("details.sitemenu summary").click()
+            nav = page.get_by_role("navigation", name="Site menu", exact=True)
+        expect(nav).to_be_visible()
+        early = header_links(page, nav, settled=False)
+        names = [text for text, _, _, _ in early]
+        if "Challenge" in names or "Agent league" in names or len(names) != (6 if inline else 11):
+            b.fail(f"shared header: at {size['width']} px before the market answers the links are {names}")
+        before = page.evaluate(HEADER_BOXES, inline)
+        for route in held:
+            route.continue_()
+        rows = header_links(page, nav)
+        seen = [(text, href) for text, href, _, _ in rows]
+        wanted = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
+        if seen != wanted:
+            b.fail(f"shared header: at {size['width']} px after the market answers the links are {seen}, wanted {wanted}")
+        after = page.evaluate(HEADER_BOXES, inline)
+        moved = {href: (before[href], after[href]) for href in before if before[href] != after[href]}
+        if moved:
+            b.fail(f"shared header: at {size['width']} px links moved when the market answered: {moved}")
+        run.close(ctx)
+    b.passed("shared header: the links are read in one moment and nothing in the header moves when a late market answer shows Agent league and Challenge, at 390 and 1280 px")
 
 
 def shared_header_matches(run):
