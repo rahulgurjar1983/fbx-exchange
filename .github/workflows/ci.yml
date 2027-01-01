@@ -295,6 +295,7 @@ jobs:
         run: |
           node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
           python3 -I check/pilot_ops_report_selftest.py
+          python3 -I check/pilot_journal_dump_selftest.py
           python3 -I check/pilot_house_account_selftest.py
           python3 -I check/page_error_report_selftest.py
           python3 -I check/pilot_visitors_selftest.py

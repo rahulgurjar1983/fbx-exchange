@@ -1,6 +1,7 @@
 import argparse
 import datetime
 import decimal
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -24,9 +25,11 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "page_e2e"))
 import fbx_request
 import format2_step
+import journal_dump as jd
 import upgrade_rehearsal as ur
 
-USAGE = ("journal_rehearsal.py run --backup <archive or directory> [--backup ...] --release <commit> --previous <commit> --work <empty directory>"
+USAGE = ("journal_rehearsal.py run (--backup <archive or directory> [--backup ...] | --dump <name>.copy.gz [--dump-manifest <file>])"
+         " --release <commit> --previous <commit> --work <empty directory>"
          " [--funding-file <signed format2-step.json>] [--reader-release <commit>] [--format3]"
          " | selftest --release <commit> --previous <commit> --work <empty directory>")
 PILOT_SIZES = {"t3.small": (2, 2048), "t3.medium": (2, 4096), "t3a.small": (2, 2048), "t3a.medium": (2, 4096)}
@@ -54,7 +57,9 @@ LINES = {
     "switched": "format switch: record format 3 started, settlement house opened, snapshot written",
 }
 OUTCOME_BLOCK = ("CREATE FUNCTION public.rehearsal_hold_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-                 "IF (NEW.line::jsonb)->>'kind' = 'outcome' THEN RAISE EXCEPTION 'rehearsal: the outcome waits'; END IF; RETURN NEW; END $$; "
+                 "IF (NEW.line::jsonb)->>'kind' = 'outcome' AND EXISTS (SELECT 1 FROM public.journal j WHERE j.seq > {after} "
+                 "AND j.seq < ((NEW.line::jsonb)->'body'->>'batch_seq')::bigint AND j.kind = 'order_accepted' "
+                 "AND (j.line::jsonb)->'body'->>'client_id' = '{client_id}') THEN RAISE EXCEPTION 'rehearsal: the outcome waits'; END IF; RETURN NEW; END $$; "
                  "CREATE TRIGGER rehearsal_hold_outcome BEFORE INSERT ON public.journal FOR EACH ROW EXECUTE FUNCTION public.rehearsal_hold_outcome()")
 OUTCOME_UNBLOCK = "DROP TRIGGER rehearsal_hold_outcome ON public.journal; DROP FUNCTION public.rehearsal_hold_outcome()"
 
@@ -582,9 +587,13 @@ class Stack:
                              "orders": ur.bare(orders).get("orders", []) if s2 == 200 and isinstance(orders, dict) else [{"status": s2}]}
         with ThreadPoolExecutor(max_workers=8) as pool:
             accounts = dict(pool.map(one, self.accounts))
-        book = steady(fbx_request.call(self.base, "GET", "/v1/book?depth=3")[1])
-        board = None
         deadline = time.monotonic() + 300
+        status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
+        while not (status == 200 and isinstance(book, dict) and book.get("as_of")) and time.monotonic() < deadline:
+            time.sleep(0.25)
+            status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
+        book = steady(book)
+        board = None
         while time.monotonic() < deadline:
             status, board = fbx_request.call(self.base, "GET", "/v1/leaderboard")
             if status == 200:
@@ -626,14 +635,16 @@ class Stack:
         return fbx_request.signed(self.base, str(self.trader[1]), "POST", "/v1/orders", body)
 
     def pending_seal(self, client_id):
-        self.psql("journal", OUTCOME_BLOCK)
+        before = self.head()[0]
+        self.psql("journal", OUTCOME_BLOCK.format(after=int(before), client_id=int(client_id)))
         try:
-            before = self.head()[0]
             status, answer = self.ioc(client_id)
             if status != 200:
                 raise Refused(f"the pending-seal order answered {status} {answer}")
+            accepted = (f"(SELECT min(seq) FROM journal WHERE seq > {int(before)} AND kind = 'order_accepted' "
+                        f"AND (line::jsonb)->'body'->>'client_id' = '{int(client_id)}')")
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and self.psql("journal", f"SELECT count(*) FROM journal WHERE seq > {before} AND kind = 'seal'") == "0":
+            while time.monotonic() < deadline and self.psql("journal", f"SELECT count(*) FROM journal WHERE kind = 'seal' AND seq > {accepted}") == "0":
                 time.sleep(0.25)
             self.compose("stop", "exchange", "front", timeout=900)
         finally:
@@ -737,6 +748,27 @@ def unpack(args, work):
         if not (newest / dump).is_file():
             raise Refused(f"{newest} holds no {dump}")
     return manifests, copies, head, newest
+
+
+def unpack_dump(args, work):
+    try:
+        manifest, manifest_path = jd.verify(args.dump, args.dump_manifest)
+        say(f"checksums verified: {args.dump} and its {len(jd.DUMPS)} database dumps against {manifest_path}")
+        d = work / "dump"
+        d.mkdir()
+        copy = d / jd.COPY_AS
+        facts = jd.expand(args.dump, manifest, copy)
+    except jd.Refused as e:
+        raise Refused(str(e)) from e
+    for name in jd.DUMPS:
+        shutil.copyfile(manifest_path.with_name(manifest["files"][name]["name"]), d / name)
+    copies = [copy_facts(copy)]
+    problems, head = backup_chain(copies)
+    if problems:
+        raise Refused("the dump does not hold the journal from row 1: " + "; ".join(problems))
+    say(f"the dump holds rows 1 to {head}, its chain verified row by row; head hash {facts['head_hash']}")
+    return [{"dump": Path(args.dump).name, "sha256": manifest["copy"]["sha256"], "bytes": manifest["copy"]["bytes"], "rows": manifest["rows"],
+             "head_hash": manifest["head_hash"], "snapshot_at": manifest["snapshot_at"], "isolation": manifest["isolation"]}], copies, head, d
 
 
 def restore(stack, copies, head, newest, images, shared):
@@ -1061,7 +1093,7 @@ def finish(result, work):
     return 0 if result["verdict"] == "PASS" else 1
 
 
-def run(args, built=None):
+def run(args, built=None, stages=True, keep_images=False):
     work = work_dir(args.work)
     release, previous = commit(args.release, "--release"), commit(args.previous, "--previous")
     reader = commit(args.reader_release, "--reader-release") if args.reader_release else None
@@ -1077,8 +1109,8 @@ def run(args, built=None):
     else:
         doc = rehearsal_step_file(work)
         result["funding"] = {"mode": "rehearsal keys generated in the work directory", "operators": doc["terms"]["operators"]}
-    manifests, copies, head, newest = unpack(args, work)
-    result["backups"] = manifests
+    manifests, copies, head, newest = unpack_dump(args, work) if args.dump else unpack(args, work)
+    result["dump" if args.dump else "backups"] = manifests
     ur.tools()
     trees, images, shared = built or build_images(work, release, previous, reader)
     if reader and not reader_release_present(trees["reader"]):
@@ -1090,8 +1122,9 @@ def run(args, built=None):
     result["project"], result["guarded_services"] = stack.project, stack.guarded
     try:
         result["rows_restored"], result["restore_s"] = restore(stack, copies, head, newest, images, shared)
-        Run(stack, result).go(doc, images, trees, args)
-    except (Refused, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+        if stages:
+            Run(stack, result).go(doc, images, trees, args)
+    except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:
         result["error"] = str(e)[-2000:]
         say(f"FAIL: {result['error']}")
     finally:
@@ -1099,14 +1132,87 @@ def run(args, built=None):
         (work / "stack.log").write_text(logs.stdout[-20_000_000:])
         if not stack.teardown():
             result["error"] = (result.get("error") or "") + " teardown left containers or volumes"
-        for ref in [r for group in images.values() for r in group.values()] + list(shared.values()):
+        for ref in [] if keep_images else [r for group in images.values() for r in group.values()] + list(shared.values()):
             ur.docker("rmi", ref)
     return finish(result, work)
 
 
 def check_args(args):
+    if args.dump_manifest and not args.dump:
+        raise Refused("--dump-manifest goes with --dump")
     if args.format3 and not args.reader_release:
         raise Refused("--format3 needs a --reader-release whose tree creates schema_floor in a migration V28 or later; none was given")
+
+
+DUMP_SSH = """#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != sudo ]; do shift; done
+[ "$1 $2" = "sudo -n" ] || { echo "the command is not run through sudo -n" >&2; exit 97; }
+shift 2
+exec "$@"
+"""
+
+
+def dump_fixture(stack, made):
+    tools, config, out_dir = made / "dump-bin", made / "dump-config", made / "dump"
+    for d in (tools, config, out_dir):
+        d.mkdir(mode=0o700)
+    (tools / "ssh").write_text(DUMP_SSH)
+    (tools / "ssh").chmod(0o755)
+    (config / "pilot-exchange-known_hosts").write_text("192.0.2.1 ssh-ed25519 AAAA\n")
+    out = out_dir / "fbx-selftest.copy.gz"
+    env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "FBX_PILOT_CONFIG": str(config), "FBX_PILOT_ORIGIN": stack.base,
+           "FBX_PROJECT": stack.project, "FBX_RELEASE_LOCK": str(made / "no-release.lock")}
+    r = subprocess.run(["bash", str(ROOT / "deploy" / "aws" / "pilot-ops.sh"), "journal-dump", "--out", str(out), "--rate", "64M", "--apply"],
+                       env=env, capture_output=True, text=True, timeout=1800, check=False, stdin=subprocess.DEVNULL)
+    print(r.stderr[-3000:], r.stdout[-1000:], flush=True)
+    if r.returncode != 0:
+        raise Refused(f"pilot-ops.sh journal-dump on the fixture's live Postgres exited {r.returncode}")
+    return out
+
+
+def planted_dump(dump, into, edit_rows=None, edit_manifest=None):
+    into.mkdir()
+    manifest = json.loads(dump.with_name(dump.name[:-len(".copy.gz")] + ".manifest.json").read_text())
+    for name in jd.DUMPS:
+        shutil.copy(dump.with_name(manifest["files"][name]["name"]), into)
+    rows = gzip.decompress(dump.read_bytes())
+    if edit_rows:
+        rows = edit_rows(rows)
+    gzip_rows = gzip.compress(rows, mtime=0)
+    (into / dump.name).write_bytes(gzip_rows)
+    manifest["copy"].update(bytes=len(gzip_rows), sha256=hashlib.sha256(gzip_rows).hexdigest(), copy_bytes=len(rows), copy_sha256=hashlib.sha256(rows).hexdigest())
+    if edit_manifest:
+        edit_manifest(manifest)
+    (into / (dump.name[:-len(".copy.gz")] + ".manifest.json")).write_text(json.dumps(manifest) + "\n")
+    return into / dump.name
+
+
+def broken_row(rows):
+    lines = rows.splitlines(keepends=True)
+    at = len(lines) // 2
+    parts = lines[at].split(b"\t")
+    parts[3] = b"\\\\x" + b"f" * 64
+    lines[at] = b"\t".join(parts)
+    return b"".join(lines)
+
+
+def dump_refusals(work, dump):
+    tampered = planted_dump(dump, work / "dump-tampered", edit_manifest=lambda m: m["copy"].update(sha256="0" * 64))
+    try:
+        jd.verify(tampered)
+        raise Refused("a dump whose manifest holds another SHA-256 was accepted")
+    except jd.Refused as e:
+        if "checksum differs" not in str(e):
+            raise
+    broken = planted_dump(dump, work / "dump-broken", edit_rows=broken_row)
+    manifest, _ = jd.verify(broken)
+    try:
+        jd.expand(broken, manifest, work / "dump-broken" / "expanded.copy")
+        raise Refused("a dump with a broken chain and a matching manifest was accepted")
+    except jd.Refused as e:
+        if "the chain breaks at row" not in str(e):
+            raise
+    say("the fixture's dump with a wrong checksum and with a broken chain were refused")
 
 
 def make_backup(work, previous, shared):
@@ -1128,6 +1234,7 @@ def make_backup(work, previous, shared):
         rehearsal.stack.mailpit = f"http://127.0.0.1:{stack.env['FBX_MAIL_PORT']}"
         rehearsal.populate()
         time.sleep(5)
+        dump = dump_fixture(stack, made)
         stack.compose("stop", "exchange", "front", timeout=900)
         name = "fbx-selftest"
         d = made / "host" / name
@@ -1154,7 +1261,7 @@ def make_backup(work, previous, shared):
         manifest = {"name": name, "compression": "gzip", "bytes": archive.stat().st_size, "sha256": sha256_file(archive), "files": 4, "uploaded_at": "selftest", "rollout": "selftest"}
         archive.with_name(f"{name}.manifest.json").write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
         say(f"the fixture journal has {rows} rows, backed up as the host does, archived as archive.sh does")
-        return archive, rows
+        return archive, rows, dump
     finally:
         stack.teardown()
 
@@ -1166,7 +1273,16 @@ def selftest(args):
     t0 = time.monotonic()
     built = build_images(work, release, previous, None)
     shared = built[2]
-    archive, rows = make_backup(work, previous, shared)
+    archive, rows, dump = make_backup(work, previous, shared)
+    dump_refusals(work, dump)
+    dumped = json.loads(dump.with_name(dump.name[:-len(".copy.gz")] + ".manifest.json").read_text())
+    nd = argparse.Namespace(backup=None, dump=str(dump), dump_manifest=None, release=release, previous=previous, work=str(work / "run-dump"),
+                            funding_file=None, reader_release=None, format3=False)
+    rc = run(nd, built, stages=False, keep_images=True)
+    from_dump = json.loads((work / "run-dump" / "result.json").read_text())
+    if rc != 0 or from_dump.get("error") or from_dump.get("rows_restored") != dumped["rows"] or dumped["rows"] < 2000:
+        sys.exit(f"FAIL: the restore from the fixture's dump: rc {rc}, error {from_dump.get('error')}, rows {from_dump.get('rows_restored')} of {dumped['rows']}")
+    say(f"the fixture's dump of {dumped['rows']} rows, taken by pilot-ops.sh journal-dump while the exchange ran, restored with its chain verified")
     bad = work / "tampered"
     bad.mkdir()
     shutil.copy(archive, bad / archive.name)
@@ -1178,8 +1294,8 @@ def selftest(args):
     except Refused as e:
         if "checksum differs" not in str(e):
             raise
-    ns = argparse.Namespace(backup=[str(archive.parent)], release=release, previous=previous, work=str(work / "run"), funding_file=None,
-                            reader_release=None, format3=False)
+    ns = argparse.Namespace(backup=[str(archive.parent)], dump=None, dump_manifest=None, release=release, previous=previous, work=str(work / "run"),
+                            funding_file=None, reader_release=None, format3=False)
     rc = run(ns, built)
     result = json.loads((work / "run" / "result.json").read_text())
     must_pass = ("a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
@@ -1197,7 +1313,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(usage=USAGE)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("run")
-    p.add_argument("--backup", action="append", required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--backup", action="append")
+    source.add_argument("--dump")
+    p.add_argument("--dump-manifest")
     p.add_argument("--release", required=True)
     p.add_argument("--previous", required=True)
     p.add_argument("--work", required=True)

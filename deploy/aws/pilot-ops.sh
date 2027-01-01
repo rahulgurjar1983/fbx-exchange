@@ -3,8 +3,13 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 ops_source="${BASH_SOURCE[0]:-}"
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours] | format2-file <file>   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours] | format2-file <file> | journal-dump --out <name>.copy.gz [--rate <bytes a second>] [--apply]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 house_usage="usage: pilot-ops.sh house-account <name> --out <path> [--resume] [--key --key-out <path> [--replace-key]] [--apply] | <name> --key --credentials <path> --key-out <path> [--replace-key] [--apply] | <name> --unmark [--apply] | --list"
+dump_usage="usage: pilot-ops.sh journal-dump --out <name>.copy.gz [--rate <bytes a second, with K or M>] [--apply]   (a dry run without --apply; the rate is 4M, 4 MiB a second, unless given)"
+dump_rate=4M
+dump_lock_timeout=2s
+dump_origin="${FBX_PILOT_ORIGIN:-https://pilot.fbatchex.com}"
+release_lock="${FBX_RELEASE_LOCK:-/opt/fbx/release.lock}"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -41,6 +46,7 @@ to_host() {
   if [ "$rc" = 255 ]; then
     case "$1" in
       house-*) echo "FAIL: the connection to the pilot host failed or was lost during house-account" >&2 ;;
+      journal-dump-*) echo "FAIL: the connection to the pilot host ended during the journal dump; nothing was written on the host; run it again" >&2 ;;
       *) echo "FAIL: the connection to the pilot host failed or was lost; every command here is safe to run again" >&2 ;;
     esac
   fi
@@ -1286,6 +1292,128 @@ format2_file() {
   echo "placed /var/lib/fbx/format2-step.json in the exchange's data directory, mode 600, owner $user; the next start with format2_step on reads it"
 }
 
+journal_dump() {
+  local out="" rate="$dump_rate" apply=no tool bytes base db name f health
+  local -a parts
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --out) [ -z "$out" ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$dump_usage"; out="$2"; shift ;;
+      --rate) [ "$#" -ge 2 ] || fail "$dump_usage"; rate="$2"; shift ;;
+      --apply) [ "$apply" = no ] || fail "$dump_usage"; apply=yes ;;
+      *) fail "$dump_usage" ;;
+    esac
+    shift
+  done
+  [[ "$out" == ?*.copy.gz ]] || fail "$dump_usage"
+  command -v python3 >/dev/null || fail "python3 is required"
+  tool="$(dirname "$ops_source")/../../check/journal_dump.py"
+  bytes="$(python3 -I "$tool" rate "$rate")" || fail "$dump_usage"
+  [ -d "$(dirname -- "$out")" ] || fail "the directory of $out does not exist"
+  base="${out%.copy.gz}"
+  parts=("$out.part" "$base.facts.part" "$base.manifest.json.part")
+  for f in "$out" "$base.manifest.json" "$base.identity.dump" "$base.kratos.dump" "$base.journal-except-journal-rows.dump"; do
+    [ ! -e "$f" ] && [ ! -e "$f.part" ] || fail "$f or $f.part exists already; the dump never overwrites a file"
+    [ "$f" = "$out" ] || [ "$f" = "$base.manifest.json" ] || parts+=("$f.part")
+  done
+  [ ! -e "$base.facts.part" ] || fail "$base.facts.part exists already; the dump never overwrites a file"
+  health="$dump_origin/v1/live"
+  if [ "$apply" = no ]; then
+    echo "dry run: nothing is sent to the host and no file is written"
+    echo "dry run: refuse while a release holds $release_lock; ask $health first, then every 15 s, and stop at once if it does not answer 200"
+    echo "dry run: stream pg_dump -Fc of identity, kratos and journal (without the journal's rows) to $base.<db>.dump, each with --lock-wait-timeout=$dump_lock_timeout"
+    echo "dry run: stream COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > 0 ORDER BY seq) TO STDOUT to $out, gzip here, not on the host"
+    echo "dry run: the copy runs in ONE transaction, ISOLATION LEVEL REPEATABLE READ, READ ONLY, lock_timeout $dump_lock_timeout, temp_file_limit 0 (no sort, no temp file), no DDL; statement_timeout 600 s plus twice the table at the rate"
+    echo "dry run: the host's psql, pg_dump and the copy's database process run under nice 19 and ionice idle; a lock request that waits behind the copy cancels the copy within a second"
+    echo "dry run: read at most $bytes bytes a second ($rate); verify the hash chain while it arrives; then write $base.manifest.json (rows, first and last row, head hash, bytes and SHA-256 of every file)"
+    echo "run it with --apply"
+    return
+  fi
+  trap 'rm -f -- "${parts[@]}"' EXIT
+  python3 -I "$tool" health --url "$health" || exit 1
+  for db in identity kratos journal; do
+    name="$db.dump"
+    [ "$db" != journal ] || name=journal-except-journal-rows.dump
+    to_host journal-dump-db "$db" | python3 -I "$tool" receive-file --out "$base.$name.part" --rate "$bytes" --health "$health" --what "$name" \
+      || fail "the dump of $db did not arrive whole; nothing was written on the host; run it again"
+  done
+  to_host journal-dump-rows "$bytes" | python3 -I "$tool" receive-rows --out "$out.part" --facts "$base.facts.part" --rate "$bytes" --health "$health" \
+    || fail "the journal's rows did not arrive whole; nothing was written on the host; run it again"
+  python3 -I "$tool" finish --out "$out" --rate "$bytes"
+  trap - EXIT
+}
+
+dump_setup() {
+  local project="${FBX_PROJECT:-fbx}"
+  [[ "$project" =~ ^fbx(-jr-[0-9]{8}t[0-9]{6}z-[0-9a-f]{6})?$ ]] || fail "FBX_PROJECT is fbx or a journal rehearsal's fbx-jr-<time>-<random>, not $project"
+  [ ! -e "$release_lock" ] || fail "a release is open ($release_lock is held); the journal dump does not start during a release"
+  postgres="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=postgres)"
+  [[ "$postgres" =~ ^[0-9a-f]+$ ]] || fail "not one running postgres container in project $project"
+  docker exec -u postgres "$postgres" sh -c 'command -v nice && command -v ionice && command -v renice && command -v psql && command -v pg_dump' >/dev/null \
+    || fail "the postgres container lacks nice, ionice, renice, psql or pg_dump"
+}
+
+journal_dump_db() {
+  local -a extra=()
+  dump_setup
+  [ "$1" != journal ] || extra=(-Z 1 --exclude-table-data=journal)
+  docker exec -u postgres -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=600s" "$postgres" \
+    nice -n 19 ionice -c 3 pg_dump -Fc "${extra[@]}" --lock-wait-timeout="$dump_lock_timeout" -d "$1"
+}
+
+dump_sql() {
+  printf '%s\n' \
+    "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+    "SET LOCAL lock_timeout = '$dump_lock_timeout';" \
+    "SET LOCAL idle_in_transaction_session_timeout = '60s';" \
+    "SET LOCAL temp_file_limit = 0;" \
+    "SET LOCAL enable_seqscan = off;" \
+    "SET LOCAL enable_bitmapscan = off;" \
+    "SET LOCAL enable_sort = off;" \
+    "SELECT set_config('statement_timeout', ((600 + 2 * pg_table_size('public.journal') / $1) * 1000)::text, true) AS dump_statement_timeout \\gset" \
+    "SELECT pg_backend_pid() AS dump_pid \\gset" \
+    "\\setenv FBX_DUMP_PID :dump_pid" \
+    "\\! renice -n 19 -p \"\$FBX_DUMP_PID\" >/dev/null && ionice -c 3 -p \"\$FBX_DUMP_PID\"" \
+    "\\if :SHELL_ERROR" \
+    "\\warn 'FAIL: renice or ionice of the copy''s database process failed; nothing was copied'" \
+    "\\quit" \
+    "\\endif" \
+    "SELECT 'FBX-DUMP-BEGIN' || E'\\t' || coalesce((SELECT seq FROM journal ORDER BY seq LIMIT 1), 0) || E'\\t' || coalesce((SELECT seq FROM journal ORDER BY seq DESC LIMIT 1), 0) || E'\\t' || coalesce((SELECT encode(hash, 'hex') FROM journal ORDER BY seq DESC LIMIT 1), '') || E'\\t' || current_setting('transaction_isolation') || E'\\t' || current_setting('transaction_read_only') || E'\\t' || current_setting('lock_timeout') || E'\\t' || current_setting('statement_timeout') || E'\\t' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"');" \
+    "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > 0 ORDER BY seq) TO STDOUT;" \
+    "SELECT 'FBX-DUMP-END';" \
+    "COMMIT;"
+}
+
+dump_watch() {
+  while sleep 1 && kill -0 "$$" 2>/dev/null; do
+    printf '%s\n' "SELECT 'CANCELLED ' || pg_cancel_backend(d.pid) FROM pg_stat_activity d WHERE d.application_name = '$dump_app' AND EXISTS (SELECT 1 FROM pg_locks l WHERE NOT l.granted AND d.pid = ANY (pg_blocking_pids(l.pid)));"
+  done | docker exec -i -u postgres -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5s" "$postgres" psql -X -q -tA -d journal \
+    | while read -r line; do
+        case "$line" in CANCELLED*) echo "FAIL: a lock request waited behind the copy, so the copy was cancelled at once: it must never hold up the writer" ;; esac
+      done
+}
+
+dump_end() {
+  if [ -n "$dump_watcher" ]; then
+    pkill -TERM -P "$dump_watcher" 2>/dev/null || true
+    kill -TERM "$dump_watcher" 2>/dev/null || true
+  fi
+  docker exec -u postgres -e PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=10s" "$postgres" psql -X -q -tA -d journal \
+    -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '$dump_app'" >/dev/null 2>&1 || true
+}
+
+journal_dump_rows() {
+  local rc=0
+  dump_setup
+  dump_app="fbx-journal-dump-$$"
+  dump_watcher=""
+  trap dump_end EXIT
+  trap 'exit 1' HUP PIPE TERM INT
+  dump_watch >&2 &
+  dump_watcher=$!
+  dump_sql "$1" | docker exec -i -u postgres -e PGAPPNAME="$dump_app" "$postgres" nice -n 19 ionice -c 3 psql -X -q -tA -v ON_ERROR_STOP=1 -d journal -f - || rc=$?
+  return "$rc"
+}
+
 leave() {
   local rc=$?
   if [ -n "$own_key" ] && ! revoke_key "$own_key"; then echo "FAIL: the key this command made is still live" >&2; rc=1; fi
@@ -1330,6 +1458,7 @@ here_on_host() {
 
 if [ -n "$ops_source" ]; then
   if [ "${1-}" = house-account ]; then shift; house_account "$@"; exit; fi
+  if [ "${1-}" = journal-dump ]; then shift; journal_dump "$@"; exit; fi
   if [ "${1-}" = format2-file ]; then
     [ "$#" = 2 ] && [ -f "$2" ] || { echo "$usage" >&2; exit 2; }
     command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
@@ -1341,6 +1470,14 @@ if [ -n "$ops_source" ]; then
   to_host "$@"
 else
   case "${1-}" in
+    journal-dump-rows)
+      [ "$#" = 2 ] && [[ "$2" =~ ^[1-9][0-9]{4,8}$ ]] || fail "$dump_usage"
+      journal_dump_rows "$2" </dev/null
+      exit ;;
+    journal-dump-db)
+      [ "$#" = 2 ] && [[ "$2" =~ ^(identity|kratos|journal)$ ]] || fail "$dump_usage"
+      journal_dump_db "$2" </dev/null
+      exit ;;
     house-create | house-mark | house-unmark | house-key-check | house-list) ;;
     *) known_command "$@" || { echo "$usage" >&2; exit 2; } ;;
   esac
