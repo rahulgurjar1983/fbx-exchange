@@ -1493,17 +1493,17 @@ def site_nav_at(page, size, state):
         nav = page.get_by_role("navigation", name="Site menu", exact=True)
     expect(nav).to_be_visible()
     expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
-    links = nav.get_by_role("link")
+    rows = header_links(page, nav)
     found = []
-    seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+    seen = [(text, href) for text, href, _, _ in rows]
     want = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
     if seen != want:
         found.append(f"links {seen}, wanted {want}")
-    for i in range(links.count()):
-        box = links.nth(i).bounding_box()
-        if box is None or box["height"] < b.TARGET_PX - 0.5 or box["width"] < b.TARGET_PX - 0.5 or box["x"] < -0.5 or box["x"] + box["width"] > size["width"] + 0.5:
-            found.append(f"{seen[i][0]!r} box {box}")
-    marked = nav.locator("a[aria-current=page]").count()
+    boxes = nav.evaluate("n => [...n.querySelectorAll('a')].filter((a) => a.getClientRects().length && getComputedStyle(a).visibility !== 'hidden').map((a) => { const r = a.getBoundingClientRect(); return {x: r.x, width: r.width, height: r.height}; })")
+    for (text, _, _, _), box in zip(rows, boxes):
+        if box["height"] < b.TARGET_PX - 0.5 or box["width"] < b.TARGET_PX - 0.5 or box["x"] < -0.5 or box["x"] + box["width"] > size["width"] + 0.5:
+            found.append(f"{text!r} box {box}")
+    marked = len([1 for _, _, is_current, _ in rows if is_current])
     if marked != 1:
         found.append(f"{marked} links marked current")
     sideways = page.evaluate(NO_SIDEWAYS)
@@ -1570,13 +1570,13 @@ def site_on_other_pages(run):
                 page.locator("details.sitemenu summary").click()
                 nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
-            links = nav.get_by_role("link")
-            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
+            rows = header_links(page, nav)
+            seen = [(text, href) for text, href, _, _ in rows]
             wanted = SITE_PRIMARY if use_inline else want
             wanted_marked = [current]
-            marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
+            marked = [text for text, _, is_current, _ in rows if is_current]
             sideways = page.evaluate(NO_SIDEWAYS)
-            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            small = [text for text, _, _, height in rows if height < b.TARGET_PX - 0.5]
             if seen != wanted or marked != wanted_marked or sideways > 0 or small:
                 b.fail(f"DN5 every_page_has_the_site_navigation: {path} at {size['width']} px: links {seen}, current {marked} (wanted {wanted_marked}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
@@ -1586,6 +1586,70 @@ def site_on_other_pages(run):
 HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/docs/quickstart/", "API and agents", False),
                 ("/leaderboard/", "Leaderboard", True), ("/agents/", "Agent league", True), ("/challenge/", "Challenge", True), ("/terms/", "Help", True),
                 ("/market/", "Market", True)]
+
+
+HEADER_LINKS = """nav => [...nav.querySelectorAll("a")].filter((a) => a.getClientRects().length && getComputedStyle(a).visibility !== "hidden").map((a) => ({
+    text: a.textContent.trim(), href: a.getAttribute("href").split("?v=")[0],
+    current: a.getAttribute("aria-current") === "page", height: a.getBoundingClientRect().height}))"""
+
+
+HEADER_BOXES = """inline => {
+    const nav = document.querySelector(inline ? 'nav[aria-label="Site"]' : 'nav[aria-label="Site menu"]');
+    const boxes = {};
+    for (const a of nav.querySelectorAll("a")) {
+      const box = a.getBoundingClientRect();
+      boxes[a.getAttribute("href")] = [box.x, box.y, box.width, box.height];
+    }
+    for (const href of ["/agents/", "/challenge/"]) delete boxes[href];
+    return boxes;
+  }"""
+
+
+def header_links(page, nav, settled=True):
+    if settled:
+        expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
+    return [(row["text"], row["href"], row["current"], row["height"]) for row in nav.evaluate(HEADER_LINKS)]
+
+
+def header_links_are_read_in_one_moment(run):
+    for size in (PHONE, DESKTOP):
+        ctx, page = run.context(viewport=size)
+        held = []
+        page.route("**/v1/markets", lambda route: held.append(route))
+        page.route("**/v1/leaderboard?period=week*", lambda route: held.append(route))
+        page.goto("/challenge/", wait_until="domcontentloaded")
+        inline = size == DESKTOP
+        if inline:
+            nav = page.get_by_role("navigation", name="Site", exact=True)
+        else:
+            page.locator("details.sitemenu summary").click()
+            nav = page.get_by_role("navigation", name="Site menu", exact=True)
+        expect(nav).to_be_visible()
+        early = header_links(page, nav, settled=False)
+        names = [text for text, _, _, _ in early]
+        if "Challenge" in names or "Agent league" in names or len(names) != (6 if inline else 11):
+            b.fail(f"shared header: at {size['width']} px before the market answers the links are {names}")
+        nav.get_by_role("link").first.focus()
+        reached = []
+        for _ in range(len(names) + 2):
+            page.keyboard.press("Tab")
+            reached.append(page.evaluate("() => document.activeElement.getAttribute('href')"))
+        if "/agents/" in reached or "/challenge/" in reached:
+            b.fail(f"shared header: at {size['width']} px Tab reached a hidden link: {reached}")
+        before = page.evaluate(HEADER_BOXES, inline)
+        for route in held:
+            route.continue_()
+        rows = header_links(page, nav)
+        seen = [(text, href) for text, href, _, _ in rows]
+        wanted = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
+        if seen != wanted:
+            b.fail(f"shared header: at {size['width']} px after the market answers the links are {seen}, wanted {wanted}")
+        after = page.evaluate(HEADER_BOXES, inline)
+        moved = {href: (before[href], after[href]) for href in before if before[href] != after[href]}
+        if moved:
+            b.fail(f"shared header: at {size['width']} px links moved when the market answered: {moved}")
+        run.close(ctx)
+    b.passed("shared header: the links are read in one moment and nothing in the header moves when a late market answer shows Agent league and Challenge, at 390 and 1280 px")
 
 
 def shared_header_matches(run):
@@ -1615,13 +1679,13 @@ def shared_header_matches(run):
                 page.locator("details.sitemenu summary").click()
                 nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav).to_be_visible()
-            links = nav.get_by_role("link")
-            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+            rows = header_links(page, nav)
+            seen = [(text, href) for text, href, _, _ in rows]
             wanted = SITE_PRIMARY if use_inline else SITE_PRIMARY + SITE_API
             wanted_marked = [current]
-            marked = nav.locator('a[aria-current="page"]').all_text_contents()
+            marked = [text for text, _, is_current, _ in rows if is_current]
             sideways = page.evaluate(NO_SIDEWAYS)
-            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            small = [text for text, _, _, height in rows if height < b.TARGET_PX - 0.5]
             if seen != wanted or marked != wanted_marked or sideways > 0 or small:
                 problems.append(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {wanted_marked}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
@@ -1696,6 +1760,7 @@ def market_page(run):
 def public_pages(run):
     site_on_other_pages(run)
     shared_header_matches(run)
+    header_links_are_read_in_one_moment(run)
     market_page(run)
 
 

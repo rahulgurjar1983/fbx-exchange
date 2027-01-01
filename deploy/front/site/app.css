@@ -337,6 +337,12 @@ body > header {
   color: var(--color-text);
 }
 
+.sitenav a[hidden],
+.sitemenu nav a[hidden] {
+  display: inline-flex !important;
+  visibility: hidden;
+}
+
 .topnav a[aria-current="page"],
 .sitenav a[aria-current="page"],
 .sitemenu nav a[aria-current="page"] {
