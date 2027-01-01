@@ -21,7 +21,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         common = softwareSystem "fbx-common" "Shared crates and tools; this repo copies its repodocs tool from there" "External"
         github = softwareSystem "GitHub" "Hosts the repo, its pull requests and CI" "External"
 
-        exchange = softwareSystem "fbx-exchange" "One market per shard, cleared in sealed batches on a fixed clock, with write-once records" {
+        exchange = softwareSystem "fbx-exchange" "Books clear in sealed batches over one shared venue ledger for balances and custody" {
             front = container "Front" "Caddy: the public edge, and the web page's static files; the exchange itself listens on loopback only" "Caddy" {
                 properties {
                     "compose" "front, net"
