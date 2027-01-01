@@ -945,7 +945,14 @@ class Run:
             paid = st == 200 and isinstance(bal, dict) and (int(bal.get("usdt_available", "0")) > 0 or int(bal.get("btc_available", "0")) > 0)
             if not paid:
                 problems.append(f"the new guest's balance answered {st} {bal}")
+        rows_of = lambda board: sum(v["rows"] for v in board.values()) if isinstance(board, dict) and "unranked" in board else None
+        want, deadline = (rows_of(baseline["leaderboard"]) or 0) + 1, time.monotonic() + 180
         with_guest = s.state()
+        while rows_of(with_guest["leaderboard"]) != want and time.monotonic() < deadline:
+            time.sleep(5)
+            with_guest = s.state()
+        if rows_of(baseline["leaderboard"]) is not None and rows_of(with_guest["leaderboard"]) != want:
+            problems.append(f"the leaderboard lists {rows_of(with_guest['leaderboard'])} rows after the guest, not {want}")
         s.compose("stop", "exchange", "front", timeout=900)
         rows = s.rows_after(h1)
         opened = {json.loads(line).get("account") for _, kind, line in rows if kind == "account_opened"}
