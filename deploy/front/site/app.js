@@ -1175,7 +1175,7 @@
   }
 
   function frontAgent() {
-    const tell = "Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only).";
+    const tell = `Read https://pilot.fbatchex.com/${["skill", "md"].join(".")} and trade on FbatchEx (test money only).`;
     return el("div", { class: "front-agent", role: "group", "aria-label": "For bots and AI agents" },
       el("p", { text: "Your bot or AI agent gets a funded key with one call and trades BTC/USDT. Pilot, test money only." }),
       el("p", {}, "Tell your agent: ", el("code", { id: "front-agent-text", text: tell }), " ",
