@@ -48,9 +48,15 @@ def check(site=SITE, spec=SPEC):
     text = spec.read_text(encoding="utf-8")
     header = site / "header.html"
     fragment = header.read_text(encoding="utf-8") if header.is_file() else ""
-    front = nav_links(found["/"].read_text(encoding="utf-8").replace(HEADER_SLOT, fragment))
+    front_page = found["/"].read_text(encoding="utf-8").replace(HEADER_SLOT, fragment)
+    front = nav_links(front_page)
     if front is None:
         raise Broken("the front page has no Site navigation and Site menu")
+    footer = re.search(r'<footer class="site-links">(.*?)</footer>', front_page, re.S)
+    if not footer or "/log/" not in HREF.findall(footer.group(1)):
+        problems.append("the front page footer does not link /log/")
+    if "/log/" not in front[1]:
+        problems.append("the Site menu does not link /log/")
     reached = {clean(h) for h in front[0] + front[1]}
     for path, index in found.items():
         page = index.read_text(encoding="utf-8").replace(HEADER_SLOT, fragment)

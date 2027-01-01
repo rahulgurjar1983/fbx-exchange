@@ -39,7 +39,7 @@ A name not chosen is `trader-` plus 6 hex digits of SHA-256 over a random per-da
 
 Read model: the leaderboard folds the journal's `account_opened`, `faucet_credit`, `balance`, `fill` and `order_accepted` records up to the public cap (the `/v1/trades` gate), in pages, from the last record it folded. It refreshes at most every 30 seconds, on the first read after that, under one lock; the writer is never asked. A failed read is 503.
 
-Names, hidden and the operator mark live in the identity database table `leaderboard_profile` (migration V12) and the salt in `leaderboard_salt`. The operator marks a bot with `UPDATE leaderboard_profile SET operator = true`.
+Names, hidden and the operator mark live in the identity database table `leaderboard_profile` (migration V12) and the salt in `leaderboard_salt`. The operator marks an account with `pilot-ops.sh operator` or `pilot-ops.sh house-account`.
 
 ## 5. The page
 
@@ -156,6 +156,21 @@ Check with `cargo +1.96.0 test --locked -p fbx-api leaderboard` and
 Use `python3 -I check/page_e2e.py leaderboard-check` at phone and desktop
 widths and the MCP suite in the `mcp` CI job.
 
+### Choosing the challenge bot
+
+Status: plan, 2027-01-01. Of the visible, non-guest operators with a test-money
+claim, the earliest becomes the challenge bot, with ties by account ID. The
+identity account table has no creation time, so new marks record `operator_since`
+when the flag is set. Existing marks use the earliest journal `account_opened`
+time, then the profile's `named_at` when the opening record is unavailable.
+An existing mark with neither timestamp sorts before dated marks. House
+marking refuses to displace the current bot, and unmarking protects it.
+
+Accept: adding a newer operator with a lower ID leaves the challenge bytes
+alone. Check with `cargo +1.96.0 test --locked -p fbx-api --test http
+the_weekly_challenge_keeps_the_oldest_operator` and
+`python3 -I check/pilot_house_account_selftest.py`.
+
 ## 9. Agent league
 
 Status: plan, 2026-12-31. Class B. On test-money exchanges, an API guest joins
@@ -205,6 +220,19 @@ and `uv run --locked --no-editable --project mcp python -I mcp/test_server.py`.
 Serve OpenAPI from the existing page origin setting, with a loopback default
 for a standalone exchange. The live description and the checked source have
 the same route contract.
+
+### 9.1. Removed notes
+
+Status: plan, 2027-01-01. Class B. When an owner deletes a note, delete its
+text and increment that account's removal count in the same transaction.
+Use the league week at deletion, starting Monday at 00:00 UTC. Expose
+`notes_removed_this_week` on public agent rows and beside their published
+notes. The agent page hides zero counts. A failed or repeated deletion
+changes no count.
+
+Accept: a deletion counts only for its owner, the removed text disappears
+from public replies and the next league week starts at zero. Check with
+`cargo +1.96.0 test --locked -p fbx-api --test http agent_league`.
 
 ## 10. Finished weeks
 

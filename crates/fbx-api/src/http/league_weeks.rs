@@ -52,7 +52,7 @@ pub(super) async fn save(
     }
     let (profiles, agents, shared) = leaderboard_db(async {
         let profiles = Keys::leaderboard_profiles_on(&identity).await?;
-        let agents = Keys::agents_on(&identity).await?;
+        let agents = Keys::agents_on(&identity, None).await?;
         let shared = identity
             .query(
                 "SELECT encode(account, 'hex') FROM (
