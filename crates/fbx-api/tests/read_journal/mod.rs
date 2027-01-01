@@ -1,4 +1,5 @@
 mod leaderboard_restart;
+mod league_week;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use super::{
     now_micros, parts, session_config, time_text,
 };
 
+const ARCHIVED_WEEK: &str = "2020-01-06T00:00:00.000000Z";
 const ROW_BOUND: u64 = 50_000;
 const BLOCK_BOUND: u64 = 16_384;
 const COOKIE: &str = "ory_kratos_session=read-journal";
@@ -164,7 +166,9 @@ async fn start(p: Parts, journal: &Client) -> Server {
         "large journal: inserted and analyzed {inserted} rows in {:?}",
         started.elapsed()
     );
-    seed_agent_note(&connect(&p.identity_admin).await, journal).await;
+    let identity = connect(&p.identity_admin).await;
+    seed_agent_note(&identity, journal).await;
+    seed_finished_week(&identity, journal, tail).await;
     drop(PLANS.take());
     app.set_read_watermark_for_test(Position::new(
         G1,
@@ -186,6 +190,28 @@ async fn seed_agent_note(identity: &Client, journal: &Client) {
         "INSERT INTO agent_note (account, anchor, anchor_gen, order_note, note) VALUES ($1, $2, $3, true, 'Fixture note')",
         &[&A.get().to_be_bytes().as_slice(), &order, &format!("{:032x}", G1.get())],
     ).await.expect("an order note beside a sparse clear");
+}
+
+async fn seed_finished_week(identity: &Client, journal: &Client, tail: i64) {
+    let hash: Vec<u8> = journal
+        .query_one("SELECT hash FROM journal WHERE seq = $1", &[&tail])
+        .await
+        .expect("an acknowledged journal anchor")
+        .get(0);
+    let report = serde_json::json!({
+        "starts_at":ARCHIVED_WEEK, "house_only":false, "house":[],
+        "ranked":[{"rank":1,"name":"Fixture-Agent","model_claimed":"fixture","house":false,
+            "pnl":"5.000000","fills":1,"volume":"10.000000"}],
+        "market":{"batches":1,"volume":"10.000000","largest_batch":null,"widest_move":null}
+    });
+    identity
+        .execute(
+            "INSERT INTO league_week (starts_at, watermark, journal_hash, report)
+         VALUES ($1, $2, $3, $4)",
+            &[&ARCHIVED_WEEK, &tail, &hash, &report.to_string()],
+        )
+        .await
+        .expect("seed the saved report beside the large journal");
 }
 
 fn count(node: &Value, field: &str) -> u64 {
@@ -309,10 +335,11 @@ async fn every_read_stays_bounded_on_a_large_journal() {
         let &[path, auth, query, reads, nonempty] = fields.as_slice() else {
             panic!("invalid route case: {line}");
         };
+        let base = path.replace("{week}", ARCHIVED_WEEK);
         let target = if query == "-" {
-            path.to_owned()
+            base
         } else {
-            format!("{path}?{}", query.replace("{gen}", &s.generation))
+            format!("{base}?{}", query.replace("{gen}", &s.generation))
         };
         if path == "/v1/leaderboard" {
             s.app.fold_leaderboard_for_test().await;

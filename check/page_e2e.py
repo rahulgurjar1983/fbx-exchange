@@ -747,6 +747,35 @@ def outage_page(repeat):
     main_stack(["-e", f"FBX_OUTAGE_REPEAT={repeat}", "--entrypoint", "python3", "page-test", "-I", "-u", "/test/outage_browser.py"])
 
 
+def seed_finished_league_weeks(project, env):
+    sql = "SELECT seq, encode(hash, 'hex') FROM journal ORDER BY seq LIMIT 1"
+    anchor = compose(project, env, "exec", "-T", "postgres", "psql", "-U", "postgres",
+                     "-d", "journal", "-tA", "-F", " ", "-c", sql)
+    seq, digest = anchor.stdout.split()
+    if not seq.isdecimal() or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        fail("the league fixture has no public journal anchor")
+    rows = []
+    for day in ("2020-01-06", "2020-01-13"):
+        week = f"{day}T00:00:00.000000Z"
+        report = {
+            "starts_at": week, "ranked": [], "house_only": True,
+            "market": {"batches": 2, "volume": "40.000000", "largest_batch": None, "widest_move": None},
+            "house": [{
+                "rank": None, "house": True, "name": "house-maker", "model_claimed": "M" * 100,
+                "pnl": "3120.000000", "volume": "40.000000", "fills": 412,
+                "detail": {
+                    "order_count": 432, "resting_percent": "81.00", "aggressor_percent": "19.00",
+                    "average_price": "100000.00", "average_reference": "99000.00",
+                    "best_batch": None, "worst_batch": None,
+                },
+            }],
+        }
+        rows.append(f"('{week}', {seq}, decode('{digest}', 'hex'), '{json.dumps(report)}')")
+    sql = "INSERT INTO league_week (starts_at, watermark, journal_hash, report) VALUES " + ", ".join(rows)
+    compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1",
+            "-U", "postgres", "-d", "identity", "-c", sql)
+
+
 def main_stack(page_test, leaderboard=False):
     lost = caddy_lost()
     project = f"fbx-page-{os.getpid()}"
@@ -788,6 +817,7 @@ def main_stack(page_test, leaderboard=False):
                         "-U", "postgres", "-d", "identity", "-c",
                         f"INSERT INTO leaderboard_profile (account, name, operator) VALUES (decode('{bot['account']}', 'hex'), 'house-bot', true)")
                 line = json.dumps({**json.loads(line), "operator": bot})
+                seed_finished_league_weeks(project, env)
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)

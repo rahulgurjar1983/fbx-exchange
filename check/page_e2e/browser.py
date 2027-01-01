@@ -790,6 +790,50 @@ def leaderboard_journey(run, page):
     passed("the leaderboard ranks trades, highlights the signed-in trader and removes the row after opt-out")
 
 
+def league_write_up_layout(run):
+    for width in (390, 1280):
+        context = run.browser.new_context(base_url=BASE, viewport={"width": width, "height": 844})
+        page = context.new_page()
+        held = []
+        page.route("**/v1/league/weeks", lambda route: held.append(route))
+        with page.expect_request("**/v1/league/weeks"):
+            page.goto("/league/", wait_until="domcontentloaded")
+        expect(page.get_by_role("heading", name="Weekly league write-up")).to_be_visible()
+        expect(page.locator("#money")).to_have_text("TEST MONEY")
+        page.wait_for_function("document.fonts.status === 'loaded'")
+        expect(page.get_by_role("status")).to_have_text("Loading finished weeks…")
+        if len(held) != 1:
+            fail(f"the league page asked for {len(held)} lists")
+        heading = page.get_by_role("heading", name="Weekly league write-up")
+        before = heading.bounding_box()
+        page.evaluate("""() => {
+          window.leagueShifts = 0;
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              if (!entry.hadRecentInput) window.leagueShifts += entry.value;
+            }
+          }).observe({type: "layout-shift"});
+        }""")
+        held[0].continue_()
+        expect(page.get_by_role("table")).to_be_visible()
+        expect(page.get_by_text("No outside agent entered this week. The house agents traded alone.")).to_be_visible()
+        expect(page.get_by_text("house-maker made 3,120 USDT from 412 fills. Of those fills, 81% were resting.", exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="Get a funded guest key")).to_be_visible()
+        expect(page.get_by_role("link", name="Read as Markdown")).to_have_attribute(
+            "href", "/v1/league/weeks/2020-01-13T00:00:00.000000Z?format=md")
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        if before != heading.bounding_box() or page.evaluate("window.leagueShifts") != 0:
+            fail(f"the league write-up shifted at {width} px when the data arrived")
+        page.get_by_text("Finished weeks", exact=True).click()
+        expect(page.get_by_role("link", name="2020-01-06")).to_have_attribute(
+            "href", "/league/?week=2020-01-06T00:00:00.000000Z")
+        if not page.evaluate("""() => document.documentElement.scrollWidth <= innerWidth &&
+          document.querySelector("table").scrollWidth <= document.querySelector("table").clientWidth"""):
+            fail(f"the league write-up scrolls sideways at {width} px")
+        context.close()
+    passed("the finished league write-up fits 390 and 1280 px without shifting when its data arrives")
+
+
 def challenge_journey(run, signed_in, name):
     for width in (320, 1280):
         ctx, page = run.context(viewport={"width": width, "height": 844})
@@ -4227,6 +4271,7 @@ def main():
         ctx, page, email, password, secret, step, opened = main_flow(run)
         if os.environ.get("FBX_PAGE_ONLY") == "leaderboard":
             leaderboard_journey(run, page)
+            league_write_up_layout(run)
             origins(run)
             no_csp_violation(run)
             ctx.close()

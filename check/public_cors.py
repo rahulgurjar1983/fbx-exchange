@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ROUTES = ROOT / "crates/fbx-api/src/http.rs"
 PATHS = ROOT / "deploy/front/cors.d/public-paths.conf"
 
-PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/ticker", "/v1/trades", "/v1/candles", "/v1/book", "/v1/leaderboard", "/v1/agents/notes"}
+PUBLIC = {"/v1/status", "/v1/live", "/v1/markets", "/v1/ticker", "/v1/trades", "/v1/candles", "/v1/book", "/v1/leaderboard", "/v1/agents/notes", "/v1/league/weeks", "/v1/league/weeks/{week}"}
 SIGNED_IN = {
     "/v1/backup-position", "/v1/balance", "/v1/deposit-address", "/v1/rails", "/v1/deposits",
     "/v1/withdrawals", "/v1/orders/open", "/v1/orders/history", "/v1/fills", "/v1/history",
@@ -24,7 +24,11 @@ def allowed(conf):
     for line in conf.splitlines():
         parts = line.split()
         if parts and parts[0] == "path":
-            return set(parts[1:])
+            listed = set(parts[1:])
+            return listed | {
+                path for path in PUBLIC
+                if re.sub(r"/\{[^}]+\}$", "/*", path) in listed
+            }
     raise ValueError("public-paths.conf has no path line")
 
 
