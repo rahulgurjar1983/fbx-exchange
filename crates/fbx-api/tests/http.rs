@@ -24722,6 +24722,78 @@ async fn set_name(s: &Server, key: &Key, name: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
+async fn the_weekly_challenge_keeps_the_oldest_operator() {
+    let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    for account in [C, B, A] {
+        clock.advance(fbx_budget::TICK);
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, body) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let identity = connect(&s.parts.identity_admin).await;
+    archived_to_the_head(&s, &clock).await;
+    let head = journal_head(&s).await.seq();
+    let mark = async |account: AccountId, name: &str| {
+        identity
+            .execute(
+                "INSERT INTO leaderboard_profile (account, name, operator) VALUES ($1, $2, true)",
+                &[&account.get().to_be_bytes().as_slice(), &name],
+            )
+            .await
+            .expect("mark the operator");
+    };
+    let weekly = async |count| {
+        clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+        until_market_read(
+            &clock,
+            "the leaderboard has all the marked operators",
+            || async {
+                let (status, body) = s.call_unsigned("GET", "/v1/leaderboard?period=week").await;
+                assert_eq!(status, 200, "{body}");
+                (body["warming"] == json!(false)
+                    && body["watermark"]["seq"].as_u64() >= Some(head)
+                    && body["operator"].as_array().map(Vec::len) == Some(count))
+                .then_some(body)
+            },
+        )
+        .await
+    };
+
+    mark(C, "first-house").await;
+    let single = weekly(1).await;
+    let (status, all) = s.call_unsigned("GET", "/v1/leaderboard?period=all").await;
+    assert_eq!(status, 200, "{all}");
+    let challenge = &single["challenge"];
+    let expected = json!({
+        "bot_all_time": all["operator"][0],
+        "this_week": {
+            "ahead": 0, "behind": 0, "tied": 0, "top": [],
+            "bot": single["operator"][0], "starts_at": challenge["this_week"]["starts_at"],
+        },
+        "last_week": {
+            "ahead": null, "behind": null, "tied": null, "top": [],
+            "bot": null, "starts_at": challenge["last_week"]["starts_at"],
+        },
+    });
+    assert_eq!(challenge["bot_all_time"]["name"], json!("first-house"));
+    assert_eq!(challenge.to_string(), expected.to_string());
+
+    mark(B, "second-house").await;
+    let two = weekly(2).await;
+    mark(A, "third-house").await;
+    let three = weekly(3).await;
+    assert_eq!(
+        three["challenge"]["bot_all_time"]["name"],
+        json!("first-house")
+    );
+    assert_eq!(two["challenge"].to_string(), challenge.to_string());
+    assert_eq!(three["challenge"].to_string(), challenge.to_string());
+}
+
+#[tokio::test]
 async fn the_weekly_leaderboard_serves_public_challenge_scores_and_keeps_the_bot_apart() {
     let MarketClock { s, clock, .. } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, RecordFormat::One).await;

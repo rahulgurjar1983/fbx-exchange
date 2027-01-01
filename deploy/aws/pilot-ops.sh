@@ -253,7 +253,10 @@ leaderboard_account() {
   [ "$known" = 1 ] || fail "no open account $account is known here"
   case "$action" in
     operator)
-      psql_in identity -c "INSERT INTO leaderboard_profile (account, operator) VALUES (decode('$account', 'hex'), true) ON CONFLICT (account) DO UPDATE SET operator = true"
+      psql_in identity -c "INSERT INTO leaderboard_profile (account, operator, operator_since)
+        VALUES (decode('$account', 'hex'), true, clock_timestamp())
+        ON CONFLICT (account) DO UPDATE SET operator = true, operator_since = excluded.operator_since
+        WHERE NOT leaderboard_profile.operator"
       echo "marked $account as an operator on the leaderboard"
       ;;
     clear-link)
@@ -545,10 +548,19 @@ PY
 }
 
 house_mark() {
-  local name="$1" action="$2" expected="${3-}" address identity
+  local name="$1" action="$2" expected="${3-}" address identity claims
   [ "$action" = unmark ] || [[ "$expected" =~ ^[0-9a-f]{32}$ ]] || fail "house-account $name: invalid account id"
   house_identity "$name"
   [ -n "$identity" ] || fail "house-account $name: identity is missing"
+  claims="$(read_only journal "
+    SELECT coalesce(jsonb_object_agg(account, opened_at), '{}'::jsonb)
+    FROM (
+      SELECT line::jsonb ->> 'account' AS account,
+        min((line::jsonb ->> 'time')::timestamptz) FILTER (WHERE kind = 'account_opened') AS opened_at
+      FROM journal WHERE kind IN ('account_opened', 'faucet_credit')
+        AND line::jsonb ->> 'account' ~ '^[0-9a-f]{32}$'
+      GROUP BY 1 HAVING bool_or(kind = 'faucet_credit')
+    ) claimed")"
   psql_in identity <<SQL
 BEGIN;
 SET LOCAL statement_timeout = '60s';
@@ -556,7 +568,10 @@ LOCK TABLE leaderboard_profile IN SHARE ROW EXCLUSIVE MODE;
 DO \$house\$
 DECLARE
     target bytea;
-    lowest bytea;
+    claims jsonb := \$claims\$$claims\$claims\$;
+    marked_at timestamptz;
+    bot_before bytea;
+    bot_after bytea;
     changed bigint;
     before_count bigint;
     after_count bigint;
@@ -568,19 +583,35 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'house-account $name: changed 0 rows (open account is missing or differs)';
     END IF;
-    SELECT account INTO lowest FROM leaderboard_profile WHERE operator ORDER BY account LIMIT 1;
+    marked_at := clock_timestamp();
+    WITH candidates AS (
+        SELECT a.account, coalesce(p.operator, false) AS operator,
+            CASE WHEN p.operator THEN coalesce(p.operator_since,
+                     (claims ->> encode(a.account, 'hex'))::timestamptz, p.named_at, '-infinity')
+                 ELSE marked_at END AS since
+        FROM (SELECT account FROM leaderboard_profile WHERE operator UNION SELECT target) a
+        LEFT JOIN leaderboard_profile p ON p.account = a.account
+        WHERE NOT coalesce(p.hidden, false) AND claims ? encode(a.account, 'hex')
+          AND NOT EXISTS (
+              SELECT 1 FROM guest_account g WHERE g.account = a.account AND g.state <> 'upgraded'
+          )
+    )
+    SELECT (SELECT account FROM candidates WHERE operator ORDER BY since, account LIMIT 1),
+           (SELECT account FROM candidates WHERE operator OR account = target ORDER BY since, account LIMIT 1)
+    INTO bot_before, bot_after;
     SELECT count(*) INTO before_count FROM leaderboard_profile WHERE operator;
     IF '$action' = 'mark' THEN
-        IF target < lowest THEN
-            RAISE EXCEPTION 'house-account $name: account sorts below the lowest operator';
+        IF bot_before IS NOT NULL AND bot_before IS DISTINCT FROM bot_after THEN
+            RAISE EXCEPTION 'house-account $name: marking would change the challenge bot';
         END IF;
-        INSERT INTO leaderboard_profile (account, operator) VALUES (target, true)
-            ON CONFLICT (account) DO UPDATE SET operator = true WHERE NOT leaderboard_profile.operator;
+        INSERT INTO leaderboard_profile (account, operator, operator_since) VALUES (target, true, marked_at)
+            ON CONFLICT (account) DO UPDATE SET operator = true, operator_since = excluded.operator_since
+            WHERE NOT leaderboard_profile.operator;
     ELSE
-        IF target = lowest THEN
-            RAISE EXCEPTION 'house-account $name: cannot unmark the lowest operator';
+        IF target = bot_before THEN
+            RAISE EXCEPTION 'house-account $name: cannot unmark the challenge bot';
         END IF;
-        UPDATE leaderboard_profile SET operator = false WHERE account = target AND operator;
+        UPDATE leaderboard_profile SET operator = false, operator_since = NULL WHERE account = target AND operator;
     END IF;
     GET DIAGNOSTICS changed = ROW_COUNT;
     IF changed <> 1 THEN

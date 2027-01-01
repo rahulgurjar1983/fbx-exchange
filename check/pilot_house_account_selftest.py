@@ -233,17 +233,27 @@ def flows(op, env, out, fixture):
            and resumed.get("password") != held["password"] and flags() == f"{MAKER}\n{HIGH}", "resume did not reuse the identity and factor")
     print("PASS: public sign-up, admin verification, TOTP, private output, list, unmark and resume")
 
-    r = run("house-reverter", "--apply", "--out", str(out / "lower"))
-    expect(r.returncode != 0 and "house-account house-reverter: account sorts below" in r.stderr
-           and (out / "lower").is_file() and flags() == f"{MAKER}\n{HIGH}", "a lower id displaced the maker or lost the credentials")
+    sql(env, "journal", f"""UPDATE journal SET line = jsonb_set(line::jsonb, '{{time}}', '"2099-01-01T00:00:00Z"')::text
+        WHERE kind = 'account_opened' AND line::jsonb ->> 'account' = '{MAKER}'""")
+    sql(env, "identity", f"UPDATE leaderboard_profile SET hidden = true WHERE account = decode('{HIGH}', 'hex')")
+    r = run("house-reverter", "--apply", "--out", str(out / "would-displace"))
+    expect(r.returncode != 0 and "marking would change the challenge bot" in r.stderr
+           and (out / "would-displace").is_file() and flags() == f"{MAKER}\n{HIGH}",
+           "a mark that would displace the maker did not give the bot refusal and keep the credentials")
+    sql(env, "journal", f"""UPDATE journal SET line = jsonb_set(line::jsonb, '{{time}}', '"{CREATED}"')::text
+        WHERE kind = 'account_opened' AND line::jsonb ->> 'account' = '{MAKER}'""")
+    sql(env, "identity", f"UPDATE leaderboard_profile SET hidden = false WHERE account = decode('{HIGH}', 'hex')")
+    r = run("house-reverter", "--resume", "--apply", "--out", str(out / "lower"))
+    expect(r.returncode == 0 and "before 2, after 3" in r.stdout + r.stderr
+           and flags() == f"{LOW}\n{MAKER}\n{HIGH}", "a newer house account with a lower id was not marked")
     r = run("house-maker", "--unmark", "--apply")
-    expect(r.returncode != 0 and flags() == f"{MAKER}\n{HIGH}", "unmark removed the lowest operator")
+    expect(r.returncode != 0 and flags() == f"{LOW}\n{MAKER}\n{HIGH}", "unmark removed the challenge bot")
     sql(env, "identity", f"ALTER TABLE leaderboard_profile DROP CONSTRAINT leaderboard_profile_pkey; "
         f"INSERT INTO leaderboard_profile(account, operator) VALUES(decode('{HIGH}', 'hex'), true)")
     r = run("house-momentum", "--unmark", "--apply")
-    expect(r.returncode != 0 and "changed 2 rows" in r.stderr and flags() == f"{MAKER}\n{HIGH}\n{HIGH}",
+    expect(r.returncode != 0 and "changed 2 rows" in r.stderr and flags() == f"{LOW}\n{MAKER}\n{HIGH}\n{HIGH}",
            "a two-row update committed")
-    print("PASS: lower id, maker unmark and zero- and two-row transactions refuse and preserve the flags")
+    print("PASS: a newer lower id can be marked, the bot is protected, and zero- and two-row updates refuse")
 
 
 def main():
@@ -292,14 +302,16 @@ def main():
         try:
             for db in ("identity", "kratos", "journal"):
                 sql(env, "postgres", "CREATE DATABASE " + db)
-            for migration in ("V2__accounts.sql", "V12__leaderboard.sql"):
-                sql(env, "identity", (ROOT / "crates" / "fbx-api" / "migrations" / migration).read_text())
+            migrations = (ROOT / "crates" / "fbx-api" / "migrations").glob("V*__*.sql")
+            for migration in sorted(migrations, key=lambda path: int(path.name[1:].split("__")[0])):
+                sql(env, "identity", migration.read_text())
             sql(env, "kratos", "CREATE TABLE identities (id uuid, traits jsonb, created_at timestamptz)")
             sql(env, "journal", "CREATE TABLE journal (kind text, line text, seq bigint)")
             for name, (account, _) in IDENTITIES.items():
                 sql(env, "identity", f"INSERT INTO account VALUES ('{uuid(name)}', decode('{account}', 'hex'), 'open')")
                 sql(env, "kratos", f"""INSERT INTO identities VALUES ('{uuid(name)}', '{{"email":"{email(name)}"}}', '{CREATED}')""")
                 sql(env, "journal", f"""INSERT INTO journal VALUES ('account_opened', '{{"account":"{account}","time":"{CREATED}"}}', 1)""")
+                sql(env, "journal", f"""INSERT INTO journal VALUES ('faucet_credit', '{{"account":"{account}","time":"{CREATED}","body":{{"credits":[{{"asset":"USDT","amount":"1000000"}}]}}}}', 2)""")
             sql(env, "identity", f"INSERT INTO leaderboard_profile(account, operator) VALUES (decode('{MAKER}', 'hex'), true)")
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Public) as server:
                 server.fixture, server.invites = fixture, invites / "invites"

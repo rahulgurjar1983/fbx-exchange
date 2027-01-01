@@ -1,6 +1,7 @@
 import hashlib
 import re
 import sys
+from itertools import groupby
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -228,7 +229,10 @@ def check(root):
     fails, checked = [], 0
     for d in DIRS:
         files = sorted((root / d).glob("V*__*.sql"), key=version)
-        names = {f"V{version(f)}" for f in files}
+        names = {f"V{v}": sorted(f.name for f in group) for v, group in groupby(files, key=version)}
+        for name, paths in names.items():
+            if len(paths) > 1:
+                fails.append(f"{d}: duplicate migration version {name}: {', '.join(paths)}")
         for old in GRANDFATHERED[d]:
             if old not in names:
                 fails.append(f"{d}: grandfathered {old} is not there; the list names only migrations that exist")

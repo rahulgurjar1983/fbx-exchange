@@ -39,7 +39,7 @@ A name not chosen is `trader-` plus 6 hex digits of SHA-256 over a random per-da
 
 Read model: the leaderboard folds the journal's `account_opened`, `faucet_credit`, `balance`, `fill` and `order_accepted` records up to the public cap (the `/v1/trades` gate), in pages, from the last record it folded. It refreshes at most every 30 seconds, on the first read after that, under one lock; the writer is never asked. A failed read is 503.
 
-Names, hidden and the operator mark live in the identity database table `leaderboard_profile` (migration V12) and the salt in `leaderboard_salt`. The operator marks a bot with `UPDATE leaderboard_profile SET operator = true`.
+Names, hidden and the operator mark live in the identity database table `leaderboard_profile` (migration V12) and the salt in `leaderboard_salt`. The operator marks an account with `pilot-ops.sh operator` or `pilot-ops.sh house-account`.
 
 ## 5. The page
 
@@ -155,6 +155,21 @@ Check with `cargo +1.96.0 test --locked -p fbx-api leaderboard` and
 `cargo +1.96.0 test --locked -p fbx-api --test http every_read_stays_bounded_on_a_large_journal`.
 Use `python3 -I check/page_e2e.py leaderboard-check` at phone and desktop
 widths and the MCP suite in the `mcp` CI job.
+
+### Choosing the challenge bot
+
+Status: plan, 2027-01-01. Of the visible, non-guest operators with a test-money
+claim, the earliest becomes the challenge bot, with ties by account ID. The
+identity account table has no creation time, so new marks record `operator_since`
+when the flag is set. Existing marks use the earliest journal `account_opened`
+time, then the profile's `named_at` when the opening record is unavailable.
+An existing mark with neither timestamp sorts before dated marks. House
+marking refuses to displace the current bot, and unmarking protects it.
+
+Accept: adding a newer operator with a lower ID leaves the challenge bytes
+alone. Check with `cargo +1.96.0 test --locked -p fbx-api --test http
+the_weekly_challenge_keeps_the_oldest_operator` and
+`python3 -I check/pilot_house_account_selftest.py`.
 
 ## 9. Agent league
 

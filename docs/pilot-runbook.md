@@ -1750,15 +1750,17 @@ if the transaction refuses. The command refuses an existing output path. To reco
 that stopped after sign-up, run with `--resume` and a fresh output path. For an existing identity
 this issues a new password, revokes its sessions and reuses its enrolled TOTP when present.
 
-The weekly challenge in `crates/fbx-api/src/leaderboard.rs` uses the lowest account ID among
-visible, non-guest operator accounts with a test-money claim. The mark transaction refuses an
-ID below the lowest current operator so the maker stays the challenge bot. New account IDs
-are drawn by the exchange, so a house account can be created successfully and still refuse
-marking. The read-only list shows the ID suffix, name and UTC account creation time.
+The weekly challenge uses the earliest visible, non-guest operator with a test-money claim,
+breaking ties by account ID. Existing marks take their time from the journal's account opening
+record, then the profile's naming time if the opening record is unavailable. An existing mark
+with neither time sorts first. New marks use the time the flag is set. The mark transaction
+refuses a change that would displace the current challenge bot, so a new house account can be
+marked regardless of where its ID sorts. The read-only list shows the ID suffix, name and UTC
+account creation time.
 
 To clear the flag for an auxiliary house account, preview with
 `deploy/aws/pilot-ops.sh house-account house-momentum --unmark`, then append `--apply`.
-The unmark transaction protects the lowest operator and leaves the identity available for sign-in.
+The unmark transaction protects the current challenge bot and leaves the identity available for sign-in.
 
 ## Operator keys and signed records (plan 1zq)
 
