@@ -918,10 +918,10 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
     hash and sequence number, and `settlement_house`, and nothing else. It is the only record
     of its kind in format 3. No other record starts a format-3 generation, so one chain can
     switch to format 3 once, and every feature that takes effect in format 3 (rule version 3,
-    options, more spot books) rides on that one switch. The first draft of plan 1zzl named a
+    options, more spot books) rides on that one switch. The first draft of plan 1zzn named a
     second start record, `format_upgrade` with `purpose` `spot_markets`; it was never written
     anywhere, and it is retired: a `format_upgrade` of record format 3 with any field beyond
-    those five is refused. Other spot books are listed inside the generation (plan 1zzl,
+    those five is refused. Other spot books are listed inside the generation (plan 1zzn,
     rule L2).
 
     Vector. `tests/record_lines_format3_shape.json`: the upgrade at line 3 has hash
@@ -951,7 +951,7 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
       confirmation frontier. A writer that writes an `options` member equal to the opening
       state, or a restore that reads one, refuses: there is one byte form for one state.
     - `books`: an object from typed book id to the lowercase hex of that book's state bytes
-      (plan 1zzl, rule L4), for every listed spot book other than BTC/USDT. Absent when none
+      (plan 1zzn, rule L4), for every listed spot book other than BTC/USDT. Absent when none
       is listed.
     A format-2 snapshot (encodings 3 to 5) is untouched. Restoring encoding 6 and encoding it
     again gives the same bytes. Encodings 3 to 5 refuse a state that holds an ETH book or ETH
@@ -971,7 +971,7 @@ for the decimal strings, tagged bodies and additive append entry point. The fixt
 50. **The line oracle reads format 3.** `check/journal_lines.py` checks the lines of
     `tests/record_lines_format3.json` and `tests/record_lines_format3_shape.json` without
     the Rust crates: each line's canonical form, hash, field set and chain; the one start
-    record (rule 46); the seal rule versions (rule 47); the listing and its order (plan 1zzl,
+    record (rule 46); the seal rule versions (rule 47); the listing and its order (plan 1zzn,
     rules L2 and L3); and each option kind's field set, its decimal strings and the domain
     bounds of rule 37. It does not replay option economics: the refused vectors that need
     state (a premature seal, a fixing's ladder, a conversion's ordinals and the like) are
@@ -986,7 +986,7 @@ and account scope. The table includes the option kinds and their inherited entry
 | Kind | Facts | Replay decisions |
 | --- | --- | --- |
 | `format_upgrade` | Format-2 parent and settlement house; the only start record of a format-3 generation (rule 46) | Active terms, pinned house, initial checkpoint |
-| `book_listed` | A spot book other than BTC/USDT, by typed id, with its terms (plan 1zzl, rule L2) | Lists the book once, before any record naming it |
+| `book_listed` | A spot book other than BTC/USDT, by typed id, with its terms (plan 1zzn, rule L2) | Lists the book once, before any record naming it |
 | `account_opened`, `faucet_credit`, `balance` | Trading account, faucet day and assets, user and faucet-house balances | Initial rotation, conserved opening float, shared funds |
 | `option_sample` | Slot, clock flag, ordered quotes or typed gaps | Index, marks, every fixing branch |
 | `option_listed` | Series, cutoff, expiry, phase, index, sample | Immutable contract, cohort, fallback |
