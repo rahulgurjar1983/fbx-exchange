@@ -34,8 +34,12 @@ The indexes on the journal are the primary key on `seq`, `(kind, seq)`,
 3. `J_HEAD <head> count <n>`: n is the archive walk's proved prefix
    (`archive_walk.through`, its hash checked again by key) plus the rows counted
    by key range above it. If the walk lags by more than
-   `HOST_ROLLOUT_JOURNAL_TAIL_ROWS`, the record says `over-budget` and the rollout
-   stops before it touches the host.
+   `HOST_ROLLOUT_JOURNAL_TAIL_ROWS`, or has no row, the record says
+   `J_HEAD <head> count unproven beyond <through> tail <n> of <tail>`: the last
+   `<tail>` rows below the head, counted by key range. The comparison then
+   needs a whole tail (`n` equal to `tail`) and a head that did not go back, and
+   prints a note. The live pilot's walk was 1.97 million rows behind on
+   2027-01-02, so the first form refused every rollout.
 4. `SEG max_last <n>` reads the newest segment by the index on `last`. The
    segment count left the record. No comparison read it.
 5. The order and account replay covers the last `HOST_ROLLOUT_JOURNAL_ROWS` rows
