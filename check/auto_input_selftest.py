@@ -806,6 +806,10 @@ def approval_cases(repo, base, tmp):
                ["format-switch", "unclassifiable-settings", "approval-without-change"], exact=True))
     check("the_compose_file_giving_the_format_switch_a_value_is_a_format_switch_stop",
           plan(repo, base, tmp, "place-compose", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT3_SWITCH:\n", '      FBX_FORMAT3_SWITCH: "true"\n'), ["format-switch"]))
+    check("the_compose_file_giving_the_format2_step_a_value_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-compose-step", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT2_STEP:\n", '      FBX_FORMAT2_STEP: "true"\n'), ["format-switch"]))
+    check("a_new_reader_of_the_format2_step_variable_in_the_server_crate_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-step-reader", lambda r: append(r, "crates/fbx-server/src/book.rs", '\nconst STEP: &str = "FBX_FORMAT2_STEP";\n'), ["format-switch"], exact=True))
     check("a_comment_in_the_server_crate_that_names_the_format_switch_is_no_stop",
           auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`FBX_FORMAT3_SWITCH`, `true` or `false` (default `false`)", "`FBX_FORMAT3_SWITCH`, `true` or `false` (the default is `false`)"), ()))
     check("a_play_task_that_writes_the_reader_floor_is_a_writer_path_stop",
@@ -1019,6 +1023,14 @@ def main():
                    ["format-switch", "removed-setting:FBX_FORMAT3_SWITCH"], exact=True))
         check("a_format_switch_left_false_is_no_stop",
               auto_notes(repo, base, tmp, "switch-false", lambda r: settings(r, format3_switch=False), ()))
+        check("turning_the_format2_step_on_is_a_blocking_format_switch_stop",
+              plan(repo, base, tmp, "step-on", lambda r: settings(r, format2_step=True), ["format-switch"], exact=True))
+        stepped = prepare(repo, base, "step-was-on", lambda r: settings(r, format2_step=True))
+        check("turning_the_format2_step_off_again_is_a_blocking_format_switch_stop",
+              plan(repo, stepped, tmp, "step-off", lambda r: settings(r, format2_step=False),
+                   ["format-switch", "removed-setting:FBX_FORMAT2_STEP"], exact=True))
+        check("a_format2_step_left_false_is_no_stop",
+              auto_notes(repo, base, tmp, "step-false", lambda r: settings(r, format2_step=False), ()))
         check("an_unknown_stop_name_blocks", module_reviewed_problems(ROOT)
               + plan(repo, base, tmp, "unknown-extra", lambda r: (stack_unit(r), settings(r, account_open_max=30)),
                      ["pilot-settings:account_open_max"], exact=True))

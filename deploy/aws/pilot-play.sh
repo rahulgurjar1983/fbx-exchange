@@ -7,7 +7,7 @@ for variable in $(compgen -e); do
   esac
 done
 for tool in ansible-playbook aws cat date git mktemp ssh tee wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|account_order_max|order_window|format3_switch|compressed_snapshots|pruned_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan|account_open_max|book_open_max|account_order_max|order_window|format3_switch|format2_step|compressed_snapshots|pruned_snapshots=<value>]... [stack_running=false] [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
 invites_off=false
@@ -45,7 +45,8 @@ for setting in "$@"; do
     compressed_snapshots=*) [[ "$setting" =~ ^compressed_snapshots=(true|false)$ ]] || { echo "compressed_snapshots takes true or false" >&2; exit 1; } ;;
     pruned_snapshots=*) [[ "$setting" =~ ^pruned_snapshots=(true|false)$ ]] || { echo "pruned_snapshots takes true or false" >&2; exit 1; } ;;
     format3_switch=*) [[ "$setting" =~ ^format3_switch=(true|false)$ ]] || { echo "format3_switch takes true or false" >&2; exit 1; } ;;
-    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, account_order_max, order_window, format3_switch, compressed_snapshots, pruned_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
+    format2_step=*) [[ "$setting" =~ ^format2_step=(true|false)$ ]] || { echo "format2_step takes true or false" >&2; exit 1; } ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max, book_open_max, account_order_max, order_window, format3_switch, format2_step, compressed_snapshots, pruned_snapshots, stack_running=false, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")
 done

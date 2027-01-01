@@ -1234,6 +1234,17 @@ impl CustodyEvent {
         self.to_value()
     }
 
+    /// A `house_adjusted` from its body as the journal writes it, `operators` included: the form
+    /// [`CustodyEvent::body_value`] gives (record format 2, section 4). Only the grammar is
+    /// checked here; the signatures are checked against a generation's keys when it is written.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a body outside `house_adjusted`'s grammar.
+    pub fn house_adjusted_from_body(body: &Value) -> Result<Self, JournalError> {
+        house_and_feeds("house_adjusted", body)
+    }
+
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
         if let Some(event) = PilotEvent::parse(kind, value) {
             return Some(event.map(|event| Self::Pilot(Box::new(event))));

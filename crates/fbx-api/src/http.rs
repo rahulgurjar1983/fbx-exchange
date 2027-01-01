@@ -3101,9 +3101,9 @@ type Band = (
 
 /// Whether the journal is mainnet, whether its houses cover the faucet's credits, and its BTC
 /// and USDT rails as `/v1/markets` shows them: each with its network, state, minimum and
-/// finality, and on a mainnet journal the owner-wallet delay (plan 1zp section 2). Nothing about
-/// any account.
-type Venue = (bool, bool, Vec<Value>);
+/// finality, and on a mainnet journal the owner-wallet delay (plan 1zp section 2), and whether
+/// its terms close the faucet by listing no asset. Nothing about any account.
+type Venue = (bool, bool, Vec<Value>, bool);
 
 fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
     let writer = service.writer();
@@ -3130,7 +3130,7 @@ fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
             Some(row)
         })
         .collect();
-    (mainnet, faucet, rails)
+    (mainnet, faucet, rails, writer.faucet_closed())
 }
 
 const MICROS_PER_HOUR: u64 = 3_600_000_000;
@@ -6397,7 +6397,7 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar, (mainnet, faucet, rails), quote, next_batch) =
+    let (reference, collar, (mainnet, faucet, rails, _), quote, next_batch) =
         st.band.rx.borrow().clone();
     let (now, fault) = (st.band.wall)();
     let (outside, outside_reason) = outside_json(quote, now, fault);

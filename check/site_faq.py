@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 from pathlib import Path
@@ -161,6 +162,31 @@ def problems(site=SITE):
     md = (site / "agents.md").read_text(encoding="utf-8")
     if "## Questions people ask" not in md:
         found.append("agents.md has no section 'Questions people ask'")
+    found.extend(faucet_empty_wording(site))
+    return found
+
+
+EMPTY = "until the operators fund it"
+
+
+def faucet_empty_wording(site):
+    found = []
+    engine = source("crates/fbx-core/src/engine.rs")
+    said = re.search(r'Self::FaucetEmpty => "([^"]+)"', engine)
+    if said is None or EMPTY not in said.group(1) or "nothing was credited" not in said.group(1):
+        found.append(f"the exchange's faucet_empty message does not say {EMPTY!r} and 'nothing was credited' (spec 1zzk rule 71)")
+    for path in ("llms.txt", "llms-full.txt"):
+        text = (site / path).read_text(encoding="utf-8")
+        for needle in ("`faucet_empty`", EMPTY, "no guest was made", "POST /v1/guest"):
+            if needle not in text:
+                found.append(f"{path} never says {needle!r} about an empty faucet (spec 1zzk rule 71)")
+    page = (site / "app.js").read_text(encoding="utf-8")
+    line = re.search(r"faucet_empty: \"([^\"]+)\"", page)
+    if line is None or EMPTY not in line.group(1):
+        found.append(f"the page's faucet_empty text does not say {EMPTY!r}")
+    meaning = json.loads((site / "openapi.json").read_text(encoding="utf-8"))["x-refusals"]["faucet_empty"]["meaning"]
+    if EMPTY not in meaning or "POST /v1/guest" not in meaning:
+        found.append(f"openapi.json's faucet_empty meaning does not say {EMPTY!r} and that POST /v1/guest answers it")
     return found
 
 

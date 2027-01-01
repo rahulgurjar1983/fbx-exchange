@@ -5,5 +5,12 @@
     "date": "2027-01-01",
     "reason": "owner 2027-01-01: no owner review needed at pilot stage",
     "rehearsal": "check/auto_input_selftest.py"
+  },
+  {
+    "stop": "format-switch",
+    "evidence_sha256": "2b05ecb8d802c502806d0924c28d2bea18842208e210a32a5c4e631590edea30",
+    "date": "2027-01-01",
+    "reason": "code for the format-2 step and its setting; both settings absent from pilot-settings.json, so no live effect",
+    "rehearsal": "crates/fbx-server/tests (format 1 to 2 to 3 path), CI run 53095776403"
   }
 ]

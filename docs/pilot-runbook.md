@@ -1163,7 +1163,7 @@ stops. Changing `sign_up` between `open` and `invited` in `deploy/aws/pilot-sett
 `AUTO stack` release with one `NOTE sign-up` line. A declaration that is only ADDED (new `pub const` lines whose names hold `FORMAT` or `RULE_VERSION`, every old line still present and unchanged) is not a stop: it prints one `NOTE record-format-added` line that lists the new lines, as the code learns a version it does not yet use. It stays the BLOCKING stop `record-format` when an old line is changed or removed, an added line is in `crates/fbx-server/src/writer.rs` or reuses a name that exists, or a line in `writer.rs` that holds `FORMAT` or `RULE_VERSION` changes. The tool cannot see which value the live writer uses through other code, so a change that makes it use a new version elsewhere is left to review; the first start of a format-3 generation on the pilot (the activation) is still a planned step and is not automatic. All other stops are BLOCKING (record-format and any
 `record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
-protected-line:*, pilot-settings:*, format-switch (the `format3_switch` key of `deploy/aws/pilot-settings.json` changes, on or off), first-backup, writer-path, approval-without-change, approval-invalid, and any future name; an exact approval turns a few of them into a NOTE, see "Approving a planned change"). A BLOCKING stop answers
+protected-line:*, pilot-settings:*, format-switch (the `format3_switch` or `format2_step` key of `deploy/aws/pilot-settings.json` changes, on or off), first-backup, writer-path, approval-without-change, approval-invalid, and any future name; an exact approval turns a few of them into a NOTE, see "Approving a planned change"). A BLOCKING stop answers
 `PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
 `deploy-plan`, titled `deploy-plan: <sha12> cannot deploy` for a PLAN, with the why lines and that
 the only way on is a pull request that removes the cause. An open `deploy-plan` issue of the same
@@ -1804,6 +1804,65 @@ private halves. One kind of key serves both the journal's signed records and rec
    not built yet), so keep the file.
 
 Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
+
+## The format-2 step: funding the faucet's houses (spec 1zzk section 13)
+
+The pilot's journal is record format 1. The format-2 step moves it to format 2 at one start, and
+from then on the faucet pays from two houses that only operator-signed `house_adjusted` records
+fill. The step runs only with a signed file in place, and it applies that file in the same start,
+so the faucet is never empty in between. Nothing here is real money.
+
+The float is 30 days of the exchange's daily ceilings. That is 500 claims through the faucet
+quota plus 200 API guests, so 700 claims a day and 21,000 claims in 30 days:
+
+| House | One claim | Seed (21,000 claims) |
+| --- | --- | --- |
+| BTC | 10,000,000 satoshis (0.1 BTC) | 210,000,000,000 satoshis (2,100 BTC) |
+| USDT | 10,000,000,000 micro-USDT (10,000 USDT) | 210,000,000,000,000 micro-USDT (210,000,000 USDT) |
+
+The owner does steps 1 to 4 on his own computers, with the two operator keys of "Operator keys and
+signed records" above. No agent or server sees a private key: the tool asks ssh-agent for each
+signature.
+
+1. In a checkout of this repository at the release that carries the step, print the two keys'
+   hex: `fbx-operator key ~/.ssh/fbx-operator-1.pub` and the same for key 2. Then run
+   `python3 check/format2_step.py prepare <hex 1> <hex 2> ~/format2`. It writes
+   `~/format2/format2-step.unsigned.json` and the exact bytes to sign, and prints the amounts,
+   the nonces and the arithmetic above. Check the two amounts: `210000000000` (BTC) and
+   `210000000000000` (USDT).
+2. On the first device: `ssh-add -c -t 600 ~/.ssh/fbx-operator-1`, then
+   `python3 check/format2_step.py sign ~/format2 ~/.ssh/fbx-operator-1.pub`, then
+   `ssh-add -d ~/.ssh/fbx-operator-1`. The agent asks before each of the two signatures.
+3. Copy `~/format2` to the second device and do the same with `fbx-operator-2`.
+4. `python3 check/format2_step.py assemble ~/format2`. It matches the four signatures to the two
+   keys, writes `~/format2/format2-step.json` (mode 600) and verifies it. Any time later,
+   `python3 check/format2_step.py verify ~/format2/format2-step.json <hex 1> <hex 2>` says
+   `PASS` for each record. Send `format2-step.json` to the operator; it holds public keys and
+   signatures only.
+5. The operator, on the build machine: `deploy/aws/pilot-ops.sh format2-file format2-step.json`.
+   It verifies the file locally, refuses one that does not verify without reaching the host, and
+   puts it at `/var/lib/fbx/format2-step.json` in the exchange's data directory, mode 600, owned
+   by the exchange's user.
+6. The release that sets `"format2_step": true` in `deploy/aws/pilot-settings.json` is a blocking
+   `format-switch` stop. At its restart the exchange prints one line. `format-2 step: record
+   format 2 started, 2 house funding records applied, snapshot written` is success. `format-2
+   step refused: <check>: <reason>; starting on record format 1` means nothing was written and
+   the exchange serves format 1 as before. Fix the named check and restart.
+7. Check `deploy/aws/pilot-ops.sh health`: `format head generation is record format 2`. The first
+   seal after the step names rule version 1 (the batch that was open), and later seals name 2.
+
+To top the houses up later, run steps 1 to 5 with the same keys, then restart the exchange with
+`format2_step` still on. On a format-2 head the start writes only the records whose nonce is new
+(`format-2 step: the head generation is already record format 2, 2 new house funding records
+applied`). When the houses run out, `POST /v1/faucet` and `POST /v1/guest` answer 409
+`faucet_empty` and create nothing, and `GET /v1/markets` shows `faucet` false.
+
+Trust: at pilot stage the step file is trusted by host access, since only the owner and the
+operator can reach the host (owner's decision, 2027-01-01); binding the file to a gated value,
+such as its hash in the setting, is a before-real-money item.
+
+Rollback: the step raises no reader floor, so the previous release still starts on the format-2
+head. That stops being true only with the format-3 readers-first release (section 12).
 
 ## A Bitcoin payment the node dropped (issue 618)
 

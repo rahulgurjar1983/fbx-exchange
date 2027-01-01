@@ -78,6 +78,12 @@
 //!   finds a record format 2 head start the first record format 3 generation when the preflight
 //!   passes, and says why when it does not (spec 1zzk section 12). Off or unset, a start is what
 //!   it was. The switch is one way; `false` on a format 3 head starts it as it is.
+//! - Optional: `FBX_FORMAT2_STEP`, `true` or `false` (default `false`): `true` lets a start that
+//!   finds a record format 1 head begin the first record format 2 generation from the owner-only
+//!   file `format2-step.json` in `FBX_DATA_DIR`, its rail-free terms and operator-signed faucet
+//!   funding, when the preflight passes, and says why when it does not (spec 1zzk section 13).
+//!   On a format 2 head it writes the file's funding records not yet written. Off or unset, a
+//!   start is what it was.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms, or a Money v0
 //!   mainnet journal's (plan 1zzh V18) (spec 1z): an owner-only JSON file of `operators`,
 //!   `rails`, and `money_v0` on a Money v0 launch. An empty journal is launched at record format
@@ -315,6 +321,7 @@ struct Settings {
     compressed_snapshots: bool,
     pruned_snapshots: bool,
     format3_switch: bool,
+    format2_step: bool,
 }
 
 fn launch_beside(
@@ -893,6 +900,15 @@ impl Settings {
                 Some(other) => {
                     return Err(format!(
                         "FBX_FORMAT3_SWITCH must be true or false, not {other:?}"
+                    ));
+                }
+            },
+            format2_step: match setting("FBX_FORMAT2_STEP")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_FORMAT2_STEP must be true or false, not {other:?}"
                     ));
                 }
             },
@@ -2288,12 +2304,61 @@ async fn trusted_after_the_take(
     Ok(())
 }
 
+/// The format-2 step's input (spec 1zzk rules 63 and 65): refused as `mode` in production,
+/// where the faucet is off, else the step file in the data directory, read as `FBX_LAUNCH_TERMS`
+/// is (no link followed, a regular file of the process's user with no group or other access, at
+/// most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes), or refused as `step-file` naming why.
+fn format2_step_file(s: &Settings) -> Result<fbx_server::Format2Step, (&'static str, String)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !s.faucet {
+        return Err((
+            "mode",
+            "the exchange runs in production, where the faucet is off; the step is for a test-money exchange"
+                .to_owned(),
+        ));
+    }
+    let path = s.data_dir.join(fbx_server::STEP_FILE);
+    let shown = path.display().to_string();
+    let refused = |why: String| ("step-file", why);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| {
+            refused(match (e.kind(), e.raw_os_error()) {
+                (std::io::ErrorKind::NotFound, _) => format!("no file at {shown}"),
+                (_, Some(libc::ELOOP)) => {
+                    format!("{shown} is a symbolic link, which is not followed")
+                }
+                _ => format!("{shown}: {e}"),
+            })
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| refused(format!("{shown}: {e}")))?;
+    let size = launch_terms::check_descriptor(&metadata, rustix::process::geteuid().as_raw())
+        .map_err(|e| refused(format!("{shown} {e}")))?;
+    let max = u64::try_from(fbx_budget::LAUNCH_TERMS_MAX).map_err(|e| refused(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| refused(format!("{shown}: {e}")))?;
+    if u64::try_from(bytes.len()).ok() != Some(size) {
+        return Err(refused(format!(
+            "{shown} changed while it was read: {} bytes, not {size}",
+            bytes.len()
+        )));
+    }
+    fbx_server::Format2Step::parse(&bytes).map_err(|e| refused(format!("{shown}: {e}")))
+}
+
 async fn start_writer(
     db: JournalDb,
     store: SegmentStore,
     clock: &Arc<SystemClock>,
     start: launch_terms::Start,
-    format3_switch: bool,
+    steps: fbx_server::Steps,
 ) -> Result<Writer, String> {
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
@@ -2304,8 +2369,9 @@ async fn start_writer(
         health.synced.then_some((now, health.error_ns))
     };
     match start {
-        launch_terms::Start::AsBefore if format3_switch => {
-            Writer::start_switching_stamped(db, store, generation, now, error_ns, stamp).await
+        launch_terms::Start::AsBefore if steps.format3 || steps.format2.is_some() => {
+            Writer::start_with_steps_stamped(db, store, generation, now, error_ns, stamp, steps)
+                .await
         }
         launch_terms::Start::AsBefore => {
             Writer::start_stamped(db, store, generation, now, error_ns, stamp).await
@@ -2450,7 +2516,11 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let mut writer = Box::pin(start_writer(db, store, &clock, start, s.format3_switch))
+    let steps = fbx_server::Steps {
+        format2: s.format2_step.then(|| format2_step_file(&s)),
+        format3: s.format3_switch,
+    };
+    let mut writer = Box::pin(start_writer(db, store, &clock, start, steps))
         .await?
         .with_archive_breach_marker(&s.data_dir)
         .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;

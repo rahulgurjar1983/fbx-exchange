@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 ops_source="${BASH_SOURCE[0]:-}"
-usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours] | format2-file <file>   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
 house_usage="usage: pilot-ops.sh house-account <name> --out <path> [--resume] [--apply] | <name> --unmark [--apply] | --list"
 sign_ups_a_day=200
 codes_a_day=1000
@@ -23,6 +23,7 @@ known_command() {
     2:stop | 2:start | 2:operator | 2:clear-link | 2:restore-link) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
     2:funnel | 2:agents | 2:errors | 2:visitors) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 720 ] ;;
     2:visitor-day) [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -u -d "$2" +%s >/dev/null 2>&1 ;;
+    2:format2-file-bytes) [[ "$2" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -1071,6 +1072,19 @@ print(f"5xx last hour  front {front}, Kratos {kratos}, exchange {exchange}")
   echo "load           $(cut -d ' ' -f 1-3 /proc/loadavg) on $(nproc) CPUs"
 }
 
+format2_file() {
+  local user file="$work/format2-step.json"
+  user="$(docker inspect -f '{{.Config.User}}' "$exchange")"
+  [[ "$user" =~ ^[0-9]+:[0-9]+$ ]] || fail "the exchange container runs as '$user', not a uid:gid, so the file's owner is unknown"
+  base64 -d <<<"$1" > "$file" || fail "the file did not arrive whole"
+  python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); assert isinstance(d, dict) and set(d) == {"funding", "terms"}' "$file" \
+    || fail "what arrived is not a format-2 step file"
+  chown "$user" "$file"
+  chmod 600 "$file"
+  docker cp -a "$file" "$exchange:/var/lib/fbx/format2-step.json"
+  echo "placed /var/lib/fbx/format2-step.json in the exchange's data directory, mode 600, owner $user; the next start with format2_step on reads it"
+}
+
 leave() {
   local rc=$?
   if [ -n "$own_key" ] && ! revoke_key "$own_key"; then echo "FAIL: the key this command made is still live" >&2; rc=1; fi
@@ -1108,11 +1122,19 @@ here_on_host() {
     visitors) visitors "${2:-24}" ;;
     visitor-day) visitors 24 "$2" ;;
     errors) errors "${2:-24}" ;;
+    format2-file-bytes) format2_file "$2" ;;
   esac
 }
 
 if [ -n "$ops_source" ]; then
   if [ "${1-}" = house-account ]; then shift; house_account "$@"; exit; fi
+  if [ "${1-}" = format2-file ]; then
+    [ "$#" = 2 ] && [ -f "$2" ] || { echo "$usage" >&2; exit 2; }
+    command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+    python3 -I "$(dirname "$ops_source")/../../check/format2_step.py" verify "$2" || { echo "FAIL: $2 is not a signed format-2 step file; nothing was sent" >&2; exit 1; }
+    to_host format2-file-bytes "$(base64 -w 0 < "$2")"
+    exit
+  fi
   known_command "$@" || { echo "$usage" >&2; exit 2; }
   to_host "$@"
 else
