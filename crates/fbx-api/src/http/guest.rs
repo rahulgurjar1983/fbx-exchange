@@ -21,6 +21,7 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "fbx_guest";
+const HOST_COOKIE: &str = "__Host-fbx_guest";
 const LOCKS: usize = 64;
 const LAST_ORDER: &str = "SELECT line::jsonb ->> 'time' FROM journal \
     WHERE (line::jsonb ->> 'account') = $1 AND kind = 'order_accepted' \
@@ -67,12 +68,31 @@ fn idle_seconds() -> i64 {
     i64::try_from(fbx_budget::GUEST_IDLE.as_secs()).unwrap_or(i64::MAX)
 }
 
+fn cookie_seconds() -> i64 {
+    i64::try_from(fbx_budget::GUEST_COOKIE_LIFETIME.as_secs()).unwrap_or(i64::MAX)
+}
+
+struct Slot {
+    kind: &'static str,
+    subject: String,
+    window: String,
+}
+
+enum Admission {
+    Admitted {
+        identity: String,
+        account: AccountId,
+        slots: Vec<Slot>,
+    },
+    Refused(&'static str),
+}
+
 async fn reserve_guest_slots(
     tx: &Transaction<'_>,
     client: IpAddr,
     unit: &str,
     api: bool,
-) -> Result<bool, KeyError> {
+) -> Result<Result<Vec<Slot>, &'static str>, KeyError> {
     let wide = wide_unit(client).map(|ip| ip.to_string());
     let mut limits = if api {
         vec![
@@ -106,21 +126,27 @@ async fn reserve_guest_slots(
             ]);
         }
     }
+    let mut slots = Vec::with_capacity(limits.len());
     for (kind, subject, window, ceiling) in limits {
         let taken = tx
-            .execute(
+            .query_opt(
                 "INSERT INTO guest_quota (kind, subject, window_start, n) \
              VALUES ($1, $2, date_trunc($3, now(), 'UTC'), 1) \
              ON CONFLICT (kind, subject, window_start) DO UPDATE SET n = guest_quota.n + 1 \
-             WHERE guest_quota.n < $4",
+             WHERE guest_quota.n < $4 RETURNING window_start::text",
                 &[&kind, &subject, &window, &ceiling],
             )
             .await?;
-        if taken == 0 {
-            return Ok(false);
-        }
+        let Some(row) = taken else {
+            return Ok(Err(kind));
+        };
+        slots.push(Slot {
+            kind,
+            subject: subject.to_owned(),
+            window: row.get(0),
+        });
     }
-    Ok(true)
+    Ok(Ok(slots))
 }
 
 impl Keys {
@@ -128,7 +154,7 @@ impl Keys {
         &self,
         client: IpAddr,
         cookie: Option<&[u8]>,
-    ) -> Result<Option<String>, KeyError> {
+    ) -> Result<Admission, KeyError> {
         let mut db = self.store().lock().await;
         let tx = db.transaction().await?;
         tx.execute(
@@ -138,10 +164,13 @@ impl Keys {
         .await?;
         let unit = address_unit(client).to_string();
         let api = cookie.is_none();
-        if !reserve_guest_slots(&tx, client, &unit, api).await? {
-            tx.rollback().await?;
-            return Ok(None);
-        }
+        let slots = match reserve_guest_slots(&tx, client, &unit, api).await? {
+            Ok(slots) => slots,
+            Err(kind) => {
+                tx.rollback().await?;
+                return Ok(Admission::Refused(kind));
+            }
+        };
         let raw = signing::hex(&rand::rng().random::<[u8; 16]>());
         let identity = format!(
             "{}-{}-{}-{}-{}",
@@ -176,20 +205,75 @@ impl Keys {
         )
         .await?;
         self.finish(tx).await?;
-        Ok(Some(identity))
+        Ok(Admission::Admitted {
+            identity,
+            account: AccountId::new(drawn),
+            slots,
+        })
+    }
+
+    async fn guest_release(&self, account: AccountId, slots: &[Slot]) -> Result<bool, KeyError> {
+        let bytes = account.get().to_be_bytes();
+        let mut db = self.store().lock().await;
+        let tx = db.transaction().await?;
+        let unfunded = tx
+            .query_opt(
+                "SELECT 1 FROM guest_account WHERE account = $1 AND state = 'active' \
+                 AND NOT claim_reserved FOR UPDATE",
+                &[&bytes.as_slice()],
+            )
+            .await?
+            .is_some();
+        if !unfunded {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM api_guest WHERE account = $1",
+            &[&bytes.as_slice()],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM guest_account WHERE account = $1",
+            &[&bytes.as_slice()],
+        )
+        .await?;
+        for slot in slots {
+            tx.execute(
+                "DELETE FROM guest_quota WHERE kind = $1 AND subject = $2 \
+                 AND window_start = $3::text::timestamptz AND n <= 1",
+                &[&slot.kind, &slot.subject, &slot.window],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE guest_quota SET n = n - 1 WHERE kind = $1 AND subject = $2 \
+                 AND window_start = $3::text::timestamptz AND n > 1",
+                &[&slot.kind, &slot.subject, &slot.window],
+            )
+            .await?;
+        }
+        self.finish(tx).await?;
+        Ok(true)
     }
 
     async fn guest_lookup(&self, cookie: bool, value: &[u8]) -> Result<Option<Guest>, KeyError> {
         let column = if cookie { "cookie_hash" } else { "account" };
+        let lifetime = if cookie {
+            " AND created_at > now() - ($3::bigint * interval '1 second')"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT account, state, activity_at <= now() - {IDLE} \
-             FROM guest_account WHERE {column} = $1 AND state <> 'upgraded'"
+             FROM guest_account WHERE {column} = $1 AND state <> 'upgraded'{lifetime}"
         );
-        self.store()
-            .lock()
-            .await
-            .query_opt(&sql, &[&value, &idle_seconds()])
-            .await?
+        let db = self.store().lock().await;
+        let found = if cookie {
+            db.query_opt(&sql, &[&value, &idle_seconds(), &cookie_seconds()])
+                .await?
+        } else {
+            db.query_opt(&sql, &[&value, &idle_seconds()]).await?
+        };
+        found
             .map(|row| {
                 let state = match (row.get::<_, &str>(1), row.get::<_, bool>(2)) {
                     ("active", false) => StateOf::Active,
@@ -404,14 +488,22 @@ impl Keys {
     }
 }
 
-pub(super) fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn cookie_named<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|part| part.trim().split_once('='))
-        .find_map(|(name, value)| (name == COOKIE).then_some(value))
+        .find_map(|(found, value)| (found == name).then_some(value))
+}
+
+pub(super) fn cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie_named(headers, HOST_COOKIE).or_else(|| cookie_named(headers, COOKIE))
+}
+
+fn old_cookie_only(headers: &HeaderMap) -> bool {
+    cookie_named(headers, HOST_COOKIE).is_none() && cookie_named(headers, COOKIE).is_some()
 }
 
 pub(super) fn is_session(session: &str) -> bool {
@@ -711,6 +803,29 @@ fn origin_ok(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
+fn refused_creation(api: bool) -> ApiError {
+    let error = ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "guest_rate",
+        if api {
+            "too many API guests today; retry at midnight UTC or use the sign-up route"
+        } else {
+            "too many new guests from this network or exchange; try again later"
+        },
+    );
+    if api {
+        let tomorrow = time::OffsetDateTime::now_utc().date().next_day();
+        error
+            .with(
+                "retry_at",
+                json!(tomorrow.map(|day| format!("{day}T00:00:00Z"))),
+            )
+            .with("signup", json!("/#signup"))
+    } else {
+        error
+    }
+}
+
 async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<Response, ApiError> {
     let (payable, closed) = {
         let band = st.band.rx.borrow();
@@ -732,51 +847,64 @@ async fn create(st: &Arc<AppState>, token: Option<&str>, ip: IpAddr) -> Result<R
     }
     st.gate()?;
     let hashed = token.map(digest);
-    let identity = st
+    let admission = st
         .bounded(
             STORE,
             st.keys
                 .create_guest(ip, hashed.as_ref().map(<[u8; 32]>::as_slice)),
         )
-        .await?
-        .ok_or_else(|| {
-            let error = ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "guest_rate",
-                if token.is_none() {
-                    "too many API guests today; retry at midnight UTC or use the sign-up route"
+        .await?;
+    let (identity, guest, slots) = match admission {
+        Admission::Admitted {
+            identity,
+            account,
+            slots,
+        } => (identity, account, slots),
+        Admission::Refused(cap) => {
+            if matches!(cap, "api_day" | "day") {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "kind": "guest_cap",
+                        "route": if token.is_none() { "/v1/guest" } else { "/v1/guest/browser" },
+                        "cap": cap,
+                    })
+                );
+            }
+            return Err(refused_creation(token.is_none()));
+        }
+    };
+    let claim = async {
+        let opening = std::sync::atomic::AtomicBool::new(false);
+        let wait = st
+            .config
+            .sessions
+            .as_ref()
+            .map_or(ANSWER_WAIT, |sessions| sessions.open_wait);
+        let account = st.account_of(&identity, &opening, wait).await?;
+        claim_faucet(st, account, ip, token.is_none())
+            .await
+            .map(|paid| (account, paid))
+            .map_err(|error| {
+                if error.code == "faucet_rate" {
+                    error.with("signup", json!("/#signup"))
                 } else {
-                    "too many new guests from this network or exchange; try again later"
-                },
-            );
-            if token.is_none() {
-                let tomorrow = time::OffsetDateTime::now_utc().date().next_day();
-                error
-                    .with(
-                        "retry_at",
-                        json!(tomorrow.map(|day| format!("{day}T00:00:00Z"))),
-                    )
-                    .with("signup", json!("/#signup"))
-            } else {
-                error
-            }
-        })?;
-    let opening = std::sync::atomic::AtomicBool::new(false);
-    let wait = st
-        .config
-        .sessions
-        .as_ref()
-        .map_or(ANSWER_WAIT, |sessions| sessions.open_wait);
-    let account = st.account_of(&identity, &opening, wait).await?;
-    let paid = claim_faucet(st, account, ip, token.is_none())
-        .await
-        .map_err(|error| {
-            if error.code == "faucet_rate" {
-                error.with("signup", json!("/#signup"))
-            } else {
-                error
-            }
-        })?;
+                    error
+                }
+            })
+    }
+    .await;
+    if !matches!(&claim, Ok((_, paid)) if paid.status().is_success())
+        && !st
+            .bounded(STORE, st.keys.guest_claimed(guest))
+            .await
+            .unwrap_or(true)
+    {
+        let _ = st
+            .bounded(STORE, st.keys.guest_release(guest, &slots))
+            .await;
+    }
+    let (account, paid) = claim?;
     if !paid.status().is_success() {
         return Ok(paid);
     }
@@ -804,28 +932,43 @@ fn guest_client(st: &AppState, headers: &HeaderMap, peer: IpAddr) -> Result<IpAd
     Ok(ip)
 }
 
+fn secure(st: &AppState) -> bool {
+    !st.config
+        .sessions
+        .as_ref()
+        .is_some_and(|s| s.origin.starts_with("http://"))
+}
+
+fn push_cookie(
+    answer: &mut Response,
+    name: &str,
+    token: &str,
+    secure: bool,
+) -> Result<(), ApiError> {
+    let secure = if secure { "; Secure" } else { "" };
+    let age = if token.is_empty() { "; Max-Age=0" } else { "" };
+    let value = header::HeaderValue::from_str(&format!(
+        "{name}={token}; Path=/; HttpOnly; SameSite=Lax{secure}{age}"
+    ))
+    .map_err(|_bad| ApiError::unavailable("the guest session could not be set"))?;
+    answer.headers_mut().append(header::SET_COOKIE, value);
+    Ok(())
+}
+
 pub(super) fn set_cookie(
     st: &AppState,
     answer: &mut Response,
     token: &str,
 ) -> Result<(), ApiError> {
-    let secure = if st
-        .config
-        .sessions
-        .as_ref()
-        .is_some_and(|s| s.origin.starts_with("http://"))
-    {
-        ""
+    if secure(st) {
+        push_cookie(answer, HOST_COOKIE, token, true)?;
+        if token.is_empty() {
+            push_cookie(answer, COOKIE, "", true)?;
+        }
+        Ok(())
     } else {
-        "; Secure"
-    };
-    let age = if token.is_empty() { "; Max-Age=0" } else { "" };
-    let value = header::HeaderValue::from_str(&format!(
-        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax{secure}{age}"
-    ))
-    .map_err(|_bad| ApiError::unavailable("the guest session could not be set"))?;
-    answer.headers_mut().append(header::SET_COOKIE, value);
-    Ok(())
+        push_cookie(answer, COOKIE, token, false)
+    }
 }
 
 pub(super) async fn start_guest(
@@ -867,7 +1010,14 @@ async fn resume_guest(
         .guest_session(sessions, headers, token, Scope::Read)
         .await
     {
-        Ok(_) => Ok(st.keys_answer(json!({"guest": true}))),
+        Ok(_) => {
+            let mut answer = st.keys_answer(json!({"guest": true}));
+            if secure(st) && old_cookie_only(headers) {
+                set_cookie(st, &mut answer, token)?;
+                push_cookie(&mut answer, COOKIE, "", true)?;
+            }
+            Ok(answer)
+        }
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {
             let mut answer = st.error(error);
             set_cookie(st, &mut answer, "")?;

@@ -12,14 +12,18 @@ Spec 1 pins Kratos v26.2.0. The spike checked its
 create identities and inspect, extend or disable existing sessions. Browser login issues a
 session through a credential flow. A passwordless code requires a destination and a passkey
 requires enrolment. The exchange issues an opaque, HttpOnly, SameSite=Lax guest cookie, secure
-on HTTPS, and uses the existing Origin and session CSRF checks. Kratos verifies the email and
+on HTTPS, and uses the existing Origin and session CSRF checks. The cookie ends 30 days after the guest was created, whatever the guest does,
+and the idle rule still applies. One constant, `GUEST_COOKIE_LIFETIME` in fbx-budget, holds the 30
+days. Over HTTPS the cookie is named `__Host-fbx_guest`, with Secure and Path=/ and no Domain. The
+exchange also reads the old name `fbx_guest` until the cookie ends, and any answer that sets a
+cookie sets only the new name and clears the old one. Kratos verifies the email and
 authenticator for full access.
 
 ## 2. Admission and abuse
 
 | Risk | Control |
 | --- | --- |
-| Flooding | Before opening any account, commit shared UTC-hour and UTC-day quotas for the trusted requester network and a UTC-day quota for the exchange. Use the sign-up address units, including the IPv6 wide unit, and limits in fbx-budget. |
+| Flooding | Before opening any account, commit shared UTC-hour and UTC-day quotas for the trusted requester network and a UTC-day quota for the exchange. Use the sign-up address units, including the IPv6 wide unit, and limits in fbx-budget. A creation that the faucet then refuses releases its account and its quota places. A creation whose faucet outcome is unknown keeps both. When the daily exchange quota refuses a creation, the exchange logs one `guest_cap` line, and `pilot-ops.sh agents` counts those lines by day. |
 | Faucet farming | Charge guest claims against the existing competitive network and exchange faucet limits. Reserve one lifetime claim per guest and keep the reservation when the writer outcome is uncertain. |
 | Leaderboard gaming | No guest represents a ranked group. The board lists guests as guest and includes their network evidence and trades in the existing linked-account rules. Retain network evidence when an account upgrades or closes. |
 | Open API abuse | POST /v1/guest creates a funded guest with an ordinary read/trade key and discloses its secret once. Browser creation uses a separate same-origin POST that returns a cookie. Both share quotas, the lower writer open-order cap and normal request limits. Guests cannot use custody or production key routes. |

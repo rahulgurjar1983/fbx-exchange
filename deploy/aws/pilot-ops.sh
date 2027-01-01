@@ -454,6 +454,23 @@ for (day, kind, status, code), n in sorted(refused.items()):
 if not refused:
     print("  none")
 print()
+print("creations refused by the daily exchange quota, by day, route kind and quota (from the guest_cap log lines):")
+capped = collections.Counter()
+for line in open(f"{work}/exchange", errors="replace"):
+    stamp, _, text = line.partition(" ")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}T", stamp):
+        continue
+    try:
+        j = json.loads(text)
+    except ValueError:
+        continue
+    if isinstance(j, dict) and j.get("kind") == "guest_cap" and j.get("cap") in ("api_day", "day"):
+        capped[(stamp[:10], "API" if j.get("route") == "/v1/guest" else "browser", j["cap"])] += 1
+for (day, kind, cap), n in sorted(capped.items()):
+    print(f"  {day} {kind} {cap} {n}")
+if not capped:
+    print("  none")
+print()
 print("machine-readable files fetched by outside clients, by day, file and client family (visitor counter, counted from the day it learned these files):")
 fetched, excluded, split = [], 0, ""
 for row in rows("machine", 4):
