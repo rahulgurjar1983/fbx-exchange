@@ -1402,7 +1402,7 @@ def front_agent_block(run):
             b.fail(f"at {size['width']} px the agent block makes the page scroll sideways by {b.sideways(page)} px")
         seen = len(page.reads)
         page.get_by_role("button", name="Copy the text for your agent").click()
-        expect(page.get_by_role("button", name="Copied")).to_be_visible()
+        expect(page.locator("#front-agent-copy")).to_have_text("Copied")
         if page.evaluate("navigator.clipboard.readText()") != AGENT_TELL:
             b.fail(f"at {size['width']} px the copy button did not copy the text for the agent")
         if len(page.reads) != seen:
