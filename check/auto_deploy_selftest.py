@@ -393,6 +393,7 @@ class Rig:
             aws = self.seed / "deploy" / "aws"
             (aws / "standin.py").write_text(STANDIN)
             (aws / "pilot-rollout.sh").write_text(WRAPPER.format(name="pilot-rollout.sh"))
+            (aws / "rollout" / "approved-stops.json").write_text("[]\n")
             self.release = self.commit("the rollout script stands in for the pilot")
             if real_change is None:
                 self.put(".gitignore", (self.seed / ".gitignore").read_text() + "target-docs-only-change\n")

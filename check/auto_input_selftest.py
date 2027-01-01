@@ -66,6 +66,7 @@ def build(dest):
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, dest / rel)
     settings(dest, sign_up=STANDING["sign_up"])
+    (dest / "deploy" / "aws" / "rollout" / "approved-stops.json").write_text("[]\n")
     (dest / ".github").mkdir(exist_ok=True)
     (dest / ".github" / "CODEOWNERS").write_text("/deploy/aws/rollout/approved-stops.json @rahulgurjar1983\n/.github/CODEOWNERS @rahulgurjar1983\n")
     (dest / ".gitignore").write_text("__pycache__/\n")
