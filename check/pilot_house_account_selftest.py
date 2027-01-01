@@ -7,6 +7,7 @@ import json
 import os
 import re
 import runpy
+import secrets
 import shlex
 import stat
 import subprocess
@@ -14,7 +15,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,7 +26,11 @@ MAKER = "80" + "0" * 28 + "01"
 HIGH = "90" + "0" * 28 + "02"
 LOW = "70" + "0" * 28 + "03"
 PARTIAL = "a0" + "0" * 28 + "04"
-IDENTITIES = {"house-maker": (MAKER, 1), "house-momentum": (HIGH, 2), "house-reverter": (LOW, 3), "house-partial": (PARTIAL, 4)}
+FRESH = "b0" + "0" * 28 + "05"
+IDENTITIES = {"house-maker": (MAKER, 1), "house-momentum": (HIGH, 2), "house-reverter": (LOW, 3), "house-partial": (PARTIAL, 4),
+              "house-fresh": (FRESH, 5)}
+KEY_WRITES_BURST = 5
+NO_ACCOUNT = "0" * 32
 SECRET = "JBSWY3DPEHPK3PXP"
 CREATED = "2026-12-29T10:00:00Z"
 
@@ -132,12 +139,59 @@ def fake_docker(args):
         sys.exit("unexpected docker command")
 
 
+def csrf_of(name):
+    return hmac.new(b"csrf-fixture-key", name.encode(), hashlib.sha256).hexdigest()
+
+
+def keys_route(server, state, method, path, body, headers, session, cookies):
+    people = state["identities"]
+    log = state.setdefault("log", [])
+    log.append(f"{method} {path}")
+    if path == "/auth/self-service/logout/browser":
+        return (200, {"logout_token": "logout-fixture"}) if session else (401, {})
+    if path.startswith("/auth/self-service/logout"):
+        if not session or "token=logout-fixture" not in path:
+            return 401, {}
+        state["signed_out"] = state.get("signed_out", 0) + 1
+        return 204, None
+    if not session:
+        return 401, {"code": "session"}
+    if "aal=2" not in cookies:
+        return 403, {"code": "aal"}
+    account = IDENTITIES[session][0]
+    held = state.setdefault("keys", {}).setdefault(account, [])
+    if method == "GET":
+        return 200, {"keys": [{"id": k["id"], "scope": "trade", "permissions": ["read", "trade"], "withdraw": False,
+                               "ranges": [], "state": k["state"], "addresses": [], "pending": None} for k in held]}
+    if headers.get("Origin") != server.origin or headers.get("X-CSRF-Token") != csrf_of(session):
+        return 403, {"code": "csrf"}
+    writes = state.setdefault("writes", {}).setdefault(account, [])
+    if len(writes) >= KEY_WRITES_BURST:
+        return 429, {"code": "rate"}
+    if method == "POST":
+        if body != {"scope": "trade", "ranges": []} and body != {"scope": "read", "ranges": []}:
+            return 400, {"code": "body"}
+        key = {"id": secrets.token_hex(16), "secret": secrets.token_hex(32), "state": "active"}
+        held.append(key)
+        writes.append("POST")
+        return 200, {"id": key["id"], "secret": key["secret"]}
+    target = next((k for k in held if path == f"/v1/keys/{k['id']}"), None)
+    if target is None:
+        return 404, {"code": "not_found"}
+    target["state"] = "revoked"
+    writes.append("DELETE")
+    return 200, {"done": True}
+
+
 class Public(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         self.answer("GET", {})
+
+    def do_DELETE(self):
+        self.answer("DELETE", {})
 
     def do_POST(self):
         self.answer("POST", json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -149,7 +203,9 @@ class Public(http.server.BaseHTTPRequestHandler):
         cookies = self.headers.get("Cookie", "")
         session = next((n for n in people if f"session={n}" in cookies), None)
         cookie = None
-        if method == "GET" and path.endswith("/browser"):
+        if path.startswith("/v1/keys") or path.startswith("/auth/self-service/logout"):
+            status, out = keys_route(self.server, state, method, self.path, body, self.headers, session, cookies)
+        elif method == "GET" and path.endswith("/browser"):
             kind = path.split("/")[-2]
             assert kind in ("registration", "login", "settings")
             nodes = [{"attributes": {"name": "csrf_token", "value": "csrf-fixture"}}]
@@ -171,7 +227,7 @@ class Public(http.server.BaseHTTPRequestHandler):
             account = IDENTITIES[session][0]
             sql(self.server.pg_env, "identity",
                 f"INSERT INTO account VALUES ('{uuid(session)}', decode('{account}', 'hex'), 'open') ON CONFLICT (identity) DO NOTHING")
-            status, out = 200, {"account": account, "guest": False}
+            status, out = 200, {"account": account, "csrf": csrf_of(session), "guest": False}
         else:
             assert method == "POST" and re.fullmatch(r"flow=[0-9a-f-]{36}", query)
             assert "csrf=flow" in cookies and body["csrf_token"] == "csrf-fixture"
@@ -195,7 +251,9 @@ class Public(http.server.BaseHTTPRequestHandler):
                     offset = mac[-1] & 15
                     codes.add(f"{(int.from_bytes(mac[offset:offset + 4], 'big') & 0x7fffffff) % 1000000:06d}")
                 assert body["totp_code"] in codes
-                if path.endswith("/settings"):
+                if state.get("no_aal2") and path.endswith("/login"):
+                    status = 422
+                elif path.endswith("/settings"):
                     assert not people[session].get("totp")
                     people[session]["totp"] = SECRET
                 else:
@@ -206,7 +264,8 @@ class Public(http.server.BaseHTTPRequestHandler):
         if cookie:
             self.send_header("Set-Cookie", cookie + "; Path=/")
         self.end_headers()
-        self.wfile.write(json.dumps(out).encode())
+        if out is not None:
+            self.wfile.write(json.dumps(out).encode())
 
 
 def sql(env, database, statement):
@@ -309,6 +368,208 @@ def flows(op, env, out, fixture):
     print("PASS: a newer lower id can be marked, the bot is protected, and zero- and two-row updates refuse")
 
 
+def probe_stand_in(base, fixture):
+    def call(method, path, cookie="", headers=None, body=None):
+        req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Cookie": cookie, **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                raw = response.read()
+                return response.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as error:
+            return error.code, None
+
+    me = "session=house-maker"
+    good = {"Origin": base, "X-CSRF-Token": csrf_of("house-maker")}
+    form = {"scope": "trade", "ranges": []}
+    expect(call("POST", "/v1/keys", "", good, form)[0] == 401, "the stand-in made a key without a session")
+    expect(call("POST", "/v1/keys", me, good, form)[0] == 403, "the stand-in made a key for a session below aal2")
+    both = me + "; aal=2"
+    expect(call("POST", "/v1/keys", both, {"Origin": base}, form)[0] == 403, "the stand-in made a key without the CSRF token")
+    expect(call("POST", "/v1/keys", both, {"X-CSRF-Token": csrf_of("house-maker")}, form)[0] == 403, "the stand-in made a key without the origin")
+    expect(call("POST", "/v1/keys", both, {**good, "Origin": "http://evil.test"}, form)[0] == 403, "the stand-in accepted a foreign origin")
+    expect(call("POST", "/v1/keys", both, {**good, "X-CSRF-Token": csrf_of("house-reverter")}, form)[0] == 403,
+           "the stand-in accepted another session's CSRF token")
+    expect(call("POST", "/v1/keys", both, good, {**form, "extra": 1})[0] == 400, "the stand-in accepted an unknown field")
+    status, made = call("POST", "/v1/keys", both, good, form)
+    expect(status == 200 and re.fullmatch("[0-9a-f]{32}", made["id"]) and re.fullmatch("[0-9a-f]{64}", made["secret"]), "the stand-in did not make a key")
+    expect(call("DELETE", f"/v1/keys/{made['id']}", both, {"Origin": base})[0] == 403, "the stand-in revoked without the CSRF token")
+    for _ in range(KEY_WRITES_BURST - 1):
+        expect(call("POST", "/v1/keys", both, good, form)[0] == 200, "the stand-in refused a write inside its limit")
+    expect(call("POST", "/v1/keys", both, good, form)[0] == 429, "the stand-in did not enforce the key-management limit")
+    expect(call("DELETE", f"/v1/keys/{made['id']}", both, good)[0] == 429, "the stand-in did not enforce the limit on revocation")
+    expect(call("GET", "/v1/keys", both)[0] == 200, "the stand-in refused to list keys at its limit")
+    state = json.loads(fixture.read_text())
+    state["keys"].pop(MAKER)
+    state["writes"].pop(MAKER)
+    fixture.write_text(json.dumps(state))
+    print("PASS: the exchange stand-in requires aal2, CSRF and origin for keys, and enforces the key-management limit")
+
+
+class ArgvWatch(threading.Thread):
+    def __init__(self, fixture):
+        super().__init__(daemon=True)
+        self.fixture, self.hit, self.done = fixture, False, threading.Event()
+
+    def secrets(self):
+        try:
+            state = json.loads(self.fixture.read_text())
+        except ValueError:
+            return self.known
+        found = {SECRET}
+        found.update(p["password"] for p in state["identities"].values())
+        found.update(k["secret"] for held in state.get("keys", {}).values() for k in held)
+        self.known = found
+        return found
+
+    def run(self):
+        self.known = {SECRET}
+        while not self.done.is_set():
+            needles = [n.encode() for n in self.secrets()]
+            for pid in (d for d in os.listdir("/proc") if d.isdigit()):
+                try:
+                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+                except OSError:
+                    continue
+                if any(n in cmdline for n in needles):
+                    self.hit = True
+            time.sleep(0.005)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *args):
+        self.done.set()
+        self.join()
+
+
+def read_key_file(path):
+    mode = stat.S_IMODE(path.stat().st_mode)
+    held = json.loads(path.read_text())
+    expect(mode == 0o600 and path.stat().st_uid == os.getuid(), "the key file is not private")
+    expect(set(held) == {"account", "id", "scope", "secret"}, "the key file does not have the fbx_ccxt.keyfile fields")
+    expect(held["account"] == NO_ACCOUNT and held["scope"] == "trade", "the key file has the wrong account or scope")
+    expect(re.fullmatch("[0-9a-f]{32}", held["id"]) and re.fullmatch("[0-9a-f]{64}", held["secret"]), "the key file has an id or secret of the wrong form")
+    return held
+
+
+def keys(op, env, out, fixture):
+    def state():
+        return json.loads(fixture.read_text())
+
+    def run(*args):
+        with ArgvWatch(fixture) as watch:
+            r = op.run("house-account", *args, env=env)
+        expect(not watch.hit, "a password, TOTP secret or key secret reached a process argument")
+        now = state()
+        hidden = [p["password"] for p in now["identities"].values()] + [SECRET] + [k["secret"] for held in now.get("keys", {}).values() for k in held]
+        hidden += [email(n) for n in IDENTITIES]
+        expect(not any(h in r.stdout + r.stderr for h in hidden), "a password, TOTP secret, key secret or address reached output")
+        return r
+
+    def active(account):
+        return [k for k in state().get("keys", {}).get(account, []) if k["state"] == "active"]
+
+    def calls():
+        return len(state().get("log", [])), json.dumps(state().get("writes", {}))
+
+    mom, low = out / "resumed", out / "lower"
+    base = ("house-momentum", "--key", "--credentials", str(mom))
+    target = out / "momentum-key.json"
+
+    before, ssh = calls(), op.ssh_log.read_text()
+    r = run(*base, "--key-out", str(target))
+    expect(r.returncode == 0 and "dry run" in r.stdout and not target.exists() and calls() == before and op.ssh_log.read_text() == ssh,
+           "the key dry run reached the host or the exchange, or wrote a file")
+    r = run(*base, "--key-out", str(target), "--replace-key")
+    expect(r.returncode == 0 and "dry run" in r.stdout and not target.exists() and calls() == before and op.ssh_log.read_text() == ssh,
+           "the replace-key dry run reached the host or the exchange, or wrote a file")
+    for args in [("house-momentum", "--key", "--key-out", str(target), "--apply"),
+                 ("house-momentum", "--key", "--credentials", str(mom), "--apply"),
+                 ("house-momentum", "--key-out", str(target), "--credentials", str(mom), "--apply"),
+                 ("house-momentum", "--replace-key", "--apply"),
+                 (*base, "--key-out", str(target), "--out", str(out / "both"), "--apply"),
+                 (*base, "--key-out", str(target), "--unmark", "--apply")]:
+        r = run(*args)
+        expect(r.returncode != 0 and "usage" in r.stderr and calls() == before and not target.exists(), f"a malformed key command was accepted: {args}")
+    r = run(*base, "--key-out", str(op.config / "public" / "key.json"), "--apply")
+    expect(r.returncode != 0 and "700" in r.stderr and calls() == before, "a key directory that is not mode 700 was accepted")
+    (out / "loose.json").write_text(mom.read_text())
+    (out / "loose.json").chmod(0o644)
+    r = run("house-momentum", "--key", "--credentials", str(out / "loose.json"), "--key-out", str(target), "--apply")
+    expect(r.returncode != 0 and "600" in r.stderr and calls() == before and not target.exists(), "credentials that others can read were accepted")
+    print("PASS: the key dry run changes nothing, and malformed commands, loose directories and loose credentials are refused")
+
+    r = run("house-reverter", "--unmark", "--apply")
+    expect(r.returncode == 0, "the fixture could not unmark the reverter")
+    before = calls()
+    r = run("house-reverter", "--key", "--credentials", str(low), "--key-out", str(out / "reverter-key.json"), "--apply")
+    expect(r.returncode != 0 and "operator" in r.stderr and calls() == before and not (out / "reverter-key.json").exists(),
+           "a key was made for an account that is not marked as an operator's")
+    print("PASS: a key is refused for an unmarked account before any sign-in")
+
+    fixed = state()
+    fixed["no_aal2"] = True
+    fixture.write_text(json.dumps(fixed))
+    before = calls()[1]
+    r = run(*base, "--key-out", str(target), "--apply")
+    expect(r.returncode != 0 and "AAL2" in r.stderr and calls()[1] == before and not target.exists(), "a key was made below aal2")
+    fixed = state()
+    del fixed["no_aal2"]
+    fixture.write_text(json.dumps(fixed))
+    print("PASS: a key is refused when the session does not reach aal2")
+
+    signed_out = state().get("signed_out", 0)
+    r = run(*base, "--key-out", str(target), "--apply")
+    held = read_key_file(target)
+    made = active(HIGH)
+    expect(r.returncode == 0 and len(made) == 1 and held["id"] == made[0]["id"] and held["secret"] == made[0]["secret"]
+           and state()["writes"][HIGH] == ["POST"] and state()["signed_out"] == signed_out + 1,
+           "one apply did not make exactly one trade key, write it, and sign out")
+    original = target.read_text()
+    r = run(*base, "--key-out", str(target), "--apply")
+    expect(r.returncode != 0 and "exists" in r.stderr and target.read_text() == original and state()["writes"][HIGH] == ["POST"],
+           "an existing key file was overwritten or a key was made for it")
+    second = out / "momentum-second.json"
+    signed_out = state()["signed_out"]
+    r = run(*base, "--key-out", str(second), "--apply")
+    expect(r.returncode != 0 and "--replace-key" in r.stderr and not second.exists() and len(active(HIGH)) == 1
+           and state()["writes"][HIGH] == ["POST"] and state()["signed_out"] == signed_out + 1,
+           "a second trade key was made without --replace-key, or the session was left signed in")
+    print("PASS: one key made and saved in the fbx_ccxt key format, overwrite and a second key refused, session signed out, nothing secret shown")
+
+    old = active(HIGH)[0]
+    replaced = out / "momentum-replaced.json"
+    r = run(*base, "--key-out", str(replaced), "--replace-key", "--apply")
+    fresh = read_key_file(replaced)
+    expect(r.returncode == 0 and state()["writes"][HIGH] == ["POST", "DELETE", "POST"] and len(active(HIGH)) == 1
+           and active(HIGH)[0]["id"] == fresh["id"] != old["id"]
+           and next(k for k in state()["keys"][HIGH] if k["id"] == old["id"])["state"] == "revoked",
+           "--replace-key did not revoke the old key and then make one new key")
+    print("PASS: --replace-key revokes the old key, then makes the new one")
+
+    again = out / "momentum-third.json"
+    r = run(*base, "--key-out", str(again), "--replace-key", "--apply")
+    expect(r.returncode == 0 and len(state()["writes"][HIGH]) == KEY_WRITES_BURST, "the fixture did not reach the key-management limit")
+    limited = out / "momentum-limited.json"
+    kept = active(HIGH)
+    r = run(*base, "--key-out", str(limited), "--replace-key", "--apply")
+    expect(r.returncode != 0 and not limited.exists() and active(HIGH) == kept and len(state()["writes"][HIGH]) == KEY_WRITES_BURST,
+           "a key file or key appeared beyond the key-management limit")
+    print("PASS: the key-management limit stops a replacement and leaves no half-made file")
+
+    combined = out / "fresh.json"
+    fresh_key = out / "fresh-key.json"
+    r = run("house-fresh", "--out", str(combined), "--key", "--key-out", str(fresh_key), "--apply")
+    created = json.loads(combined.read_text())
+    held = read_key_file(fresh_key)
+    expect(r.returncode == 0 and created["account"] == FRESH and [k["id"] for k in active(FRESH)] == [held["id"]]
+           and stat.S_IMODE(combined.stat().st_mode) == 0o600,
+           "creating an account with --key did not save its credentials and one key")
+    print("PASS: one command can create a house account and make its key")
+
+
 def main():
     Op = runpy.run_path(str(ROOT / "check" / "pilot_ops_report_selftest.py"))["Op"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -362,6 +623,8 @@ def main():
             sql(env, "kratos", "CREATE TABLE identities (id uuid, traits jsonb, created_at timestamptz)")
             sql(env, "journal", "CREATE TABLE journal (kind text, line text, seq bigint)")
             for name, (account, _) in IDENTITIES.items():
+                if account == FRESH:
+                    continue
                 sql(env, "kratos", f"""INSERT INTO identities VALUES ('{uuid(name)}', '{{"email":"{email(name)}"}}', '{CREATED}')""")
                 if account == PARTIAL:
                     continue
@@ -371,10 +634,13 @@ def main():
             sql(env, "identity", f"INSERT INTO leaderboard_profile(account, operator) VALUES (decode('{MAKER}', 'hex'), true)")
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Public) as server:
                 server.fixture, server.invites, server.pg_env = fixture, invites / "invites", env
+                server.origin = f"http://127.0.0.1:{server.server_port}"
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    flows(op, {**env, "FBX_API_URL": f"http://127.0.0.1:{server.server_port}"}, out, fixture)
+                    flows(op, {**env, "FBX_API_URL": server.origin}, out, fixture)
+                    probe_stand_in(server.origin, fixture)
+                    keys(op, {**env, "FBX_API_URL": server.origin}, out, fixture)
                 finally:
                     server.shutdown()
                     thread.join()
