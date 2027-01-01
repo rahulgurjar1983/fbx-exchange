@@ -20,7 +20,7 @@ replay_pids=256
 role_work_mem=4MB
 role_statement_s=600
 pgc="${FBX_REPLAY_POSTGRES:-fbx-postgres-1}"
-journal_container="$pgc"
+export journal_container="$pgc"
 [[ "$pgc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || { echo "FBX_REPLAY_POSTGRES is not a container name: $pgc" >&2; exit 1; }
 pgdata=/var/lib/postgresql/data
 read_only="-c default_transaction_read_only=on"

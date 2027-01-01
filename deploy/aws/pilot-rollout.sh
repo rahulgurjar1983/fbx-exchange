@@ -719,12 +719,12 @@ invoke_host_script() {
   case "$name" in
     backup | chain | facts | full_replay | pgstate | record | snapshots)
       library="$here/rollout/journal.sh"
-      statement="$(budget_millis HOST_ROLLOUT_JOURNAL_STATEMENT)" &&
-      lock="$(budget_millis HOST_ROLLOUT_JOURNAL_LOCK)" &&
-      rows="$(budget_integer HOST_ROLLOUT_JOURNAL_ROWS)" &&
-      tail="$(budget_integer HOST_ROLLOUT_JOURNAL_TAIL_ROWS)" &&
-      copy="$(budget_integer HOST_ROLLOUT_JOURNAL_COPY_ROWS)" &&
-      wait="$(budget_seconds HOST_ROLLOUT_DUMP_WAIT)" || { echo "FAIL: fbx-budget does not define every rollout journal bound" >&2; return 1; }
+      if ! statement="$(budget_millis HOST_ROLLOUT_JOURNAL_STATEMENT)" || ! lock="$(budget_millis HOST_ROLLOUT_JOURNAL_LOCK)" \
+        || ! rows="$(budget_integer HOST_ROLLOUT_JOURNAL_ROWS)" || ! tail="$(budget_integer HOST_ROLLOUT_JOURNAL_TAIL_ROWS)" \
+        || ! copy="$(budget_integer HOST_ROLLOUT_JOURNAL_COPY_ROWS)" || ! wait="$(budget_seconds HOST_ROLLOUT_DUMP_WAIT)"; then
+        echo "FAIL: fbx-budget does not define every rollout journal bound" >&2
+        return 1
+      fi
       options=(env "FBX_ROLLOUT_JOURNAL_STATEMENT_MS=$statement"
                "FBX_ROLLOUT_JOURNAL_LOCK_MS=$lock" "FBX_ROLLOUT_JOURNAL_ROWS=$rows" "FBX_ROLLOUT_JOURNAL_TAIL_ROWS=$tail"
                "FBX_ROLLOUT_JOURNAL_COPY_ROWS=$copy" "FBX_ROLLOUT_DUMP_WAIT=$wait")

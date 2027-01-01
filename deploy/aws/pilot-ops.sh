@@ -1349,7 +1349,7 @@ journal_dump() {
   lock_pid=$!
   lock_write="${DUMP_LOCK[1]:-}"
   [ -n "$lock_write" ] && [ -n "${DUMP_LOCK[0]:-}" ] || fail "the session holding the journal dump lock did not start"
-  cat -- "$ops_source" >&"$lock_write" 2>/dev/null || fail "the host session for the journal dump lock ended before it read its script"
+  { cat -- "$ops_source" >&"$lock_write"; } 2>/dev/null || fail "the host session for the journal dump lock ended before it read its script"
   if ! IFS= read -r ready <&"${DUMP_LOCK[0]}" || [ "$ready" != "DUMP_LOCK held" ]; then
     fail "the host did not grant the journal dump lock"
   fi

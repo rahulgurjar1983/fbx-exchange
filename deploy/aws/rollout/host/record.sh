@@ -5,8 +5,11 @@ q() { docker exec -i -u postgres fbx-postgres-1 psql -X -At -F '|' -v ON_ERROR_S
 echo "T $(date -u +%FT%T.%3NZ)"
 journal_read record | sed '/^$/d' > "$t/summary"
 head="$(sed -nE 's/^J_HEAD ([0-9]+) count [0-9]+$/\1/p' "$t/summary")"
-[[ "$head" =~ ^[0-9]+$ ]] && ! grep -qE '^J_GEN over-budget' "$t/summary" \
-  || { cat "$t/summary" >&2; echo "FAIL: the rollout could not prove the journal head and generations within its evidence budget" >&2; exit 1; }
+if [[ ! "$head" =~ ^[0-9]+$ ]] || grep -qE '^J_GEN over-budget' "$t/summary"; then
+  cat "$t/summary" >&2
+  echo "FAIL: the rollout could not prove the journal head and generations within its evidence budget" >&2
+  exit 1
+fi
 cat "$t/summary"
 echo "ORDERS_WINDOW first $((head > FBX_ROLLOUT_JOURNAL_ROWS ? head - FBX_ROLLOUT_JOURNAL_ROWS + 1 : 1)) head $head"
 journal_read orders "$head" > "$t/orders"
