@@ -1102,6 +1102,7 @@ if [ -n "$ops_source" ]; then
     command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
     python3 -I "$(dirname "$ops_source")/../../check/format2_step.py" verify "$2" || { echo "FAIL: $2 is not a signed format-2 step file; nothing was sent" >&2; exit 1; }
     to_host format2-file-bytes "$(base64 -w 0 < "$2")"
+    exit
   fi
   known_command "$@" || { echo "$usage" >&2; exit 2; }
   to_host "$@"
