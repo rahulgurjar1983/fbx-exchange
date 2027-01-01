@@ -25298,6 +25298,229 @@ async fn guest_expiry_and_production_refuse_guest_credentials() {
 }
 
 #[tokio::test]
+async fn a_browser_guest_the_faucet_refuses_leaves_no_account_and_no_allowance_place() {
+    let Page { s, write, .. } = page_server(true).await;
+    let origin = page_origin(&write);
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "INSERT INTO competition_faucet (day, kind, subject, n) \
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 'network', '127.0.0.1', $1) \
+         ON CONFLICT (day, kind, subject) DO UPDATE SET n = EXCLUDED.n",
+            &[&i32::try_from(fbx_budget::FAUCET_PER_UNIT).expect("faucet limit")],
+        )
+        .await
+        .expect("the network has reached its daily faucet limit");
+    let (first, second, third) = tokio::join!(
+        browser_guest_from(&s, &origin, None),
+        browser_guest_from(&s, &origin, None),
+        browser_guest_from(&s, &origin, None),
+    );
+    for (status, answer) in [first, second, third] {
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (429, Some("faucet_rate")),
+            "{answer}"
+        );
+    }
+    let guests: i64 = identity
+        .query_one("SELECT count(*) FROM guest_account", &[])
+        .await
+        .expect("a guest count")
+        .get(0);
+    let places: i64 = identity
+        .query_one("SELECT coalesce(sum(n), 0)::bigint FROM guest_quota", &[])
+        .await
+        .expect("a place count")
+        .get(0);
+    assert_eq!(
+        (guests, places),
+        (0, 0),
+        "a refused claim left a guest or a place"
+    );
+    identity
+        .execute("DELETE FROM competition_faucet", &[])
+        .await
+        .expect("the faucet limit is cleared");
+    for _ in 0..fbx_budget::GUESTS_PER_UNIT_HOUR {
+        let (status, answer) = browser_guest_from(&s, &origin, None).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let (status, answer) = browser_guest_from(&s, &origin, None).await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+}
+
+#[tokio::test]
+async fn a_browser_guest_cookie_ends_30_days_after_creation_even_while_the_guest_is_active() {
+    let (s, _sessions) = session_with(&[]).await;
+    let (cookie, auth) = browser_guest_cookie(&s).await;
+    let (key, _) = browser_guest_key(&s, &cookie, &auth).await;
+    let identity = connect(&s.parts.identity_admin).await;
+    identity
+        .execute(
+            "UPDATE guest_account SET created_at = now() - interval '29 days'",
+            &[],
+        )
+        .await
+        .expect("a guest made 29 days ago");
+    let (status, session, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(
+        (status, &session["guest"]),
+        (200, &json!(true)),
+        "{session}"
+    );
+    identity
+        .execute(
+            "UPDATE guest_account SET created_at = now() - interval '30 days 1 minute'",
+            &[],
+        )
+        .await
+        .expect("a guest made over 30 days ago");
+    let (status, ended, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 401, "the cookie outlived its 30 days: {ended}");
+    let (status, headers, _) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            &[("origin", ORIGIN.to_owned()), ("cookie", cookie.clone())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert!(
+        headers["set-cookie"]
+            .to_str()
+            .expect("cleared cookie")
+            .contains("Max-Age=0")
+    );
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "the key follows the idle rule: {balance}");
+}
+
+const SECURE_ORIGIN: &str = "https://fbx.test";
+
+async fn secure_guest_server(sessions: &Sessions) -> Server {
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    let mut config = session_config(&kratos, None);
+    SECURE_ORIGIN.clone_into(&mut config.sessions.as_mut().expect("sessions").origin);
+    serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config,
+    )
+    .await
+}
+
+async fn secure_guest_post(
+    s: &Server,
+    cookie: Option<String>,
+) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+    let mut headers = vec![("origin", SECURE_ORIGIN.to_owned())];
+    headers.extend(cookie.map(|value| ("cookie", value)));
+    s.http
+        .send_with_headers(s.addr, "POST", "/v1/guest/browser", &headers, Vec::new())
+        .await
+}
+
+#[tokio::test]
+async fn a_secure_guest_cookie_has_the_host_prefix_and_the_old_name_is_read_and_replaced() {
+    let s = secure_guest_server(&Arc::default()).await;
+    let (status, headers, body) = secure_guest_post(&s, None).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let set = headers["set-cookie"].to_str().expect("guest cookie");
+    assert!(set.starts_with("__Host-fbx_guest="), "{set}");
+    assert!(set.contains("; Secure"), "{set}");
+    assert!(set.contains("; Path=/"), "{set}");
+    assert!(!set.contains("Domain"), "{set}");
+    let token = set
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .expect("a cookie pair")
+        .1
+        .to_owned();
+    for name in ["__Host-fbx_guest", "fbx_guest"] {
+        let (status, session, _) = s
+            .with_cookie(
+                &format!("{name}={token}"),
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!((status, &session["guest"]), (200, &json!(true)), "{name}");
+    }
+    let (status, headers, _) = secure_guest_post(&s, Some(format!("fbx_guest={token}"))).await;
+    assert_eq!(status, 200);
+    let set: Vec<_> = headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().expect("a cookie").to_owned())
+        .collect();
+    assert!(
+        set.iter()
+            .any(|value| value.starts_with(&format!("__Host-fbx_guest={token};"))),
+        "{set:?}"
+    );
+    assert!(
+        set.iter()
+            .any(|value| value.starts_with("fbx_guest=;") && value.contains("Max-Age=0")),
+        "{set:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_host_prefixed_guest_cookie_is_not_forwarded_to_kratos() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=u1".to_owned(),
+        kratos_session("sess-u1", IDENTITY_X, "aal1", true, true),
+    );
+    let s = secure_guest_server(&sessions).await;
+    let (status, headers, _) = secure_guest_post(&s, None).await;
+    assert_eq!(status, 200);
+    let host = headers["set-cookie"]
+        .to_str()
+        .expect("guest cookie")
+        .split(';')
+        .next()
+        .expect("cookie")
+        .to_owned();
+    let (status, session, _) = s
+        .with_cookie(&host, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{session}");
+    let auth = [
+        ("origin", SECURE_ORIGIN.to_owned()),
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    let (status, attached, _) = s
+        .with_cookie(
+            &format!("ory_kratos_session=u1; {host}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, &attached["guest"]),
+        (200, &json!(true)),
+        "the guest cookie reached Kratos: {attached}"
+    );
+}
+
+#[tokio::test]
 async fn agent_league_api_guest_daily_limits_name_the_retry_and_sign_up() {
     let s = server().await;
     let identity = connect(&s.parts.identity_admin).await;
