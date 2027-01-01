@@ -158,7 +158,7 @@ fake_gh() {
 import json
 import sys
 
-reviews = [{"user": {"login": "rahulgurjar"}, "state": "APPROVED", "commit_id": "@HEAD", "submitted_at": "2027-01-01T00:00:00Z"}] if sys.argv[2] == "owner" else []
+reviews = [{"user": {"login": "rahulgurjar1983"}, "state": "APPROVED", "commit_id": "@HEAD", "submitted_at": "2027-01-01T00:00:00Z"}] if sys.argv[2] == "owner" else []
 pull = {"user": {"login": "builder-bot"}, "head": {"sha": "@HEAD"}, "merged_at": None, "base": {"ref": "main"}}
 world = {"repos/{owner}/{repo}/pulls/7": {"body": pull}, "repos/{owner}/{repo}/pulls/7/reviews": {"body": reviews}}
 open(sys.argv[1], "w").write(json.dumps(world))

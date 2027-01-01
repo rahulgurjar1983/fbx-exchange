@@ -67,7 +67,7 @@ def build(dest):
             shutil.copy(ROOT / rel, dest / rel)
     settings(dest, sign_up=STANDING["sign_up"])
     (dest / ".github").mkdir(exist_ok=True)
-    (dest / ".github" / "CODEOWNERS").write_text("/deploy/aws/rollout/approved-stops.json @rahulgurjar\n")
+    (dest / ".github" / "CODEOWNERS").write_text("/deploy/aws/rollout/approved-stops.json @rahulgurjar1983\n/.github/CODEOWNERS @rahulgurjar1983\n")
     (dest / ".gitignore").write_text("__pycache__/\n")
     git(dest, "init", "-q", "-b", "main")
     return commit(dest, "the release running")
@@ -531,7 +531,8 @@ if rest:
 else:
     print(json.dumps(body))
 '''
-OWNER = "rahulgurjar"
+OWNER = "rahulgurjar1983"
+APPROVALS_PY = "deploy/aws/rollout/approvals.py"
 PULLS = "repos/{owner}/{repo}/pulls/7"
 MERGED_AT = "2027-01-01T00:00:00Z"
 
@@ -570,11 +571,11 @@ def switch_approved(r):
     approve(r, "format-switch", switch_digest())
 
 
-def not_reviewed(repo, base, tmp, label, world, mutate=switch_approved, deploy=False, words=()):
+def not_reviewed(repo, base, tmp, label, world, mutate=switch_approved, deploy=False, words=(), names=("format-switch", "approval-not-reviewed")):
     gh_set(world)
     saved = os.environ.pop("FBX_APPROVAL_PR") if deploy else None
     try:
-        return plan(repo, base, tmp, label, mutate, ["format-switch", "approval-not-reviewed"], exact=True, words=words)
+        return plan(repo, base, tmp, label, mutate, list(names), exact=True, words=words)
     finally:
         gh_set(gh_world())
         if saved:
@@ -607,7 +608,7 @@ def review_cases(repo, base, tmp):
     check("a_code_owner_added_by_the_same_pull_request_does_not_count",
           not_reviewed(repo, base, tmp, "rv-own-owner", gh_world(reviews=[review("builder-bot-2")]),
                        mutate=lambda r: (switch_approved(r), append(r, ".github/CODEOWNERS", "/deploy/aws/rollout/approved-stops.json @builder-bot-2\n")),
-                       words=("not a code owner",)))
+                       words=("not a code owner",), names=("format-switch", "approval-not-reviewed", "approval-rules")))
     no_owners = prepare(repo, base, "rv-no-owners", lambda r: (r / ".github" / "CODEOWNERS").unlink())
     check("a_base_without_a_code_owner_for_the_approval_file_blocks_every_approval",
           plan(repo, no_owners, tmp, "rv-no-owners-range", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("code owner",)))
@@ -645,6 +646,36 @@ def missing_gh(repo, base, tmp):
         return plan(repo, base, tmp, "rv-no-gh", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("could not run gh",))
     finally:
         os.environ["PATH"] = saved
+
+
+def owner_swap(repo):
+    edit(repo, ".github/CODEOWNERS", "/deploy/aws/rollout/approved-stops.json @rahulgurjar1983", "/deploy/aws/rollout/approved-stops.json @builder-bot-2")
+
+
+def rules_digest():
+    part = {"kind": "owners", "path": APPROVALS, "was": ["rahulgurjar1983"], "now": ["builder-bot-2"]}
+    return digest("approval-rules", [part])
+
+
+def rules_cases(repo, base, tmp):
+    swap_approved = lambda r: (owner_swap(r), approve(r, "approval-rules", rules_digest()))
+    check("a_pull_request_that_names_another_code_owner_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-swap", owner_swap, ["approval-rules"], exact=True))
+    gh_set(gh_world(reviews=[review("builder-bot-2")]))
+    check("a_code_owner_change_approved_by_the_login_it_names_blocks",
+          plan(repo, base, tmp, "rl-self", swap_approved, ["approval-rules", "approval-not-reviewed"], exact=True, words=("not a code owner",)))
+    gh_set(gh_world())
+    check("a_code_owner_change_approved_by_the_code_owner_on_the_base_side_passes_as_a_note",
+          approved_note(repo, base, tmp, "rl-owner", swap_approved, f"NOTE approved-stop approval-rules: the owner approved this change (approved {days_ago(0)})"))
+    check("an_edit_of_the_approval_verifier_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-verifier", lambda r: edit(r, APPROVALS_PY, "APPROVAL_DAYS = 14", "APPROVAL_DAYS = 30"), ["approval-rules"], exact=True))
+    check("a_rewording_comment_in_the_code_owners_file_is_no_stop",
+          auto_notes(repo, base, tmp, "rl-comment", lambda r: append(r, ".github/CODEOWNERS", "# the owner reviews the approval file\n"), ()))
+    check("a_code_owner_line_for_the_code_owners_file_that_drops_the_owner_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-drop", lambda r: edit(r, ".github/CODEOWNERS", "/.github/CODEOWNERS @rahulgurjar1983\n", ""), ["approval-rules"], exact=True))
+    bare = prepare(repo, base, "rl-bare", lambda r: (r / APPROVALS_PY).unlink())
+    check("a_range_whose_base_has_no_approval_rules_yet_is_not_an_approval_rules_stop",
+          auto_notes(repo, bare, tmp, "rl-intro", lambda r: (r / APPROVALS_PY).write_text(git(r, "show", f"{base}:{APPROVALS_PY}") + "\n"), ()))
 
 
 def approval_cases(repo, base, tmp):
@@ -726,6 +757,7 @@ def approval_cases(repo, base, tmp):
                         note % "writer-path"))
     evidence_cases(repo, base, tmp)
     review_cases(repo, base, tmp)
+    rules_cases(repo, base, tmp)
 
 
 def committed_approvals_problems():
