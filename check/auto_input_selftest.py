@@ -1,3 +1,5 @@
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -10,9 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TREE = ["deploy", "Dockerfile", "check/fbx_request.py", "check/migrations_additive.py", "check/ci_release_evidence.py", "check/ci_classes.py",
         "check/ci_classes.toml", "check/pilot_rollout_smoke.py", "crates/fbx-io/migrations", "crates/fbx-api/migrations", "crates/fbx-journal/src",
-        "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src"]
+        "crates/fbx-io/src", "crates/fbx-server/src", "crates/fbx-budget/src", "crates/fbx-api/src"]
 GIT_IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
 ALWAYS = ["The stack's settings", "Restart the stack"]
+APPROVAL_DAYS = 14
 STANDING = {"sign_up": "open", "account_open_max": 20, "compressed_snapshots": True}
 UNIT_TASK = "The stack's unit"
 PAGE_TASK = "A rollout runs its own front image, so no page release outlives it"
@@ -63,6 +66,8 @@ def build(dest):
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, dest / rel)
     settings(dest, sign_up=STANDING["sign_up"])
+    (dest / ".github").mkdir(exist_ok=True)
+    (dest / ".github" / "CODEOWNERS").write_text("/deploy/aws/rollout/approved-stops.json @rahulgurjar1983\n/.github/CODEOWNERS @rahulgurjar1983\n")
     (dest / ".gitignore").write_text("__pycache__/\n")
     git(dest, "init", "-q", "-b", "main")
     return commit(dest, "the release running")
@@ -402,6 +407,379 @@ print(answer)
         check(name, [] if sorted(got) == sorted(expected) else [f"expected_changed_tasks is {got}, want {expected}"])
 
 
+APPROVALS = "deploy/aws/rollout/approved-stops.json"
+MAIN_RS = "crates/fbx-api/src/main.rs"
+GRANT = "psql -c 'GRANT EXECUTE ON FUNCTION fbx_append_format_3_s1(bigint, text[]) TO fbx_writer'"
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def digest(stop, parts):
+    return hashlib.sha256(canon({"stop": stop, "evidence": sorted(parts, key=canon)}).encode()).hexdigest()
+
+
+def setting_part(key, was, now):
+    return {"kind": "setting", "key": key, "was": was, "now": now}
+
+
+def file_part(repo, rel):
+    return {"kind": "file", "path": rel, "sha256": hashlib.sha256((repo / rel).read_bytes()).hexdigest()}
+
+
+def days_ago(n):
+    return (datetime.date.today() - datetime.timedelta(days=n)).isoformat()
+
+
+def approve(repo, stop, sha, date=None, reason="the owner approved this change"):
+    path = repo / APPROVALS
+    held = json.loads(path.read_text()) if path.exists() else []
+    held.append({"stop": stop, "evidence_sha256": sha, "date": date or days_ago(0), "reason": reason, "rehearsal": "selftest run 1"})
+    path.write_text(json.dumps(held, indent=2) + "\n")
+
+
+def switch_on(repo):
+    settings(repo, format3_switch=True)
+
+
+def switch_digest():
+    return digest("format-switch", [setting_part("format3_switch", False, True)])
+
+
+def approved_note(repo, base, tmp, label, mutate, line):
+    to = prepare(repo, base, label, mutate)
+    if to is None:
+        return [f"the {label} fixture could not be made"]
+    out = tmp / f"{label}.json"
+    code, stdout, stderr = run(repo, base, to, out)
+    lines = stdout.splitlines()
+    if code != 0 or not lines or lines[0] != "AUTO stack":
+        return [f"want exit 0 and AUTO stack, got exit {code}: {(stdout + stderr).strip()[-400:]}"]
+    if lines.count(line) != 1:
+        return [f"want exactly one line {line!r}, got {lines}"]
+    for script, args in (("input.py", [str(out)]), ("tasks.py", [str(out), to])):
+        c, said = tool(repo, script, *args)
+        if c != 0:
+            return [f"{script} refuses the file (exit {c}): {said}"]
+    return []
+
+
+def evidence_lines(repo, base, to):
+    r = subprocess.run([sys.executable, "-I", str(repo / "deploy" / "aws" / "rollout" / "auto_input.py"), "--evidence", base, to], capture_output=True, text=True)
+    return r.returncode, r.stdout.splitlines(), r.stderr
+
+
+def evidence_cases(repo, base, tmp):
+    to = prepare(repo, base, "evidence", switch_on)
+    code, lines, err = evidence_lines(repo, base, to)
+    want = f"EVIDENCE format-switch {switch_digest()}"
+    check("the_evidence_flag_prints_the_hash_of_a_pending_stop_as_the_runbook_defines_it",
+          [] if code == 0 and lines[:1] == [want] else [f"want exit 0 and first line {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+    code, lines, err = evidence_lines(repo, base, prepare(repo, base, "evidence-none", crates))
+    check("the_evidence_flag_prints_nothing_for_a_range_with_no_approvable_stop",
+          [] if code == 0 and lines == [] else [f"want exit 0 and no lines, got exit {code}: {lines[:3]} {err[-200:]}"])
+    terms = prepare(repo, base, "evidence-terms", launch_terms)
+    code, lines, err = evidence_lines(repo, base, terms)
+    want = f"EVIDENCE launch-terms {digest('launch-terms', [file_part(repo, 'deploy/aws/launch-terms.sh')])}"
+    check("the_evidence_of_a_launch_terms_stop_is_the_hash_of_each_changed_file",
+          [] if code == 0 and lines[:1] == [want] else [f"want {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+    record = prepare(repo, base, "evidence-record", record_format)
+    code, lines, err = evidence_lines(repo, base, record)
+    old, new = "pub const RECORD_FORMAT: u64 = 1;", "pub const RECORD_FORMAT: u64 = 2;"
+    part = {"kind": "lines", "removed": [f"crates/fbx-journal/src/record.rs:{old}"], "added": [f"crates/fbx-journal/src/record.rs:{new}"]}
+    want = f"EVIDENCE record-format {digest('record-format', [part])}"
+    check("the_evidence_of_a_record_format_stop_is_its_removed_and_added_declaration_lines",
+          [] if code == 0 and lines[:1] == [want] else [f"want {want!r}, got exit {code}: {lines[:3]} {err[-200:]}"])
+
+
+def garbage(repo, base, tmp):
+    to = prepare(repo, base, "ap-garbage", lambda r: (r / APPROVALS).write_text("{not json"))
+    out = tmp / "ap-garbage.json"
+    code, stdout, stderr = run(repo, base, to, out)
+    if code != 2 or stdout.strip() or not stderr.startswith("FAIL: ") or out.exists():
+        return [f"want exit 2, nothing on stdout and a FAIL line, got exit {code}: {(stdout + stderr).strip()[:300]}"]
+    return []
+
+
+FAKE_GH = '''import fnmatch, json, os, subprocess, sys
+args = sys.argv[1:]
+def die(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+if len(args) < 2 or args[0] != "api" or not args[1].startswith("repos/{owner}/{repo}/"):
+    die("gh: this stand-in takes api repos/{owner}/{repo}/... only")
+rest = args[2:]
+if rest not in ([], ["--paginate", "--jq", ".[] | tojson"]):
+    die("gh: unknown flag " + " ".join(rest))
+answers = json.load(open(os.environ["FAKE_GH"]))
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+for pattern, answer in answers.items():
+    if fnmatch.fnmatch(args[1], pattern):
+        break
+else:
+    die("gh: Not Found (HTTP 404)")
+if "error" in answer:
+    die(answer["error"])
+if "raw" in answer:
+    print(answer["raw"])
+    sys.exit(0)
+body = json.loads(json.dumps(answer["body"]).replace("@HEAD", head))
+if rest:
+    for item in body:
+        print(json.dumps(item))
+else:
+    print(json.dumps(body))
+'''
+OWNER = "rahulgurjar1983"
+APPROVALS_PY = "deploy/aws/rollout/approvals.py"
+PULLS = "repos/{owner}/{repo}/pulls/7"
+MERGED_AT = "2027-01-01T00:00:00Z"
+
+
+def review(login=OWNER, state="APPROVED", commit="@HEAD"):
+    return {"user": {"login": login}, "state": state, "commit_id": commit, "submitted_at": MERGED_AT}
+
+
+def gh_world(reviews=None, author="builder-bot", head="@HEAD", merged=None, listed=None, **answers):
+    pull = {"user": {"login": author}, "head": {"sha": head}, "merged_at": merged, "base": {"ref": "main"}}
+    world = {PULLS: {"body": pull}, PULLS + "/reviews": {"body": [review()] if reviews is None else reviews},
+             "repos/{owner}/{repo}/commits/*/pulls": {"body": [{**pull, "number": 7, "merged_at": MERGED_AT}] if listed is None else listed}}
+    for path, answer in answers.items():
+        world[{"pull": PULLS, "reviews_answer": PULLS + "/reviews", "commit_pulls": "repos/{owner}/{repo}/commits/*/pulls"}[path]] = answer
+    return world
+
+
+def gh_set(world):
+    Path(os.environ["FAKE_GH"]).write_text(json.dumps(world))
+
+
+def gh_install(tmp):
+    bin_dir = tmp / "gh-bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / "gh"
+    fake.write_text(f"#!{sys.executable} -I\n{FAKE_GH}")
+    fake.chmod(0o755)
+    os.environ["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    os.environ["FAKE_GH"] = str(tmp / "fake-gh.json")
+    os.environ["FBX_APPROVAL_PR"] = "7"
+    gh_set(gh_world())
+
+
+def switch_approved(r):
+    switch_on(r)
+    approve(r, "format-switch", switch_digest())
+
+
+def not_reviewed(repo, base, tmp, label, world, mutate=switch_approved, deploy=False, words=(), names=("format-switch", "approval-not-reviewed")):
+    gh_set(world)
+    saved = os.environ.pop("FBX_APPROVAL_PR") if deploy else None
+    try:
+        return plan(repo, base, tmp, label, mutate, list(names), exact=True, words=words)
+    finally:
+        gh_set(gh_world())
+        if saved:
+            os.environ["FBX_APPROVAL_PR"] = saved
+
+
+def review_cases(repo, base, tmp):
+    note = f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(0)})"
+    cases = (
+        ("approved_by_someone_who_is_not_a_code_owner", gh_world(reviews=[review("builder-bot-2")]), ("no approving review counts", "not a code owner")),
+        ("approved_by_the_author_of_the_pull_request", gh_world(reviews=[review(OWNER)], author=OWNER), ("author",)),
+        ("approved_on_an_older_commit", gh_world(reviews=[review(commit="0" * 40)]), ("older commit than the head commit",)),
+        ("a_dismissed_review", gh_world(reviews=[review(state="DISMISSED")]), ("no approving review",)),
+        ("an_approval_followed_by_a_change_request", gh_world(reviews=[review(), review(state="CHANGES_REQUESTED")]), ("no approving review",)),
+        ("only_a_comment", gh_world(reviews=[review(state="COMMENTED")]), ("no approving review",)),
+        ("no_review_at_all", gh_world(reviews=[]), ("no approving review",)),
+        ("a_pull_request_head_that_is_not_the_range_head", gh_world(head="1" * 40), ("is not the range head",)),
+        ("an_api_error_on_the_pull_request", gh_world(pull={"error": "gh: HTTP 502"}), ("502",)),
+        ("an_api_error_on_the_reviews", gh_world(reviews_answer={"error": "gh: HTTP 500"}), ("500",)),
+        ("an_answer_that_is_not_json", gh_world(pull={"raw": "<html>"}), ("answer is not JSON",)),
+        ("an_answer_of_the_wrong_shape", gh_world(pull={"body": {"user": 1}}), ("unexpected shape",)),
+    )
+    for name, world, words in cases:
+        check(f"an_approval_reviewed_as_{name}_blocks_as_approval_not_reviewed",
+              not_reviewed(repo, base, tmp, f"rv-{name[:24]}", world, words=words))
+    check("an_approval_the_owner_reviewed_on_the_head_commit_passes_as_a_note",
+          approved_note(repo, base, tmp, "rv-ok", switch_approved, note))
+    check("an_approval_without_the_gh_cli_blocks_as_approval_not_reviewed",
+          missing_gh(repo, base, tmp))
+    check("a_code_owner_added_by_the_same_pull_request_does_not_count",
+          not_reviewed(repo, base, tmp, "rv-own-owner", gh_world(reviews=[review("builder-bot-2")]),
+                       mutate=lambda r: (switch_approved(r), append(r, ".github/CODEOWNERS", "/deploy/aws/rollout/approved-stops.json @builder-bot-2\n")),
+                       words=("not a code owner",), names=("format-switch", "approval-not-reviewed", "approval-rules")))
+    no_owners = prepare(repo, base, "rv-no-owners", lambda r: (r / ".github" / "CODEOWNERS").unlink())
+    check("a_base_without_a_code_owner_for_the_approval_file_blocks_every_approval",
+          plan(repo, no_owners, tmp, "rv-no-owners-range", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("code owner",)))
+    check("a_merged_pull_request_found_from_the_commit_that_added_the_entry_passes_at_deploy_time",
+          deploy_mode(approved_note, repo, base, tmp, "rv-deploy-ok", switch_approved, note, world=gh_world(merged=MERGED_AT)))
+    for name, world, words in (
+        ("a_commit_with_no_pull_request", gh_world(listed=[], merged=MERGED_AT), ("no merged pull request",)),
+        ("an_api_error_while_finding_the_pull_request", gh_world(commit_pulls={"error": "gh: HTTP 403"}), ("403",)),
+        ("a_pull_request_that_was_never_merged", gh_world(listed=[{"number": 7, "merged_at": None, "base": {"ref": "main"}, "user": {"login": "builder-bot"}, "head": {"sha": "@HEAD"}}]),
+         ("no merged pull request",)),
+        ("a_merged_pull_request_with_no_owner_review", gh_world(reviews=[], merged=MERGED_AT), ("no approving review",)),
+    ):
+        check(f"at_deploy_time_{name}_blocks_as_approval_not_reviewed",
+              not_reviewed(repo, base, tmp, f"rv-dep-{name[:18]}", world, deploy=True, words=words))
+    gh_set(gh_world())
+
+
+def deploy_mode(fn, repo, base, tmp, label, mutate, line, world):
+    gh_set(world)
+    saved = os.environ.pop("FBX_APPROVAL_PR")
+    try:
+        return fn(repo, base, tmp, label, mutate, line)
+    finally:
+        os.environ["FBX_APPROVAL_PR"] = saved
+        gh_set(gh_world())
+
+
+def missing_gh(repo, base, tmp):
+    saved = os.environ["PATH"]
+    (tmp / "empty-bin").mkdir(exist_ok=True)
+    os.environ["PATH"] = str(tmp / "empty-bin")
+    if not (tmp / "empty-bin" / "git").exists():
+        (tmp / "empty-bin" / "git").symlink_to(shutil.which("git", path=saved))
+    try:
+        return plan(repo, base, tmp, "rv-no-gh", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("could not run gh",))
+    finally:
+        os.environ["PATH"] = saved
+
+
+def owner_swap(repo):
+    edit(repo, ".github/CODEOWNERS", "/deploy/aws/rollout/approved-stops.json @rahulgurjar1983", "/deploy/aws/rollout/approved-stops.json @builder-bot-2")
+
+
+def rules_digest():
+    part = {"kind": "owners", "path": APPROVALS, "was": ["rahulgurjar1983"], "now": ["builder-bot-2"]}
+    return digest("approval-rules", [part])
+
+
+def rules_cases(repo, base, tmp):
+    swap_approved = lambda r: (owner_swap(r), approve(r, "approval-rules", rules_digest()))
+    check("a_pull_request_that_names_another_code_owner_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-swap", owner_swap, ["approval-rules"], exact=True))
+    gh_set(gh_world(reviews=[review("builder-bot-2")]))
+    check("a_code_owner_change_approved_by_the_login_it_names_blocks",
+          plan(repo, base, tmp, "rl-self", swap_approved, ["approval-rules", "approval-not-reviewed"], exact=True, words=("not a code owner",)))
+    gh_set(gh_world())
+    check("a_code_owner_change_approved_by_the_code_owner_on_the_base_side_passes_as_a_note",
+          approved_note(repo, base, tmp, "rl-owner", swap_approved, f"NOTE approved-stop approval-rules: the owner approved this change (approved {days_ago(0)})"))
+    check("an_edit_of_the_approval_verifier_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-verifier", lambda r: edit(r, APPROVALS_PY, "APPROVAL_DAYS = 14", "APPROVAL_DAYS = 30"), ["approval-rules"], exact=True))
+    check("a_rewording_comment_in_the_code_owners_file_is_no_stop",
+          auto_notes(repo, base, tmp, "rl-comment", lambda r: append(r, ".github/CODEOWNERS", "# the owner reviews the approval file\n"), (), want_class="page"))
+    check("a_code_owner_line_for_the_code_owners_file_that_drops_the_owner_is_an_approval_rules_stop",
+          plan(repo, base, tmp, "rl-drop", lambda r: edit(r, ".github/CODEOWNERS", "/.github/CODEOWNERS @rahulgurjar1983\n", ""), ["approval-rules"], exact=True))
+    bare = prepare(repo, base, "rl-bare", lambda r: (r / APPROVALS_PY).unlink())
+    check("a_range_whose_base_has_no_approval_rules_yet_is_not_an_approval_rules_stop",
+          auto_notes(repo, bare, tmp, "rl-intro", lambda r: (r / APPROVALS_PY).write_text(git(r, "show", f"{base}:{APPROVALS_PY}") + "\n"), ()))
+
+
+def approval_cases(repo, base, tmp):
+    gh_install(tmp)
+    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)})"
+    check("an_exact_approval_lets_the_format_switch_stop_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-exact", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest())), note % "format-switch"))
+    check("an_exact_approval_of_a_launch_terms_change_lets_it_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-terms",
+                        lambda r: (launch_terms(r), approve(r, "launch-terms", digest("launch-terms", [file_part(r, "deploy/aws/launch-terms.sh")]))), note % "launch-terms"))
+    record_part = {"kind": "lines", "removed": ["crates/fbx-journal/src/record.rs:pub const RECORD_FORMAT: u64 = 1;"],
+                   "added": ["crates/fbx-journal/src/record.rs:pub const RECORD_FORMAT: u64 = 2;"]}
+    check("an_exact_approval_of_a_record_format_change_lets_it_through_as_a_note",
+          approved_note(repo, base, tmp, "ap-record", lambda r: (record_format(r), approve(r, "record-format", digest("record-format", [record_part]))), note % "record-format"))
+    limit = digest("pilot-settings:account_open_max", [setting_part("account_open_max", 20, 30)])
+    check("an_approval_of_one_limit_value_does_not_pass_a_different_value",
+          plan(repo, base, tmp, "ap-value", lambda r: (settings(r, account_open_max=40), approve(r, "pilot-settings:account_open_max", limit)),
+               ["pilot-settings:account_open_max", "approval-without-change"], exact=True))
+    phase_on = lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", "default(false) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH",
+                              "default(true) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH")
+    inputs_default = lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "that: format3_switch is not defined or (format3_switch | string)",
+                                    "that: format3_switch is not defined or (format3_switch | default('true') | string)")
+    check("an_approval_does_not_cover_an_extra_changed_line_for_the_same_stop",
+          plan(repo, base, tmp, "ap-extra-line", lambda r: (switch_on(r), inputs_default(r), approve(r, "format-switch", switch_digest())),
+               ["format-switch", "approval-without-change"], exact=True))
+    check("an_approval_does_not_cover_an_extra_changed_key",
+          plan(repo, base, tmp, "ap-extra-key", lambda r: (switch_on(r), settings(r, account_open_max=30), approve(r, "format-switch", switch_digest())),
+               ["pilot-settings:account_open_max"], exact=True))
+    check("an_approval_of_a_different_file_hash_does_not_pass_a_launch_terms_change",
+          plan(repo, base, tmp, "ap-file", lambda r: (launch_terms(r), approve(r, "launch-terms", "0" * 64)), ["launch-terms", "approval-without-change"], exact=True))
+    check("an_approval_older_than_fourteen_days_does_not_pass_the_stop",
+          plan(repo, base, tmp, "ap-expired", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(15))), ["format-switch"], exact=True,
+               words=("outside the 14 days an approval lasts",)))
+    check("an_approval_dated_fourteen_days_ago_still_passes_the_stop",
+          approved_note(repo, base, tmp, "ap-fourteen", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(14))),
+                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)})"))
+    check("an_approval_alone_changes_nothing_and_blocks",
+          plan(repo, base, tmp, "ap-alone", lambda r: approve(r, "format-switch", switch_digest()), ["approval-without-change"], exact=True))
+    held = prepare(repo, base, "ap-held", lambda r: approve(r, "format-switch", switch_digest()))
+    check("an_approval_already_in_the_release_before_the_range_does_not_pass_a_later_change",
+          plan(repo, held, tmp, "ap-later", switch_on, ["format-switch"], exact=True,
+               words=("already in the last release and approves nothing again",)))
+    check("an_approval_that_matches_nothing_in_the_range_is_reported_as_a_note",
+          auto_notes(repo, held, tmp, "ap-unused", crates, ["unused approval"]))
+    check("an_approval_for_a_stop_that_has_no_evidence_is_invalid_and_the_stop_still_blocks",
+          plan(repo, base, tmp, "ap-wipe", lambda r: (wipe_run(r), approve(r, "wipe", "1" * 64)), ["wipe", "approval-invalid"]))
+    check("an_approval_file_that_is_not_json_exits_2",
+          garbage(repo, base, tmp))
+    check("an_approval_entry_with_a_missing_field_is_invalid",
+          plan(repo, base, tmp, "ap-field", lambda r: (r / APPROVALS).write_text(json.dumps([{"stop": "format-switch", "date": days_ago(0)}])), ["approval-invalid"], exact=True))
+    for name, label, mutate in (
+        ("a_play_input_rule_that_gives_the_format_switch_a_value_is_a_format_switch_stop", "place-inputs", inputs_default),
+        ("the_play_script_taking_a_different_format_switch_value_is_a_format_switch_stop", "place-play-sh",
+         lambda r: edit(r, "deploy/aws/pilot-play.sh", "^format3_switch=(true|false)$", "^format3_switch=(true|false|yes)$")),
+        ("the_server_reading_the_format_switch_variable_with_a_new_default_is_a_format_switch_stop", "place-server",
+         lambda r: edit(r, MAIN_RS, 'FBX_FORMAT3_SWITCH")?.as_deref() {\n                None | Some("false") => false,\n                Some("true") => true,',
+                        'FBX_FORMAT3_SWITCH")?.as_deref() {\n                None | Some("true") => true,\n                Some("false") => false,')),
+        ("a_new_reader_of_the_format_switch_variable_in_the_server_crate_is_a_format_switch_stop", "place-new-reader",
+         lambda r: append(r, "crates/fbx-server/src/book.rs", '\nconst SWITCH: &str = "FBX_FORMAT3_SWITCH";\n')),
+    ):
+        check(name, plan(repo, base, tmp, label, mutate, ["format-switch"], exact=True))
+    check("a_play_template_that_defaults_the_format_switch_on_is_a_format_switch_stop_no_approval_can_clear",
+          plan(repo, base, tmp, "place-phase", lambda r: (phase_on(r), approve(r, "format-switch", digest("format-switch", []))),
+               ["format-switch", "unclassifiable-settings", "approval-without-change"], exact=True))
+    check("the_compose_file_giving_the_format_switch_a_value_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-compose", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT3_SWITCH:\n", '      FBX_FORMAT3_SWITCH: "true"\n'), ["format-switch"]))
+    check("a_comment_in_the_server_crate_that_names_the_format_switch_is_no_stop",
+          auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`FBX_FORMAT3_SWITCH`, `true` or `false` (default `false`)", "`FBX_FORMAT3_SWITCH`, `true` or `false` (the default is `false`)"), ()))
+    check("a_play_task_that_writes_the_reader_floor_is_a_writer_path_stop",
+          plan(repo, base, tmp, "writer-floor",
+               lambda r: append(r, "deploy/aws/rollout/host/disk.sh", "docker exec fbx-postgres-1 psql -d journal -c 'INSERT INTO schema_floor VALUES (28)'\n"),
+               ["writer-path"], exact=True))
+    check("a_host_script_that_grants_the_writer_an_append_function_is_a_writer_path_stop",
+          plan(repo, base, tmp, "writer-grant", lambda r: append(r, "deploy/aws/pilot-smoke-cleanup.sh", GRANT + "\n"), ["writer-path"], exact=True))
+    grant_part = {"kind": "lines", "removed": [], "added": [f"deploy/aws/rollout/host/disk.sh:{GRANT}"]}
+    check("an_exact_approval_lets_a_writer_path_stop_through_as_a_note",
+          approved_note(repo, base, tmp, "writer-approved",
+                        lambda r: (append(r, "deploy/aws/rollout/host/disk.sh", GRANT + "\n"), approve(r, "writer-path", digest("writer-path", [grant_part]))),
+                        note % "writer-path"))
+    evidence_cases(repo, base, tmp)
+    review_cases(repo, base, tmp)
+    rules_cases(repo, base, tmp)
+
+
+def committed_approvals_problems():
+    path = ROOT / APPROVALS
+    try:
+        held = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        return [f"{APPROVALS} is not readable JSON: {e}"]
+    if not isinstance(held, list):
+        return [f"{APPROVALS} should hold a list"]
+    problems = []
+    for entry in held:
+        try:
+            age = (datetime.date.today() - datetime.date.fromisoformat(entry["date"])).days
+        except (KeyError, TypeError, ValueError):
+            problems.append(f"an entry has no readable date: {entry!r}")
+            continue
+        if age > APPROVAL_DAYS:
+            problems.append(f"the approval of {entry.get('stop')} is {age} days old; approvals last {APPROVAL_DAYS} days, remove it")
+    return problems
+
+
 def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
@@ -712,6 +1090,8 @@ def main():
                 problems.append(f"{label} should exit 2 with neither AUTO nor PLAN and say usage or FAIL, got exit {code}: {(stdout + stderr).strip()[:200]}")
         check("usage_errors_unknown_commits_an_empty_range_and_a_from_that_is_not_an_ancestor_exit_2", problems)
         registry_cases(repo, base, tmp)
+        approval_cases(repo, base, tmp)
+        check("the_committed_approval_file_holds_no_entry_older_than_the_approval_window", committed_approvals_problems())
     failed = 0
     for name, problems in results:
         print(f"{'FAIL' if problems else 'PASS'} {name}" + (f": {'; '.join(problems)}" if problems else ""))
