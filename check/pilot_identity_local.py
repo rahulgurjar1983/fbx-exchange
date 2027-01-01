@@ -390,6 +390,13 @@ def password_reset(stack, keys):
     check("L.3", "lost_password_reset_keeps_the_same_account_and_balance", problems)
 
 
+def safe_tail(text, secrets_seen):
+    for value in secrets_seen:
+        text = text.replace(value, "[redacted]")
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1][:300] if lines else "no stderr"
+
+
 def house_resume(stack):
     name = "house-partial"
     result = "house_resume_verifies_an_unverified_operator_and_opens_the_account"
@@ -413,7 +420,7 @@ def house_resume(stack):
                        env=env, capture_output=True, text=True, timeout=300, check=False)
     problems = []
     if r.returncode != 0:
-        detail = "Kratos did not verify the operator address" if "Kratos did not verify the operator address" in r.stderr else f"house-create exited {r.returncode}"
+        detail = "Kratos did not verify the operator address" if "Kratos did not verify the operator address" in r.stderr else f"house-create exited {r.returncode}: {safe_tail(r.stderr, [address, previous])}"
         problems.append(detail)
     else:
         saved = json.loads(r.stdout)
