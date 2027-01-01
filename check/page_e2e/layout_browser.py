@@ -1588,6 +1588,17 @@ HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/do
                 ("/market/", "Market", True)]
 
 
+HEADER_LINKS = """nav => [...nav.querySelectorAll("a")].filter((a) => !a.hidden && a.getClientRects().length).map((a) => ({
+    text: a.textContent.trim(), href: a.getAttribute("href").split("?v=")[0],
+    current: a.getAttribute("aria-current") === "page", height: a.getBoundingClientRect().height}))"""
+
+
+def header_links(page, nav, settled=True):
+    if settled:
+        expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
+    return [(row["text"], row["href"], row["current"], row["height"]) for row in nav.evaluate(HEADER_LINKS)]
+
+
 def header_links_are_read_in_one_moment(run):
     ctx, page = run.context(viewport=DESKTOP)
     held = []
@@ -1636,13 +1647,13 @@ def shared_header_matches(run):
                 page.locator("details.sitemenu summary").click()
                 nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav).to_be_visible()
-            links = nav.get_by_role("link")
-            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+            rows = header_links(page, nav)
+            seen = [(text, href) for text, href, _, _ in rows]
             wanted = SITE_PRIMARY if use_inline else SITE_PRIMARY + SITE_API
             wanted_marked = [current]
-            marked = nav.locator('a[aria-current="page"]').all_text_contents()
+            marked = [text for text, _, is_current, _ in rows if is_current]
             sideways = page.evaluate(NO_SIDEWAYS)
-            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            small = [text for text, _, _, height in rows if height < b.TARGET_PX - 0.5]
             if seen != wanted or marked != wanted_marked or sideways > 0 or small:
                 problems.append(f"shared header: {path} at {size['width']} px: links {seen}, current {marked} (wanted {wanted_marked}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
