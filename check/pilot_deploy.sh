@@ -324,20 +324,20 @@ for refused in format3_switch=yes format3_switch=TRUE format3_switch= format3_sw
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
 echo "PASS: pilot-play.sh passes format3_switch only as true or false and refuses any other value before the play"
-for allowed in format2_step=true format2_step=false; do
+for allowed in format2_step=$(printf 'a1%.0s' $(seq 32)); do
   : > "$fake/log"
   as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$allowed" > "$fake/out" \
     || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused the break variable $allowed" >&2; exit 1; }
   grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e $allowed" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -e $allowed to the play" >&2; exit 1; }
 done
-for refused in format2_step=yes format2_step=TRUE format2_step= format2_step; do
+for refused in format2_step=yes format2_step=true format2_step=false format2_step=$(printf 'A1%.0s' $(seq 32)) format2_step=$(printf 'a1%.0s' $(seq 31)) format2_step= format2_step; do
   : > "$fake/log"
   if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$refused" > "$fake/out" 2>&1; then
     echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1
   fi
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
-echo "PASS: pilot-play.sh passes format2_step only as true or false and refuses any other value before the play"
+echo "PASS: pilot-play.sh passes format2_step only as 64 lower-case hex and refuses any other value before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
 for missing in fbx-exchange fbx-front; do
   : > "$fake/log"

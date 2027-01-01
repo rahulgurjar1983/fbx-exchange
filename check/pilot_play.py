@@ -491,27 +491,24 @@ def format3_switch(cert, prod):
 
 def format2_step(cert, prod):
     problems = []
+    step_hash = "a1" * 32
     for phase, host in (("certification", cert), ("production", prod)):
         if "FBX_FORMAT2_STEP" in host.env():
             problems.append(f"{phase}: a play with no format2_step wrote FBX_FORMAT2_STEP={host.env()['FBX_FORMAT2_STEP']}")
-    rc, out = cert.play("certification", format2_step="true")
+    rc, out = cert.play("certification", format2_step=step_hash)
     env = cert.env()
-    if rc != 0 or env.get("FBX_FORMAT2_STEP") != "true":
-        problems.append(f"format2_step=true exited {rc} and wrote FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}, not true: {out[-300:]}")
-    rc, out = cert.play("certification", format2_step="yes")
-    env = cert.env()
-    if rc == 0 or "format2_step must be true or false" not in out or env.get("FBX_FORMAT2_STEP") != "true":
-        problems.append(f"format2_step=yes should be refused before host.env changes: {rc} {env.get('FBX_FORMAT2_STEP')} {out[-300:]}")
-    rc, out = cert.play("certification", format2_step="false")
-    env = cert.env()
-    if rc != 0 or "FBX_FORMAT2_STEP" in env:
-        problems.append(f"format2_step=false exited {rc} and left FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {out[-300:]}")
-    rc, out = cert.play("certification", format2_step="true")
+    if rc != 0 or env.get("FBX_FORMAT2_STEP") != step_hash:
+        problems.append(f"format2_step={step_hash} exited {rc} and wrote FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {out[-300:]}")
+    for bad in ("yes", "true", "A1" * 32):
+        rc, out = cert.play("certification", format2_step=bad)
+        env = cert.env()
+        if rc == 0 or "format2_step must be 64 lower-case hex" not in out or env.get("FBX_FORMAT2_STEP") != step_hash:
+            problems.append(f"format2_step={bad} should be refused before host.env changes: {rc} {env.get('FBX_FORMAT2_STEP')} {out[-300:]}")
     rc2, out2 = cert.play("certification")
     env = cert.env()
-    if rc != 0 or rc2 != 0 or "FBX_FORMAT2_STEP" in env:
-        problems.append(f"the next play without format2_step exited {rc2} and left FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {(out + out2)[-300:]}")
-    check("3.5f", "host_env_holds_format2_step_only_while_the_play_sets_it_true", problems)
+    if rc2 != 0 or "FBX_FORMAT2_STEP" in env:
+        problems.append(f"the next play without format2_step exited {rc2} and left FBX_FORMAT2_STEP={env.get('FBX_FORMAT2_STEP')}: {out2[-300:]}")
+    check("3.5f", "host_env_holds_format2_step_only_while_the_play_sets_it_to_a_file_hash", problems)
 
 
 def phase_exchange_env(host, phase, env):

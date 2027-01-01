@@ -97,6 +97,13 @@ def settings(repo, **changes):
     path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
 
+def without_setting(repo, key):
+    path = repo / "deploy" / "aws" / "pilot-settings.json"
+    found = json.loads(path.read_text())
+    found.pop(key)
+    path.write_text(json.dumps(found))
+
+
 def classify(repo, task, kind):
     path = repo / "deploy" / "aws" / "rollout" / "tasks.json"
     data = json.loads(path.read_text())
@@ -957,14 +964,22 @@ def main():
                    ["format-switch", "removed-setting:FBX_FORMAT3_SWITCH"], exact=True))
         check("a_format_switch_left_false_is_no_stop",
               auto_notes(repo, base, tmp, "switch-false", lambda r: settings(r, format3_switch=False), ()))
-        check("turning_the_format2_step_on_is_a_blocking_format_switch_stop",
-              plan(repo, base, tmp, "step-on", lambda r: settings(r, format2_step=True), ["format-switch"], exact=True))
-        stepped = prepare(repo, base, "step-was-on", lambda r: settings(r, format2_step=True))
-        check("turning_the_format2_step_off_again_is_a_blocking_format_switch_stop",
-              plan(repo, stepped, tmp, "step-off", lambda r: settings(r, format2_step=False),
+        step_hash = "a1" * 32
+        check("turning_the_format2_step_on_with_a_file_hash_is_a_blocking_format_switch_stop",
+              plan(repo, base, tmp, "step-on", lambda r: settings(r, format2_step=step_hash), ["format-switch"], exact=True))
+        stepped = prepare(repo, base, "step-was-on", lambda r: settings(r, format2_step=step_hash))
+        check("naming_another_step_file_hash_is_a_blocking_format_switch_stop",
+              plan(repo, stepped, tmp, "step-other", lambda r: settings(r, format2_step="b2" * 32), ["format-switch"], exact=True))
+        check("removing_the_format2_step_is_a_blocking_format_switch_stop",
+              plan(repo, stepped, tmp, "step-off", lambda r: without_setting(r, "format2_step"),
                    ["format-switch", "removed-setting:FBX_FORMAT2_STEP"], exact=True))
-        check("a_format2_step_left_false_is_no_stop",
-              auto_notes(repo, base, tmp, "step-false", lambda r: settings(r, format2_step=False), ()))
+        problems = []
+        for label, value in (("step-true", True), ("step-short", "a1" * 31), ("step-upper", "A1" * 32)):
+            to = prepare(repo, base, label, lambda r, v=value: settings(r, format2_step=v))
+            code, stdout, stderr = run(repo, base, to, tmp / f"{label}.json")
+            if code != 2 or "format2_step" not in stderr:
+                problems.append(f"{label} should exit 2 naming format2_step, got exit {code}: {(stdout + stderr).strip()[-300:]}")
+        check("a_format2_step_other_than_64_lower_case_hex_is_refused", problems)
         check("an_unknown_stop_name_blocks", module_reviewed_problems(ROOT)
               + plan(repo, base, tmp, "unknown-extra", lambda r: (stack_unit(r), settings(r, account_open_max=30)),
                      ["pilot-settings:account_open_max"], exact=True))
