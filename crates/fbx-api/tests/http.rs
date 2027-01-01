@@ -24678,7 +24678,7 @@ async fn leaderboard_at_the_head(s: &Server, clock: &Arc<ManualClock>) -> Value 
 #[tokio::test]
 async fn the_leaderboard_route_leaks_no_account_key_or_address() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let admin = connect(&s.parts.journal_admin).await;
     let before = outcomes_and_clears(&admin).await.0;
     rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
@@ -25843,7 +25843,7 @@ async fn browser_guest_refused_by_the_network_faucet_quota_offers_sign_up() {
 #[tokio::test]
 async fn guest_board_lists_the_guest_and_groups_trades_with_a_linked_tester() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let tester = band_traders(&s, &clock, RecordFormat::One)
+    let tester = aligned_band_traders(&s, &clock, &feed, RecordFormat::One)
         .await
         .into_iter()
         .next()
@@ -26229,7 +26229,7 @@ fn only_own_rows(rows: &Value, own: u64, what: &str) {
 #[tokio::test]
 async fn a_guests_fills_and_histories_hold_only_its_own_rows_when_others_trade_in_the_batch() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let keys = aligned_band_traders(&s, &clock, &feed, RecordFormat::One).await;
     let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
     assert_eq!(status, 200, "{issued}");
     let guest = Key {
@@ -26408,7 +26408,9 @@ async fn api_guest_wide_ipv6_limit_admits_the_last_place_and_refuses_the_next() 
 #[tokio::test]
 async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
     let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
-    let trader = band_traders(&s, &clock, RecordFormat::One).await.remove(0);
+    let trader = aligned_band_traders(&s, &clock, &feed, RecordFormat::One)
+        .await
+        .remove(0);
     let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
     assert_eq!(status, 200, "{issued}");
     let key_id = issued["id"].as_str().expect("key id").to_owned();
