@@ -1493,17 +1493,17 @@ def site_nav_at(page, size, state):
         nav = page.get_by_role("navigation", name="Site menu", exact=True)
     expect(nav).to_be_visible()
     expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
-    links = nav.get_by_role("link")
+    rows = header_links(page, nav)
     found = []
-    seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href").split("?v=")[0]) for i in range(links.count())]
+    seen = [(text, href) for text, href, _, _ in rows]
     want = SITE_PRIMARY if inline else SITE_PRIMARY + SITE_API
     if seen != want:
         found.append(f"links {seen}, wanted {want}")
-    for i in range(links.count()):
-        box = links.nth(i).bounding_box()
-        if box is None or box["height"] < b.TARGET_PX - 0.5 or box["width"] < b.TARGET_PX - 0.5 or box["x"] < -0.5 or box["x"] + box["width"] > size["width"] + 0.5:
-            found.append(f"{seen[i][0]!r} box {box}")
-    marked = nav.locator("a[aria-current=page]").count()
+    boxes = nav.evaluate("n => [...n.querySelectorAll('a')].filter((a) => a.getClientRects().length && getComputedStyle(a).visibility !== 'hidden').map((a) => { const r = a.getBoundingClientRect(); return {x: r.x, width: r.width, height: r.height}; })")
+    for (text, _, _, _), box in zip(rows, boxes):
+        if box["height"] < b.TARGET_PX - 0.5 or box["width"] < b.TARGET_PX - 0.5 or box["x"] < -0.5 or box["x"] + box["width"] > size["width"] + 0.5:
+            found.append(f"{text!r} box {box}")
+    marked = len([1 for _, _, is_current, _ in rows if is_current])
     if marked != 1:
         found.append(f"{marked} links marked current")
     sideways = page.evaluate(NO_SIDEWAYS)
@@ -1570,13 +1570,13 @@ def site_on_other_pages(run):
                 page.locator("details.sitemenu summary").click()
                 nav = page.get_by_role("navigation", name="Site menu", exact=True)
             expect(nav.get_by_role("link", name="Challenge", exact=True)).to_be_visible()
-            links = nav.get_by_role("link")
-            seen = [(links.nth(i).inner_text().strip(), links.nth(i).get_attribute("href")) for i in range(links.count())]
+            rows = header_links(page, nav)
+            seen = [(text, href) for text, href, _, _ in rows]
             wanted = SITE_PRIMARY if use_inline else want
             wanted_marked = [current]
-            marked = [links.nth(i).inner_text().strip() for i in range(links.count()) if links.nth(i).get_attribute("aria-current") == "page"]
+            marked = [text for text, _, is_current, _ in rows if is_current]
             sideways = page.evaluate(NO_SIDEWAYS)
-            small = [seen[i][0] for i in range(links.count()) if links.nth(i).bounding_box()["height"] < b.TARGET_PX - 0.5]
+            small = [text for text, _, _, height in rows if height < b.TARGET_PX - 0.5]
             if seen != wanted or marked != wanted_marked or sideways > 0 or small:
                 b.fail(f"DN5 every_page_has_the_site_navigation: {path} at {size['width']} px: links {seen}, current {marked} (wanted {wanted_marked}), {sideways} px sideways, short targets {small}")
     run.close(ctx)
