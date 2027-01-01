@@ -1375,6 +1375,59 @@ def front_contrast(run):
         b.fail(f"{c.problems[:12]}")
 
 
+AGENT_TELL = "Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only)."
+AGENT_CURL = "curl -fsS -X POST https://pilot.fbatchex.com/v1/guest"
+
+
+def front_agent_block(run):
+    for size in (NARROW, PHONE, TABLET, DESKTOP):
+        ctx, page = front_page(run, front_answer(), paused=True, viewport={**size})
+        ctx.grant_permissions(["clipboard-read", "clipboard-write"])
+        block = page.locator(".front-agent")
+        expect(block).to_be_visible()
+        expect(page.locator("#front-agent-text")).to_have_text(AGENT_TELL)
+        expect(page.locator("#front-agent-curl")).to_have_text(AGENT_CURL)
+        expect(block).to_contain_text("test money")
+        expect(block.get_by_role("link", name="Guide for agents")).to_have_attribute("href", "/agents/?ref=front-agent")
+        before = block.bounding_box()
+        page.clock.run_for(FRONT_POLL_MS)
+        expect(page.locator("#front-state")).to_have_text("Live")
+        after = block.bounding_box()
+        if before != after:
+            b.fail(f"at {size['width']} px the agent block moved from {before} to {after} when the price arrived")
+        email = page.locator("#email").bounding_box()
+        if email["y"] >= before["y"]:
+            b.fail(f"at {size['width']} px the agent block at {before} is above the sign-in form at {email}")
+        if b.sideways(page) > 0:
+            b.fail(f"at {size['width']} px the agent block makes the page scroll sideways by {b.sideways(page)} px")
+        seen = len(page.reads)
+        page.get_by_role("button", name="Copy the text for your agent").click()
+        expect(page.locator("#front-agent-copy")).to_have_text("Copied")
+        if page.evaluate("navigator.clipboard.readText()") != AGENT_TELL:
+            b.fail(f"at {size['width']} px the copy button did not copy the text for the agent")
+        if len(page.reads) != seen:
+            b.fail(f"at {size['width']} px copying read /v1/markets again")
+        run.close(ctx)
+    ctx, page = front_page(run, front_answer(), paused=True)
+    reads = len(page.reads)
+    if reads > 1:
+        b.fail(f"the signed-out page read /v1/markets {reads} times before the first poll")
+    run.close(ctx)
+
+
+def static_pages_say_how_to_enter(run):
+    ctx, page = run.context(**{"viewport": DESKTOP})
+    for path, ident, ref in (("/challenge/", "challenge-enter", "challenge-enter"), ("/leaderboard/", "lb-enter", "leaderboard-enter")):
+        html = page.request.get(path).text()
+        line = re.search(rf'<p id="{ident}">(.*?)</p>', html, re.S)
+        if not line or AGENT_CURL not in line[1] or "one fill" not in line[1] or "test money" not in line[1] or f"/agents/?ref={ref}" not in line[1]:
+            b.fail(f"{path} does not carry the one-line way to enter: {line and line[1][:200]}")
+    terms = page.request.get("/terms/").text()
+    if "<script" in terms:
+        b.fail("the terms page carries a script")
+    run.close(ctx)
+
+
 FRONT = [
     ("FD1 a_signed_out_visitor_sees_the_live_price_and_its_age_from_markets", front_live_price),
     ("FD2 the_signed_out_price_refreshes_every_5_seconds_and_stops_when_the_screen_goes", front_refreshes),
@@ -1385,6 +1438,8 @@ FRONT = [
     ("FD7 tab_reaches_the_form_first_and_headings_read_in_order", front_order),
     ("FD8 the_front_door_meets_wcag_aa_in_both_themes", front_contrast),
     ("FD9 sign_up_closed_since_is_said_after_the_next_read_with_no_reload", front_sign_up_closes),
+    ("FD10 the_front_page_tells_an_agent_what_to_paste_with_a_copy_button_and_the_one_line_curl_at_320_390_820_and_1280_px", front_agent_block),
+    ("FD11 the_challenge_and_leaderboard_pages_say_in_one_line_how_a_bot_enters_and_the_terms_page_has_no_script", static_pages_say_how_to_enter),
 ]
 
 
