@@ -517,8 +517,10 @@ def approval_cases(repo, base, tmp):
                ["pilot-settings:account_open_max", "approval-without-change"], exact=True))
     phase_on = lambda r: edit(r, "deploy/aws/ansible/pilot-phase.yml", "default(false) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH",
                               "default(true) | string | lower) == 'true' %}FBX_FORMAT3_SWITCH")
+    inputs_default = lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "that: format3_switch is not defined or (format3_switch | string)",
+                                    "that: format3_switch is not defined or (format3_switch | default('true') | string)")
     check("an_approval_does_not_cover_an_extra_changed_line_for_the_same_stop",
-          plan(repo, base, tmp, "ap-extra-line", lambda r: (switch_on(r), phase_on(r), approve(r, "format-switch", switch_digest())),
+          plan(repo, base, tmp, "ap-extra-line", lambda r: (switch_on(r), inputs_default(r), approve(r, "format-switch", switch_digest())),
                ["format-switch", "approval-without-change"], exact=True))
     check("an_approval_does_not_cover_an_extra_changed_key",
           plan(repo, base, tmp, "ap-extra-key", lambda r: (switch_on(r), settings(r, account_open_max=30), approve(r, "format-switch", switch_digest())),
@@ -546,22 +548,23 @@ def approval_cases(repo, base, tmp):
     check("an_approval_entry_with_a_missing_field_is_invalid",
           plan(repo, base, tmp, "ap-field", lambda r: (r / APPROVALS).write_text(json.dumps([{"stop": "format-switch", "date": days_ago(0)}])), ["approval-invalid"], exact=True))
     for name, label, mutate in (
-        ("a_play_template_that_defaults_the_format_switch_on_is_a_format_switch_stop", "place-phase", phase_on),
-        ("a_play_input_rule_that_gives_the_format_switch_a_value_is_a_format_switch_stop", "place-inputs",
-         lambda r: edit(r, "deploy/aws/ansible/pilot-inputs.yml", "that: format3_switch is not defined or (format3_switch | string)",
-                        "that: format3_switch is not defined or (format3_switch | default('true') | string)")),
+        ("a_play_input_rule_that_gives_the_format_switch_a_value_is_a_format_switch_stop", "place-inputs", inputs_default),
         ("the_play_script_taking_a_different_format_switch_value_is_a_format_switch_stop", "place-play-sh",
          lambda r: edit(r, "deploy/aws/pilot-play.sh", "^format3_switch=(true|false)$", "^format3_switch=(true|false|yes)$")),
         ("the_server_reading_the_format_switch_variable_with_a_new_default_is_a_format_switch_stop", "place-server",
-         lambda r: edit(r, MAIN_RS, 'None | Some("false") => false,\n                Some("true") => true,', 'None | Some("true") => true,\n                Some("false") => false,')),
+         lambda r: edit(r, MAIN_RS, 'FBX_FORMAT3_SWITCH")?.as_deref() {\n                None | Some("false") => false,\n                Some("true") => true,',
+                        'FBX_FORMAT3_SWITCH")?.as_deref() {\n                None | Some("true") => true,\n                Some("false") => false,')),
         ("a_new_reader_of_the_format_switch_variable_in_the_server_crate_is_a_format_switch_stop", "place-new-reader",
          lambda r: append(r, "crates/fbx-server/src/book.rs", '\nconst SWITCH: &str = "FBX_FORMAT3_SWITCH";\n')),
     ):
         check(name, plan(repo, base, tmp, label, mutate, ["format-switch"], exact=True))
+    check("a_play_template_that_defaults_the_format_switch_on_is_a_format_switch_stop_no_approval_can_clear",
+          plan(repo, base, tmp, "place-phase", lambda r: (phase_on(r), approve(r, "format-switch", digest("format-switch", []))),
+               ["format-switch", "unclassifiable-settings", "approval-without-change"], exact=True))
     check("the_compose_file_giving_the_format_switch_a_value_is_a_format_switch_stop",
           plan(repo, base, tmp, "place-compose", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT3_SWITCH:\n", '      FBX_FORMAT3_SWITCH: "true"\n'), ["format-switch"]))
     check("a_comment_in_the_server_crate_that_names_the_format_switch_is_no_stop",
-          auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`true` or `false` (default `false`)", "`true` or `false` (the default is `false`)"), ()))
+          auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`FBX_FORMAT3_SWITCH`, `true` or `false` (default `false`)", "`FBX_FORMAT3_SWITCH`, `true` or `false` (the default is `false`)"), ()))
     check("a_play_task_that_writes_the_reader_floor_is_a_writer_path_stop",
           plan(repo, base, tmp, "writer-floor",
                lambda r: append(r, "deploy/aws/rollout/host/disk.sh", "docker exec fbx-postgres-1 psql -d journal -c 'INSERT INTO schema_floor VALUES (28)'\n"),
