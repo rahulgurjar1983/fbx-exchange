@@ -35,8 +35,9 @@ ci-tool = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smo
 stack = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp", "deploy-records", "deploy-host", "deploy-play", "deploy-identity", "deploy-cert"]
 deploy-identity = ["deploy-identity"]
 scheduled = ["upgrade-rehearsal"]
+journal-rehearsal = ["selftests", "journal-rehearsal"]
 main = ["quick"]
-deep = ["page-main", "page-funds", "deploy-records", "deploy-production", "deploy-rollout", "deploy-host", "deploy-play", "recovery", "deploy-identity", "deploy-node", "deploy-cert", "deploy-pipeline", "lint-deep", "journal-tools", "selftests-tools"]
+deep = ["journal-rehearsal", "page-main", "page-funds", "deploy-records", "deploy-production", "deploy-rollout", "deploy-host", "deploy-play", "recovery", "deploy-identity", "deploy-node", "deploy-cert", "deploy-pipeline", "lint-deep", "journal-tools", "selftests-tools"]
 full = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke", "mcp"]
 
 [paths]
@@ -111,6 +112,9 @@ full = ["quick", "check", "selftests", "docker-smoke", "page-walk", "fuzz-smoke"
 "check/upgrade_rehearsal.py" = "scheduled"
 "check/upgrade_rehearsal_selftest.py" = "scheduled"
 "check/upgrade_rehearsal.compose.yaml" = "scheduled"
+"check/journal_rehearsal.py" = "journal-rehearsal"
+"check/journal_rehearsal_selftest.py" = "journal-rehearsal"
+"check/journal_rehearsal.compose.yaml" = "journal-rehearsal"
 "check/pilot_feedback_selftest.py" = "deploy-host"
 "check/pilot_front.py" = "deploy-host"
 "check/pilot_invite_switch.py" = "deploy-host"
