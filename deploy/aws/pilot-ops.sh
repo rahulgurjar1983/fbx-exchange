@@ -2,7 +2,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
+ops_source="${BASH_SOURCE[0]:-}"
 usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
+house_usage="usage: pilot-ops.sh house-account <name> --out <path> [--resume] [--apply] | <name> --unmark [--apply] | --list"
 sign_ups_a_day=200
 codes_a_day=1000
 faucet_claims_a_day=500
@@ -34,9 +36,14 @@ to_host() {
   ip="$(awk '{print $1}' "$known" | sort -u)"
   [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "$known does not name one IPv4 address" >&2; exit 1; }
   ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "${BASH_SOURCE[0]}" || rc=$?
-  [ "$rc" != 255 ] || echo "FAIL: the connection to the pilot host failed or was lost; every command here is safe to run again" >&2
-  exit "$rc"
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "$ops_source" || rc=$?
+  if [ "$rc" = 255 ]; then
+    case "$1" in
+      house-*) echo "FAIL: the connection to the pilot host failed or was lost during house-account" >&2 ;;
+      *) echo "FAIL: the connection to the pilot host failed or was lost; every command here is safe to run again" >&2 ;;
+    esac
+  fi
+  return "$rc"
 }
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -257,6 +264,368 @@ leaderboard_account() {
       echo "restored automatic leaderboard linking for $account"
       ;;
   esac
+}
+
+house_name() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z0-9-]{3,24}$ ]] || fail "house-account name must be 3 to 24 lower-case letters, digits or hyphens"
+}
+
+house_account() {
+  local name out="" resume=no apply=no unmark=no account staged
+  if [ "$#" = 1 ] && [ "$1" = --list ]; then to_host house-list; return; fi
+  [ "$#" -gt 0 ] || fail "$house_usage"
+  name="$1"
+  house_name "$name"
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --out) [ -z "$out" ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$house_usage"; out="$2"; shift ;;
+      --resume) [ "$resume" = no ] || fail "$house_usage"; resume=yes ;;
+      --apply) [ "$apply" = no ] || fail "$house_usage"; apply=yes ;;
+      --unmark) [ "$unmark" = no ] || fail "$house_usage"; unmark=yes ;;
+      *) fail "$house_usage" ;;
+    esac
+    shift
+  done
+  if [ "$unmark" = yes ]; then
+    [ -z "$out" ] && [ "$resume" = no ] || fail "$house_usage"
+    if [ "$apply" = yes ]; then
+      to_host house-unmark "$name"
+    else
+      echo "dry run $name: find its identity and account, then unmark it in a checked transaction"
+    fi
+    return
+  fi
+  [ -n "$out" ] && [[ "$out" != */ ]] || fail "$house_usage"
+  ops_source="$(realpath -- "$ops_source")"
+  FBX_PILOT_CONFIG="$(realpath -m -- "${FBX_PILOT_CONFIG:-$HOME/.config/fbx}")"
+  cd -- "$(dirname -- "$out")" 2>/dev/null || fail "the credential directory must exist and have mode 700"
+  [ "$(stat -c %a .)" = 700 ] || fail "the credential directory must have mode 700"
+  out="./$(basename -- "$out")"
+  [ ! -e "$out" ] && [ ! -L "$out" ] || fail "the credential output already exists"
+  if [ "$apply" = no ]; then
+    echo "dry run $name: look up the operator identity"
+    if [ "$resume" = yes ]; then
+      echo "dry run $name: sign up if absent or reset the password of the existing identity"
+    else
+      echo "dry run $name: refuse an existing identity, otherwise invite as needed and sign up"
+    fi
+    echo "dry run $name: verify through Kratos admin, enrol or reuse TOTP, and open the exchange account"
+    echo "dry run $name: write credentials to the requested mode-600 file"
+    echo "dry run $name: mark the account in a checked transaction"
+    return
+  fi
+  staged="$(mktemp .house-account.XXXXXX)"
+  trap 'rm -f -- "$staged"' EXIT
+  to_host house-create "$name" "$resume" > "$staged" || fail "house-account $name: credentials were not received"
+  account="$(python3 -I -c '
+import json, re, sys
+try:
+    row = json.load(sys.stdin)
+    if set(row) != {"account", "email", "password", "totp"} or any(not isinstance(v, str) or not v for v in row.values()):
+        raise ValueError
+    if not re.fullmatch("[0-9a-f]{32}", row["account"]):
+        raise ValueError
+except (AttributeError, TypeError, ValueError):
+    sys.exit("FAIL: invalid credential output from the host")
+print(row["account"])
+' < "$staged")"
+  ln -T -- "$staged" "$out" 2>/dev/null || fail "could not publish the credential file without overwriting"
+  rm -- "$staged"
+  trap - EXIT
+  echo "house-account $name: credentials saved"
+  to_host house-mark "$name" "$account"
+}
+
+house_identity() {
+  local LC_ALL=C
+  house_name "$1"
+  address="operator-$1-1@pilot.fbatchex.com"
+  [[ "$address" =~ $operator_address ]] || fail "house-account $1: refused operator address"
+  identity="$(identity_ids "$address")"
+  [ -z "$identity" ] || [[ "$identity" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    fail "house-account $1: expected one Kratos identity UUID"
+}
+
+house_create() {
+  local name="$1" resume="$2" origin address identity
+  [ "$resume" = yes ] || [ "$resume" = no ] || fail "$house_usage"
+  origin="${FBX_API_URL:-$(sed -n 's/^FBX_PAGE_ORIGIN=//p' "$host_env")}"
+  [ -n "$origin" ] || fail "the host does not name the public origin"
+  exec 9< "$invites_dir"
+  flock -x 9
+  house_identity "$name"
+  if [ -n "$identity" ] && [ "$resume" = no ]; then
+    fail "house-account $name: identity exists, use --resume"
+  fi
+  if [ -z "$identity" ] && [ "$(exchange_setting FBX_OPEN_REGISTRATION)" != true ]; then
+    [ -f "$invites_dir/invites" ] || fail "the host invite list is missing"
+    if grep -qxF "$address" "$invites_dir/invites"; then
+      :
+    else
+      [ "$?" = 1 ] || fail "the host invite list could not be read"
+      { cat "$invites_dir/invites"; printf '%s\n' "$address"; } > "$work/invites"
+      replace_invites < "$work/invites"
+    fi
+  fi
+  python3 -I - "$origin" "$address" "$identity" "$deploy/pilot-kratos-admin.sh" <<'PY'
+import base64
+import datetime
+import hmac
+import http.cookiejar
+import json
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+origin, email, identity, admin_script = sys.argv[1:]
+origin = origin.rstrip("/")
+password = secrets.token_urlsafe(24)
+uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+stage = "public sign-up"
+
+
+class Refused(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def browser():
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
+
+
+def request(client, path, body=None, *, allowed=(200,)):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(origin + path, data=data, headers={"Accept": "application/json", "Content-Type": "application/json"})
+    try:
+        response = client.open(req, timeout=30)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        if response.status not in allowed:
+            raise Refused(f"public endpoint answered {response.status}")
+        raw = response.read()
+    return response.status, json.loads(raw) if raw else {}
+
+
+def start(client, kind):
+    return request(client, f"/auth/self-service/{kind}/browser")[1]
+
+
+def submit(client, kind, flow, body, *, allowed=(200,)):
+    if not re.fullmatch(uuid, flow["id"]):
+        raise Refused("public flow did not give a UUID")
+    attrs = (node["attributes"] for node in flow["ui"]["nodes"])
+    csrf = next(a["value"] for a in attrs if a.get("name") == "csrf_token")
+    return request(client, f"/auth/self-service/{kind}?flow={flow['id']}", dict(body, csrf_token=csrf), allowed=allowed)[1]
+
+
+def admin(method, path, body=None, *, status="200"):
+    r = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", '. "$1"; admin "$2" "$3" "$(cat)"', "house-account", admin_script, method, path],
+        input=json.dumps(body) if body is not None else "", capture_output=True, text=True, check=True,
+    )
+    code, _, answer = r.stdout.partition("\n")
+    if code != status:
+        raise Refused(f"Kratos admin answered {code if re.fullmatch('[0-9]{3}', code) else 'without a status'}")
+    return json.loads(answer) if status != "204" else None
+
+
+def verified(row):
+    return any(a["value"] == email and a["via"] == "email" and a["verified"] is True for a in row["verifiable_addresses"])
+
+
+def verify_and_resume(path, resume):
+    row = admin("GET", path + ("?include_credential=totp" if resume else ""))
+    if row["id"] != identity or row["traits"]["email"] != email or row["state"] != "active":
+        raise Refused("the active identity does not match the operator address")
+    addresses = [a for a in row["verifiable_addresses"] if a["value"] == email and a["via"] == "email"]
+    if len(addresses) != 1:
+        raise Refused("expected one matching verifiable address")
+    credential = (row.get("credentials") or {}).get("totp")
+    secret = None
+    if credential:
+        url = urllib.parse.urlparse(credential["config"]["totp_url"])
+        if (url.scheme, url.netloc) != ("otpauth", "totp"):
+            raise Refused("Kratos did not return a TOTP URI")
+        secret, = urllib.parse.parse_qs(url.query)["secret"]
+        totp_key(secret)
+    if resume or not verified(row):
+        keys = ("schema_id", "state", "traits", "verifiable_addresses", "recovery_addresses", "metadata_admin", "metadata_public", "external_id")
+        update = {key: row[key] for key in keys if key in row}
+        if not verified(row):
+            addresses[0].update(verified=True, status="completed", verified_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        if resume:
+            update["credentials"] = {"password": {"config": {"password": password}}}
+        if not verified(admin("PUT", path, update)):
+            raise Refused("Kratos did not verify the operator address")
+        if resume:
+            admin("DELETE", path + "/sessions", status="204")
+    return secret
+
+
+def password_login():
+    client = browser()
+    submit(client, "login", start(client, "login"), {"method": "password", "identifier": email, "password": password},
+           allowed=(200, 422))
+    return client
+
+
+def totp_key(secret):
+    if not re.fullmatch(r"[A-Z2-7]+", secret):
+        raise Refused("Kratos gave an invalid TOTP secret")
+    return base64.b32decode(secret + "=" * (-len(secret) % 8))
+
+
+def totp(secret, after=0):
+    while True:
+        now = time.time()
+        step = int(now) // 30
+        if step > after and now % 30 <= 20:
+            digest = hmac.digest(totp_key(secret), step.to_bytes(8, "big"), "sha1")
+            offset = digest[-1] & 15
+            number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+            return f"{number % 1000000:06d}", step
+        time.sleep(0.5)
+
+
+try:
+    resume = bool(identity)
+    if not resume:
+        client = browser()
+        registered = submit(client, "registration", start(client, "registration"),
+                            {"method": "password", "traits": {"email": email}, "password": password})
+        identity = registered["identity"]["id"]
+    stage = "admin verification"
+    if not re.fullmatch(uuid, identity):
+        raise Refused("Kratos did not give an identity UUID")
+    secret = verify_and_resume(f"/admin/identities/{identity}", resume)
+    stage = "TOTP enrolment"
+    step = 0
+    if secret is None:
+        client = password_login()
+        flow = start(client, "settings")
+        secret = next(n["attributes"]["text"]["text"] for n in flow["ui"]["nodes"] if n["attributes"].get("id") == "totp_secret_key")
+        code, step = totp(secret)
+        submit(client, "settings", flow, {"method": "totp", "totp_code": code})
+    stage = "TOTP sign-in"
+    client = password_login()
+    status, session = request(client, "/auth/sessions/whoami", allowed=(200, 403))
+    if status == 403:
+        if not re.fullmatch(uuid, session["flow"]):
+            raise Refused("Kratos did not give a step-up flow UUID")
+        flow = request(client, f"/auth/self-service/login/flows?id={session['flow']}")[1]
+        code, _ = totp(secret, step)
+        submit(client, "login", flow, {"method": "totp", "totp_code": code}, allowed=(200, 422))
+        _, session = request(client, "/auth/sessions/whoami")
+    if session.get("authenticator_assurance_level") != "aal2":
+        raise Refused("the session did not reach AAL2")
+    stage = "opening the exchange account"
+    _, session = request(client, "/v1/session")
+    account = session["account"]
+    if session.get("guest") is not False or not re.fullmatch(r"[0-9a-f]{32}", account):
+        raise Refused("the exchange did not return a signed-in account id")
+    print(json.dumps({"account": account, "email": email, "password": password, "totp": secret}))
+except Refused as error:
+    sys.exit(f"FAIL: house-account {stage}: {error}")
+except Exception:
+    sys.exit(f"FAIL: house-account {stage} did not finish")
+PY
+}
+
+house_mark() {
+  local name="$1" action="$2" expected="${3-}" address identity
+  [ "$action" = unmark ] || [[ "$expected" =~ ^[0-9a-f]{32}$ ]] || fail "house-account $name: invalid account id"
+  house_identity "$name"
+  [ -n "$identity" ] || fail "house-account $name: identity is missing"
+  psql_in identity <<SQL
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+LOCK TABLE leaderboard_profile IN SHARE ROW EXCLUSIVE MODE;
+DO \$house\$
+DECLARE
+    target bytea;
+    lowest bytea;
+    changed bigint;
+    before_count bigint;
+    after_count bigint;
+BEGIN
+    SELECT account INTO target FROM account
+        WHERE identity = '$identity' AND state = 'open'
+        AND ('$action' = 'unmark' OR encode(account, 'hex') = '$expected')
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'house-account $name: changed 0 rows (open account is missing or differs)';
+    END IF;
+    SELECT account INTO lowest FROM leaderboard_profile WHERE operator ORDER BY account LIMIT 1;
+    SELECT count(*) INTO before_count FROM leaderboard_profile WHERE operator;
+    IF '$action' = 'mark' THEN
+        IF target < lowest THEN
+            RAISE EXCEPTION 'house-account $name: account sorts below the lowest operator';
+        END IF;
+        INSERT INTO leaderboard_profile (account, operator) VALUES (target, true)
+            ON CONFLICT (account) DO UPDATE SET operator = true WHERE NOT leaderboard_profile.operator;
+    ELSE
+        IF target = lowest THEN
+            RAISE EXCEPTION 'house-account $name: cannot unmark the lowest operator';
+        END IF;
+        UPDATE leaderboard_profile SET operator = false WHERE account = target AND operator;
+    END IF;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed <> 1 THEN
+        RAISE EXCEPTION 'house-account $name: changed % rows, expected 1', changed;
+    END IF;
+    SELECT count(*) INTO after_count FROM leaderboard_profile WHERE operator;
+    RAISE NOTICE 'house-account $name: operators before %, after %', before_count, after_count;
+END;
+\$house\$;
+COMMIT;
+SQL
+}
+
+house_list() {
+  local id person accounts="" people=""
+  read_only identity "SELECT encode(p.account, 'hex'), a.identity, p.name FROM leaderboard_profile p
+    LEFT JOIN account a ON a.account = p.account WHERE p.operator ORDER BY p.account" > "$work/operators"
+  echo 'account suffix|name|created (UTC)'
+  [ -s "$work/operators" ] || return 0
+  while IFS='|' read -r id person _; do
+    [[ "$id" =~ ^[0-9a-f]{32}$ ]] || fail "invalid account id in operator rows"
+    accounts="${accounts:+$accounts,}'$id'"
+    if [ -n "$person" ]; then
+      [[ "$person" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail "invalid identity UUID in operator rows"
+      people="${people:+$people,}'$person'"
+    fi
+  done < "$work/operators"
+  : > "$work/names"
+  if [ -n "$people" ]; then
+    read_only kratos "SELECT id, substring(traits ->> 'email' from '$operator_address')
+      FROM identities WHERE id IN ($people)" > "$work/names"
+  fi
+  read_only journal "SELECT line::jsonb ->> 'account', min(to_char(((line::jsonb ->> 'time')::timestamptz AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))
+    FROM journal WHERE kind = 'account_opened' AND line::jsonb ->> 'account' IN ($accounts) GROUP BY 1" > "$work/created"
+  python3 -I -c '
+import pathlib, sys
+work = pathlib.Path(sys.argv[1])
+names = dict(row.split("|") for row in (work / "names").read_text().splitlines())
+created = dict(row.split("|") for row in (work / "created").read_text().splitlines())
+for row in (work / "operators").read_text().splitlines():
+    account, identity, profile = row.split("|")
+    name = names.get(identity, "").removeprefix("operator-").removesuffix("-1@pilot.fbatchex.com")
+    label = name or profile or "-"
+    opened = created.get(account, "-")
+    print(f"{account[-8:]}|{label}|{opened}")
+' "$work"
 }
 
 pause_sign_up() {
@@ -691,6 +1060,10 @@ here_on_host() {
   account="${2-}"
   trap leave EXIT
   case "$1" in
+    house-create) [ "$#" = 3 ] || fail "$house_usage"; house_create "$2" "$3" ;;
+    house-mark) [ "$#" = 3 ] || fail "$house_usage"; house_mark "$2" mark "$3" ;;
+    house-unmark) [ "$#" = 2 ] || fail "$house_usage"; house_mark "$2" unmark ;;
+    house-list) [ "$#" = 1 ] || fail "$house_usage"; house_list ;;
     who) who ;;
     stop) stop ;;
     start) start ;;
@@ -707,6 +1080,14 @@ here_on_host() {
   esac
 }
 
-known_command "$@" || { echo "$usage" >&2; exit 2; }
-[ -z "${BASH_SOURCE[0]:-}" ] || to_host "$@"
-here_on_host "$@" </dev/null
+if [ -n "$ops_source" ]; then
+  if [ "${1-}" = house-account ]; then shift; house_account "$@"; exit; fi
+  known_command "$@" || { echo "$usage" >&2; exit 2; }
+  to_host "$@"
+else
+  case "${1-}" in
+    house-create | house-mark | house-unmark | house-list) ;;
+    *) known_command "$@" || { echo "$usage" >&2; exit 2; } ;;
+  esac
+  here_on_host "$@" </dev/null
+fi

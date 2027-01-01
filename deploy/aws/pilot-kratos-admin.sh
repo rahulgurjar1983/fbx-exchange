@@ -4,6 +4,7 @@ project="${FBX_PROJECT:-fbx}"
 [[ "$project" =~ ^fbx(-test-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8})?$ ]] || { echo "FBX_PROJECT is fbx or fbx-test-<run id>, not $project" >&2; exit 1; }
 socat_image=alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0
 smoke_address='^smoke-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}-[ab]@pilot\.fbatchex\.com$'
+operator_address='^operator-[a-z0-9-]{3,24}-1@pilot\.fbatchex\.com$'
 smoke_run='^[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}$'
 
 admin() {
