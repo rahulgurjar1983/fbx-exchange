@@ -20,6 +20,10 @@ html.league-page {
   visibility: hidden;
 }
 
+#league-report {
+  display: flow-root;
+}
+
 .league-write-up table {
   display: table;
   width: 100%;
