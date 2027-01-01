@@ -248,6 +248,18 @@ def the_dump_input():
          "the small CI run makes its dump with pilot-ops.sh journal-dump on the fixture's live Postgres and restores it")
 
 
+def the_pending_seal_holds_only_its_own_outcome():
+    sql = jr.OUTCOME_BLOCK.format(after=41, client_id=900001)
+    need("j.seq > 41" in sql and "(NEW.line::jsonb)->'body'->>'batch_seq'" in sql and "j.kind = 'order_accepted'" in sql
+         and "->'body'->>'client_id' = '900001'" in sql,
+         "the plant holds back only the outcome of the batch after its own order, so an expiry's outcome before it is written and the writer keeps running")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    need("OUTCOME_BLOCK.format(after=int(before), client_id=int(client_id))" in text and "kind = 'seal' AND seq > {accepted}" in text,
+         "the plant waits for the seal of its own order, not any seal")
+    need("except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:" in text,
+         "a refused connection to the stack ends the run as a FAIL with its result and logs, not a traceback")
+
+
 def the_segment_objects():
     rust = (ROOT / "crates" / "fbx-journal" / "src" / "segment.rs").read_text()
     body = rust[rust.index("struct TrailerBody {"):rust.index("}", rust.index("struct TrailerBody {"))]
@@ -404,7 +416,7 @@ def the_wiring():
 
 
 def main():
-    for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_segment_objects, the_row_judge, the_state_compare,
+    for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_pending_seal_holds_only_its_own_outcome, the_segment_objects, the_row_judge, the_state_compare,
                  the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_wiring):
         case()
     if FAILS:
