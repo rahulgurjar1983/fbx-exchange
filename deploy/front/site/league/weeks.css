@@ -1,0 +1,50 @@
+html.league-page {
+  scrollbar-gutter: stable;
+}
+
+.league-write-up summary {
+  width: fit-content;
+  min-height: var(--size-target);
+  padding-block: var(--space-2);
+  cursor: pointer;
+}
+
+.league-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-4);
+}
+
+#league-markdown:not([href]) {
+  display: inline-flex;
+  visibility: hidden;
+}
+
+#league-report {
+  display: flow-root;
+}
+
+.league-write-up table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.league-write-up th,
+.league-write-up td {
+  padding: var(--space-2);
+  border-bottom: var(--border-width) solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.league-write-up th:first-child {
+  width: 36%;
+}
+
+.league-write-up small {
+  display: block;
+}

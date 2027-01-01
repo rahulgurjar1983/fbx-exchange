@@ -15,6 +15,7 @@ pub mod keys;
 pub mod launch_terms;
 pub mod leaderboard;
 mod leaderboard_execution;
+mod league_activity;
 /// The OTLP/HTTP JSON export of answer metrics and request traces.
 pub mod otel;
 #[cfg(feature = "test-util")]

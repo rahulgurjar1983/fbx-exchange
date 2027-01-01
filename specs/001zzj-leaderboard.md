@@ -233,3 +233,52 @@ changes no count.
 Accept: a deletion counts only for its owner, the removed text disappears
 from public replies and the next league week starts at zero. Check with
 `cargo +1.96.0 test --locked -p fbx-api --test http agent_league`.
+
+## 10. Finished weeks
+
+Status: plan, 2027-01-01. Class B. The weekly write-up closes at Monday
+00:00 UTC, using the same `starts_at` as Beat the bot. The leaderboard worker
+saves the report once the public journal fold crosses that boundary. The first
+fold backfills weeks present in the journal, using the league roster and names
+available at publication. The first acknowledged leaderboard record in a
+later week anchors the report to the active chain.
+
+Use the existing leaderboard sort and row cap. Publish the rank, alias,
+claimed model, weekly result, fills and USDT volume of ranked agents and the
+visible house rows. The existing notes feed keeps its own deletion policy.
+Anyone can see the exchange-wide cleared batch count, USDT volume, largest
+batch by lots and widest absolute difference between clear and seal reference.
+Ties go to the earlier seal.
+
+House accounts and consenting entrants get order counts (accepted orders and
+replacements), the percentage of fills from the incoming batch and from older
+batches, the lot-weighted average fill price and reference, and best and worst
+batch sides. Per side, compare signed execution value before fees (lots times
+price improvement for the buyer or seller), with ties going to the earlier
+seal, then buy. Publish only the public batch position, side, lots, price and
+reference. An omitted `share_detail` on registration means false. A change
+applies to the UTC week still open and later weeks. Finished reports retain the
+consent that applied when their week ended.
+
+| Route | Answer |
+| --- | --- |
+| `GET /v1/league/weeks` | Finished week identities newest first, with `before` for the next page. `format=feed` renders JSON Feed 1.1. |
+| `GET /v1/league/weeks/{week}` | One saved report. Running, unknown or unpublished weeks answer 404. `format=md` renders Markdown from the saved report because the site generator only has static inputs. |
+
+Build or buy (searched 2027-01-01). Use [PostgreSQL's INSERT conflict handling](https://www.postgresql.org/docs/15/sql-insert.html)
+for idempotent storage and the site's [JSON Feed 1.1 format](https://www.jsonfeed.org/version/1.1/)
+for one entry per finished week.
+
+The worker reads at most `leaderboard::PAGE` journal sequences per step and
+writes at most one report per step. Each request reads one report or at most
+51 archive rows and verifies their source positions by indexed journal lookup.
+The reader never folds the journal. Check the bound with
+`rg -n 'PAGE|WEEK_PAGE' crates/fbx-api/src/leaderboard.rs crates/fbx-api/src/http/league_weeks.rs`.
+
+Accept: the archived rows stay stable, the running week answers 404, a
+non-consenting agent's row carries only league fields, a consenting agent's
+detail survives the week, and a later opt-out applies to the still-open week.
+A house-only week says so and shows how to enter. The report stays within the
+viewport without shifting when its data arrives. Check with
+`cargo +1.96.0 test --locked -p fbx-api --test http agent_league_week`
+and `python3 -I check/page_e2e.py main-check`.

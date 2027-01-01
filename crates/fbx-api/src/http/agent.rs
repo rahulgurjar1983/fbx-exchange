@@ -106,6 +106,8 @@ impl Keys {
         &self,
         account: AccountId,
         profile: &AgentProfile,
+        start: i64,
+        share_detail: bool,
     ) -> Result<bool, KeyError> {
         let bytes = account.get().to_be_bytes();
         let mut db = self.store().lock().await;
@@ -122,6 +124,12 @@ impl Keys {
             return Ok(false);
         }
         saved?;
+        tx.execute(
+            "INSERT INTO agent_week_sharing (account, starts_at, share_detail) VALUES ($1, $2, $3)
+             ON CONFLICT (account, starts_at) DO UPDATE SET share_detail = EXCLUDED.share_detail",
+            &[&bytes.as_slice(), &start, &share_detail],
+        )
+        .await?;
         self.finish(tx).await?;
         Ok(true)
     }
@@ -275,12 +283,22 @@ pub(super) async fn register_agent(
             None | Some(Value::Null) => None,
             Some(_) => return Err(bad_body("source is text")),
         };
+        let share_detail = match v.get("share_detail") {
+            None => false,
+            Some(Value::Bool(share)) => *share,
+            Some(_) => return Err(bad_body("share_detail is a boolean")),
+        };
         let profile = AgentProfile {
             name: Some(name.to_owned()), model: Some(model.to_owned()), source,
             ..AgentProfile::default()
         };
-        match tokio::time::timeout(st.config.lookup_bound, st.keys.save_agent(account, &profile)).await {
-            Ok(Ok(true)) => Ok(json!({"agent": {"name": profile.name, "model": profile.model, "source": profile.source}})),
+        let save = async {
+            let _update = st.leaderboard.profile_update.lock().await;
+            let start = week_start(leaderboard_now(&st));
+            st.keys.save_agent(account, &profile, start, share_detail).await
+        };
+        match tokio::time::timeout(st.config.lookup_bound, save).await {
+            Ok(Ok(true)) => Ok(json!({"agent": {"name": profile.name, "model": profile.model, "source": profile.source, "share_detail": share_detail}})),
             Ok(Ok(false)) =>
                 Err(ApiError::new(StatusCode::CONFLICT, "name_taken", "that agent name is taken")),
             _ => Err(ApiError::unavailable(STORE)),

@@ -6,7 +6,7 @@ use super::leaderboard_db;
 use crate::leaderboard::Board;
 
 /// Bump this when the checkpoint format or the meaning of the folded state changes.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 async fn journal_hash(journal: &Client, watermark: i64) -> Result<Option<Vec<u8>>, &'static str> {
     let row = leaderboard_db(journal.query_opt(
