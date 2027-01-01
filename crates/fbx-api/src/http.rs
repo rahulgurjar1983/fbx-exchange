@@ -9499,7 +9499,7 @@ impl LeaderboardFold {
                 {
                     let seq: i64 = row.get(0);
                     if start >= crate::leaderboard::week_start(now) {
-                        return Some((board, seq - 1, None));
+                        return Some((board, seq.saturating_sub(1), None));
                     }
                     let activity = board.take_week_activity();
                     board.fold(&record).ok()?;

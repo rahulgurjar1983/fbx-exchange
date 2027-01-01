@@ -84,9 +84,9 @@ impl Activity {
             return;
         };
         let margin = if buy {
-            i128::from(reference) - i128::from(trade.price)
+            i128::from(reference).saturating_sub(i128::from(trade.price))
         } else {
-            i128::from(trade.price) - i128::from(reference)
+            i128::from(trade.price).saturating_sub(i128::from(reference))
         };
         let mut side = BatchSide {
             trade: trade.clone(),
@@ -107,9 +107,9 @@ impl Activity {
     }
 
     fn json(&self) -> Value {
-        let fills = u128::from(self.aggressor) + u128::from(self.resting);
+        let fills = u128::from(self.aggressor).saturating_add(u128::from(self.resting));
         let share = |n: u64| {
-            let n = u128::from(n) * 10_000;
+            let n = u128::from(n).saturating_mul(10_000);
             n.checked_div(fills)
                 .map(|bp| fixed(i128::try_from(bp).unwrap_or_default(), 2))
         };
@@ -175,11 +175,11 @@ impl WeekActivity {
         account_total.lots = account_total.lots.saturating_add(size);
         account_total.value = account_total
             .value
-            .saturating_add(size * u128::from(clear.trade.price));
+            .saturating_add(size.saturating_mul(u128::from(clear.trade.price)));
         if let Some(reference) = clear.trade.reference {
             account_total.references = account_total
                 .references
-                .saturating_add(size * u128::from(reference));
+                .saturating_add(size.saturating_mul(u128::from(reference)));
             account_total.referenced_lots = account_total.referenced_lots.saturating_add(size);
         }
         let size = &mut clear.accounts.entry(account.to_owned()).or_default()[usize::from(!buy)];
@@ -205,7 +205,7 @@ impl WeekActivity {
         market.batches = market.batches.saturating_add(1);
         market.volume = market
             .volume
-            .saturating_add(u128::from(trade.lots) * u128::from(trade.price));
+            .saturating_add(u128::from(trade.lots).saturating_mul(u128::from(trade.price)));
         if market
             .largest
             .as_ref()
