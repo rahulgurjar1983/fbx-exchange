@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "stop": "approval-rules",
+    "evidence_sha256": "561509fd5ba1ed84aa8a792b4baf1f05f5983b34ee17626f64dfa9e43436ed0f",
+    "date": "2027-01-01",
+    "reason": "owner 2027-01-01: no owner review needed at pilot stage",
+    "rehearsal": "check/auto_input_selftest.py"
+  }
+]
