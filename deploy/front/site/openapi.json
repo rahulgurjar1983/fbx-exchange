@@ -5431,13 +5431,13 @@
       "status": [
         409
       ],
-      "meaning": "The request names another account in expect_account than the one these credentials belong to. Nothing was done."
+      "meaning": "The request names another account in expect_account than the one these credentials belong to. The exchange did nothing."
     },
     "account_exists": {
       "status": [
         409
       ],
-      "meaning": "This account already exists. Nothing was done."
+      "meaning": "This account already exists. The exchange did nothing."
     },
     "address": {
       "status": [
@@ -5462,7 +5462,7 @@
       "status": [
         409
       ],
-      "meaning": "The order was cancelled before this request was applied."
+      "meaning": "The order was cancelled before this request took effect."
     },
     "already_expired": {
       "status": [
@@ -5486,7 +5486,7 @@
       "status": [
         409
       ],
-      "meaning": "The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. Nothing was written."
+      "meaning": "The exchange has not finished checking its archive from the beginning, or holds an archive breach marker, so it takes no rail resume yet. The exchange wrote nothing."
     },
     "backup": {
       "status": [
@@ -5510,7 +5510,7 @@
       "status": [
         409
       ],
-      "meaning": "The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later."
+      "meaning": "The book already holds the most open orders the exchange takes. The exchange wrote nothing; cancel an order or try again later."
     },
     "changed_by_fill": {
       "status": [
@@ -5541,7 +5541,7 @@
       "status": [
         409
       ],
-      "meaning": "The operation id names a different key request than the one made before. Nothing was changed."
+      "meaning": "The operation id names a different key request than the one made before. The exchange changed nothing."
     },
     "csrf": {
       "status": [
@@ -5571,7 +5571,7 @@
       "status": [
         409
       ],
-      "meaning": "The exchange's faucet account cannot cover the credit right now. Nothing was credited."
+      "meaning": "The exchange's faucet account cannot cover the credit right now. The exchange credited nothing."
     },
     "faucet_paused": {
       "status": [
@@ -5602,7 +5602,7 @@
       "status": [
         429
       ],
-      "meaning": "Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in."
+      "meaning": "The exchange paused signed-out feedback for today. Try again tomorrow (UTC), or sign in."
     },
     "feedback_rate": {
       "status": [
@@ -5633,7 +5633,7 @@
       "status": [
         401
       ],
-      "meaning": "The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again."
+      "meaning": "You signed the request for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again."
     },
     "guest_rate": {
       "status": [
@@ -5676,7 +5676,7 @@
       "status": [
         409
       ],
-      "meaning": "This kind of request is switched off on this exchange. The pilot does not answer it."
+      "meaning": "This exchange has switched off this kind of request. The pilot does not answer it."
     },
     "name_changed_today": {
       "status": [
@@ -5730,7 +5730,7 @@
       "status": [
         503
       ],
-      "meaning": "The account is being opened. Ask again after Retry-After; nothing was changed that you can rely on yet."
+      "meaning": "The exchange is opening the account. Ask again after Retry-After; nothing was changed that you can rely on yet."
     },
     "outcome_pending": {
       "status": [
@@ -5755,7 +5755,7 @@
       "status": [
         429
       ],
-      "meaning": "Signed-out page errors are paused for today, with feedback. Try again tomorrow (UTC), or sign in."
+      "meaning": "The exchange paused signed-out page errors for today, with feedback. Try again tomorrow (UTC), or sign in."
     },
     "page_error_rate": {
       "status": [
@@ -5767,7 +5767,7 @@
       "status": [
         503
       ],
-      "meaning": "Withdrawals of this asset are paused by the exchange. Nothing was written. Ask again after Retry-After."
+      "meaning": "The exchange paused withdrawals of this asset. The exchange wrote nothing. Ask again after Retry-After."
     },
     "pending": {
       "status": [
@@ -5797,7 +5797,7 @@
       "status": [
         409
       ],
-      "meaning": "Too many requests are already waiting for the sealed batch's outcome. Nothing was written; send it again after the outcome."
+      "meaning": "Too many requests are already waiting for the sealed batch's outcome. The exchange wrote nothing; send it again after the outcome."
     },
     "rail": {
       "status": [
@@ -5809,7 +5809,7 @@
       "status": [
         409
       ],
-      "meaning": "The rail is closing, so this request is not taken."
+      "meaning": "The rail is closing, so the exchange takes no such request."
     },
     "range": {
       "status": [
@@ -5845,19 +5845,19 @@
       "status": [
         503
       ],
-      "meaning": "The exchange was restored from its records and keeps its public routes closed until the operator records fresh pauses for every rail. Trading and transfers are closed for now. Nothing was written. Ask again after Retry-After."
+      "meaning": "The exchange was restored from its records and keeps its public routes closed until the operator records fresh pauses for every rail. The exchange has closed trading and transfers for now. The exchange wrote nothing. Ask again after Retry-After."
     },
     "resuming": {
       "status": [
         503
       ],
-      "meaning": "The exchange is catching up on batches it missed. Only cancels are taken. Nothing was written. Ask again after Retry-After."
+      "meaning": "The exchange is catching up on batches it missed. The exchange takes only cancels. The exchange wrote nothing. Ask again after Retry-After."
     },
     "revoked": {
       "status": [
         409
       ],
-      "meaning": "The key is revoked."
+      "meaning": "Someone revoked the key."
     },
     "scope": {
       "status": [
@@ -5929,7 +5929,7 @@
       "status": [
         409
       ],
-      "meaning": "The account already has the most accepted orders the exchange takes in its window. Nothing was written; this new client id may be sent again later."
+      "meaning": "The account already has the most accepted orders the exchange takes in its window. The exchange wrote nothing; this new client id may be sent again later."
     },
     "unavailable": {
       "status": [
