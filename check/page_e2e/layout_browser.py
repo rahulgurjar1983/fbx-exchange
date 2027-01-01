@@ -1588,6 +1588,27 @@ HEADER_PAGES = [("/", "Trade", True), ("/docs/", "API and agents", False), ("/do
                 ("/market/", "Market", True)]
 
 
+def header_links_are_read_in_one_moment(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    held = []
+    page.route("**/v1/markets", lambda route: held.append(route))
+    page.goto("/challenge/", wait_until="domcontentloaded")
+    nav = page.get_by_role("navigation", name="Site", exact=True)
+    expect(nav).to_be_visible()
+    early = [text for text, _, _, _ in header_links(page, nav, settled=False)]
+    if "Challenge" in early or "Agent league" in early or len(early) != 6:
+        b.fail(f"shared header: before the market answers the links are {early}, wanted the six that are always shown")
+    expect(page.locator("body")).to_be_visible()
+    for route in held:
+        route.continue_()
+    rows = header_links(page, nav)
+    seen = [(text, href) for text, href, _, _ in rows]
+    if seen != SITE_PRIMARY:
+        b.fail(f"shared header: after the market answers the links are {seen}, wanted {SITE_PRIMARY}")
+    run.close(ctx)
+    b.passed("shared header: the links are read in one moment after the Challenge link appears, so a late market answer cannot split the list")
+
+
 def shared_header_matches(run):
     ctx, page = run.context(viewport=DESKTOP)
     problems = []
@@ -1696,6 +1717,7 @@ def market_page(run):
 def public_pages(run):
     site_on_other_pages(run)
     shared_header_matches(run)
+    header_links_are_read_in_one_moment(run)
     market_page(run)
 
 
