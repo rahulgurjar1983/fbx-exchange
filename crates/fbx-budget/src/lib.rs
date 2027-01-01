@@ -401,13 +401,15 @@ pub const HOST_ROLLOUT_JOURNAL_TAIL_ROWS: u32 = 200_000;
 pub const HOST_ROLLOUT_JOURNAL_COPY_ROWS: u32 = 2_048;
 /// The maximum time rollout lock acquisition waits for a journal dump.
 pub const HOST_ROLLOUT_DUMP_WAIT: Duration = ms(60_000);
-/// The highest host IO pressure (`/proc/pressure/io` some avg10, in percent) at which a rollout
-/// starts or continues a heavy host step. A quiet pilot host reads under 6; the rollout's own
-/// backup, upload and image pull held it at 20 to 37 while the writer's 2 s bound was at risk.
+/// The highest host IO pressure, in percent, at which a rollout admits a heavy host step.
+///
+/// The reading is `/proc/pressure/io` some avg10. A quiet pilot host reads under 6; the rollout's
+/// own backup, upload and image pull held it at 20 to 37 while the writer's 2 s bound was at risk.
 pub const HOST_ROLLOUT_IO_AVG10_MAX: u32 = 10;
-/// The most time one host step of a rollout spends in all its waits for calm IO and for another
-/// heavy step to end; past it the step stops before its next heavy command, or is skipped when the
-/// exchange was already replaced.
+/// The most time one host step of a rollout spends in all its waits for calm IO.
+///
+/// The waits include waiting for another heavy step to end. Past the cap the step stops before its
+/// next heavy command, or is skipped when the exchange was already replaced.
 pub const HOST_ROLLOUT_IO_WAIT: Duration = ms(120_000);
 /// How often a waiting heavy step reads the host's IO pressure again.
 pub const HOST_ROLLOUT_IO_POLL: Duration = ms(2_000);
