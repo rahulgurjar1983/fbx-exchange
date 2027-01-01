@@ -1753,11 +1753,22 @@ deploy/aws/pilot-ops.sh house-account --list
 ```
 
 The command signs up through the public browser flow, adds an invite if the host requires one,
-verifies the address through Kratos admin and proves password and TOTP sign-in. The mode-600
+verifies the address with Kratos's admin JSON Patch endpoint and proves password and TOTP sign-in. The mode-600
 file contains `account`, `email`, `password` and `totp`. It is saved before marking, so keep it
 if the transaction refuses. The command refuses an existing output path. To recover a creation
-that stopped after sign-up, run with `--resume` and a fresh output path. For an existing identity
-this issues a new password, revokes its sessions and reuses its enrolled TOTP when present.
+that stopped at admin verification on 2027-01-01, use the updated checkout and run these commands
+with unused output paths. Preview each command by omitting `--apply`.
+
+```sh
+install -d -m 700 "$HOME/.config/fbx/house-accounts"
+deploy/aws/pilot-ops.sh house-account house-momentum --resume --out "$HOME/.config/fbx/house-accounts/house-momentum.json" --apply
+deploy/aws/pilot-ops.sh house-account house-reverter --resume --out "$HOME/.config/fbx/house-accounts/house-reverter.json" --apply
+deploy/aws/pilot-ops.sh house-account --list
+```
+
+Resume finds the existing identity by its operator address, issues a new password, revokes its
+sessions and verifies the address. It enrols TOTP if needed, opens the exchange account, saves
+the credentials and marks the account.
 
 The weekly challenge uses the earliest visible, non-guest operator with a test-money claim,
 breaking ties by account ID. Existing marks take their time from the journal's account opening

@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import hmac
 import http.server
@@ -21,7 +22,8 @@ AWS = ROOT / "deploy" / "aws"
 MAKER = "80" + "0" * 28 + "01"
 HIGH = "90" + "0" * 28 + "02"
 LOW = "70" + "0" * 28 + "03"
-IDENTITIES = {"house-maker": (MAKER, 1), "house-momentum": (HIGH, 2), "house-reverter": (LOW, 3)}
+PARTIAL = "a0" + "0" * 28 + "04"
+IDENTITIES = {"house-maker": (MAKER, 1), "house-momentum": (HIGH, 2), "house-reverter": (LOW, 3), "house-partial": (PARTIAL, 4)}
 SECRET = "JBSWY3DPEHPK3PXP"
 CREATED = "2026-12-29T10:00:00Z"
 
@@ -40,9 +42,11 @@ def uuid(name):
 
 
 def identity(name, password, *, verified=False):
+    address = {"value": email(name), "via": "email", "status": "pending", "verified": False}
+    if verified:
+        address.update(verified=True, status="completed", verified_at=CREATED)
     return {"id": uuid(name), "traits": {"email": email(name)}, "state": "active", "schema_id": "fbx",
-            "verifiable_addresses": [{"value": email(name), "via": "email", "status": "pending", "verified": verified}],
-            "password": password}
+            "verifiable_addresses": [address], "password": password}
 
 
 def admin(state, request):
@@ -65,12 +69,27 @@ def admin(state, request):
     if method == "PUT":
         body = json.loads(data)
         assert body["traits"] == person["traits"] and body["schema_id"] == person["schema_id"]
-        address, = body["verifiable_addresses"]
-        assert address["value"] == person["traits"]["email"] and address["verified"] and address["status"] == "completed"
-        person["verifiable_addresses"] = body["verifiable_addresses"]
         if "credentials" in body:
             person["password"] = body["credentials"]["password"]["config"]["password"]
             state["resets"] += 1
+    elif method == "PATCH":
+        assert b"Content-Type: application/json" in head.splitlines()
+        addresses = [dict(address) for address in person["verifiable_addresses"]]
+        for item in json.loads(data):
+            base, index, field = item["path"].rsplit("/", 2)
+            assert base == "/verifiable_addresses"
+            address = addresses[int(index)]
+            op, value = item["op"], item["value"]
+            if op == "test":
+                return 400, None
+            assert field in ("verified", "status", "verified_at")
+            if op == "replace" and field not in address:
+                return 400, None
+            assert op == "replace" or (op == "add" and field == "verified_at")
+            address[field] = value
+        person["verifiable_addresses"] = addresses
+    else:
+        assert method == "GET"
     answer = {k: v for k, v in person.items() if k not in ("password", "totp")}
     if params.get("include_credential") == ["totp"] and person.get("totp"):
         answer["credentials"] = {"totp": {"config": {"totp_url": f"otpauth://totp/FBX?secret={person['totp']}"}}}
@@ -149,7 +168,10 @@ class Public(http.server.BaseHTTPRequestHandler):
             status, out = (200, {"authenticator_assurance_level": "aal2"}) if "aal=2" in cookies else (403, {"flow": "01234567-0123-0123-0123-0123456789ab"})
         elif method == "GET" and path == "/v1/session":
             assert session and "aal=2" in cookies
-            status, out = 200, {"account": IDENTITIES[session][0], "guest": False}
+            account = IDENTITIES[session][0]
+            sql(self.server.pg_env, "identity",
+                f"INSERT INTO account VALUES ('{uuid(session)}', decode('{account}', 'hex'), 'open') ON CONFLICT (identity) DO NOTHING")
+            status, out = 200, {"account": account, "guest": False}
         else:
             assert method == "POST" and re.fullmatch(r"flow=[0-9a-f-]{36}", query)
             assert "csrf=flow" in cookies and body["csrf_token"] == "csrf-fixture"
@@ -209,9 +231,14 @@ def flows(op, env, out, fixture):
     target = out / "house momentum.json"
     before = flags()
     r = run("house-momentum", "--apply", "--out", str(target))
+    expect("Kratos did not verify the operator address" not in r.stderr, "fresh creation: Kratos did not verify the operator address")
     expect(r.returncode == 0 and "before 1, after 2" in r.stdout + r.stderr, "creation did not report one operator added")
     held = json.loads(target.read_text())
     people = json.loads(fixture.read_text())["identities"]
+    address, = people["house-momentum"]["verifiable_addresses"]
+    expect(address["verified"] is True and address["status"] == "completed"
+           and datetime.datetime.fromisoformat(address["verified_at"]).utcoffset() == datetime.timedelta(0),
+           "fresh creation did not record completed verification with a UTC timestamp")
     expect(stat.S_IMODE(target.stat().st_mode) == 0o600
            and held == {"account": HIGH, "email": email("house-momentum"), "password": people["house-momentum"]["password"], "totp": SECRET}
            and flags() == f"{before}\n{HIGH}", "creation gave wrong credentials or changed the wrong flags")
@@ -248,10 +275,36 @@ def flows(op, env, out, fixture):
            and flags() == f"{LOW}\n{MAKER}\n{HIGH}", "a newer house account with a lower id was not marked")
     r = run("house-maker", "--unmark", "--apply")
     expect(r.returncode != 0 and flags() == f"{LOW}\n{MAKER}\n{HIGH}", "unmark removed the challenge bot")
+
+    partial, target = "house-partial", out / "partial"
+    account_query = f"SELECT encode(account, 'hex') FROM account WHERE identity = '{uuid(partial)}' AND state = 'open'"
+    before = json.loads(fixture.read_text())
+    person = before["identities"][partial]
+    expect(not person["verifiable_addresses"][0]["verified"] and "totp" not in person
+           and not target.exists() and not sql(env, "identity", account_query),
+           "partial recovery fixture already has verification, TOTP, credentials or an account")
+    r = run(partial, "--resume", "--apply", "--out", str(target))
+    expect("Kratos did not verify the operator address" not in r.stderr, "partial resume: Kratos did not verify the operator address")
+    expect(r.returncode == 0 and "before 3, after 4" in r.stdout + r.stderr and target.is_file(),
+           "partial resume did not save credentials and mark the account")
+    state = json.loads(fixture.read_text())
+    recovered = state["identities"][partial]
+    saved = json.loads(target.read_text())
+    address, = recovered["verifiable_addresses"]
+    expect(recovered["id"] == person["id"] and state["registrations"] == before["registrations"]
+           and state["resets"] == before["resets"] + 1 and recovered["password"] != person["password"]
+           and address["verified"] is True and address["status"] == "completed" and address.get("verified_at")
+           and stat.S_IMODE(target.stat().st_mode) == 0o600
+           and saved == {"account": PARTIAL, "email": email(partial), "password": recovered["password"], "totp": recovered["totp"]}
+           and recovered["totp"] == SECRET and sql(env, "identity", account_query) == PARTIAL
+           and flags() == f"{LOW}\n{MAKER}\n{HIGH}\n{PARTIAL}",
+           "partial resume did not reset, verify, enrol TOTP and open the account for the original identity")
+    print("PASS: resume recovered an unverified identity with no TOTP, exchange account or credential file")
+
     sql(env, "identity", f"ALTER TABLE leaderboard_profile DROP CONSTRAINT leaderboard_profile_pkey; "
         f"INSERT INTO leaderboard_profile(account, operator) VALUES(decode('{HIGH}', 'hex'), true)")
     r = run("house-momentum", "--unmark", "--apply")
-    expect(r.returncode != 0 and "changed 2 rows" in r.stderr and flags() == f"{LOW}\n{MAKER}\n{HIGH}\n{HIGH}",
+    expect(r.returncode != 0 and "changed 2 rows" in r.stderr and flags() == f"{LOW}\n{MAKER}\n{HIGH}\n{HIGH}\n{PARTIAL}",
            "a two-row update committed")
     print("PASS: a newer lower id can be marked, the bot is protected, and zero- and two-row updates refuse")
 
@@ -284,9 +337,10 @@ def main():
             (op.deploy / script).write_bytes((AWS / script).read_bytes())
         invites = root / "invites"
         invites.mkdir()
-        (invites / "invites").write_text(email("house-maker") + "\n")
+        (invites / "invites").write_text(email("house-maker") + "\n" + email("house-partial") + "\n")
         fixture = root / "state.json"
-        fixture.write_text(json.dumps({"identities": {"house-maker": identity("house-maker", "fixture-maker-password", verified=True)},
+        fixture.write_text(json.dumps({"identities": {"house-maker": identity("house-maker", "fixture-maker-password", verified=True),
+                                                     "house-partial": identity("house-partial", "fixture-partial-password")},
                                       "resets": 0, "registrations": 0}))
         tool = op.bin / "docker"
         tool.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(__file__)} --docker "$@"\n')
@@ -308,13 +362,15 @@ def main():
             sql(env, "kratos", "CREATE TABLE identities (id uuid, traits jsonb, created_at timestamptz)")
             sql(env, "journal", "CREATE TABLE journal (kind text, line text, seq bigint)")
             for name, (account, _) in IDENTITIES.items():
-                sql(env, "identity", f"INSERT INTO account VALUES ('{uuid(name)}', decode('{account}', 'hex'), 'open')")
                 sql(env, "kratos", f"""INSERT INTO identities VALUES ('{uuid(name)}', '{{"email":"{email(name)}"}}', '{CREATED}')""")
+                if account == PARTIAL:
+                    continue
+                sql(env, "identity", f"INSERT INTO account VALUES ('{uuid(name)}', decode('{account}', 'hex'), 'open')")
                 sql(env, "journal", f"""INSERT INTO journal VALUES ('account_opened', '{{"account":"{account}","time":"{CREATED}"}}', 1)""")
                 sql(env, "journal", f"""INSERT INTO journal VALUES ('faucet_credit', '{{"account":"{account}","time":"{CREATED}","body":{{"credits":[{{"asset":"USDT","amount":"1000000"}}]}}}}', 2)""")
             sql(env, "identity", f"INSERT INTO leaderboard_profile(account, operator) VALUES (decode('{MAKER}', 'hex'), true)")
             with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Public) as server:
-                server.fixture, server.invites = fixture, invites / "invites"
+                server.fixture, server.invites, server.pg_env = fixture, invites / "invites", env
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
