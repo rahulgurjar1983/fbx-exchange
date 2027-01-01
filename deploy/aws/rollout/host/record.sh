@@ -1,21 +1,15 @@
 set -euo pipefail
+journal_exclude_dump
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; chmod 700 "$t"
 q() { docker exec -i -u postgres fbx-postgres-1 psql -X -At -F '|' -v ON_ERROR_STOP=1 -d "$1" | sed '/^BEGIN$/d;/^COMMIT$/d'; }
 echo "T $(date -u +%FT%T.%3NZ)"
-q journal > "$t/orders" <<'SQL'
-BEGIN READ ONLY;
-SELECT line FROM journal WHERE kind IN ('order_accepted','order_cancelled','cancel_all','order_expired','fill','order_modified','order_replaced','account_opened','faucet_credit') ORDER BY seq;
-COMMIT;
-SQL
-q journal <<'SQL'
-BEGIN READ ONLY;
-SELECT 'J_HEAD ' || max(seq) || ' count ' || count(*) FROM journal;
-SELECT 'J_GEN ' || string_agg(DISTINCT encode(generation,'hex'), ',') FROM journal;
-SELECT 'SEG ' || count(*) || ' max_last ' || max(last) FROM segment;
-SELECT 'WALK through ' || through || ' breach ' || coalesce(breach::text,'NULL') FROM archive_walk;
-SELECT 'REFINERY ' || max(version) FROM refinery_schema_history;
-COMMIT;
-SQL
+journal_read record | sed '/^$/d' > "$t/summary"
+head="$(sed -nE 's/^J_HEAD ([0-9]+) count [0-9]+$/\1/p' "$t/summary")"
+[[ "$head" =~ ^[0-9]+$ ]] && ! grep -qE '^J_GEN over-budget' "$t/summary" \
+  || { cat "$t/summary" >&2; echo "FAIL: the rollout could not prove the journal head and generations within its evidence budget" >&2; exit 1; }
+cat "$t/summary"
+echo "ORDERS_WINDOW first $((head > FBX_ROLLOUT_JOURNAL_ROWS ? head - FBX_ROLLOUT_JOURNAL_ROWS + 1 : 1)) head $head"
+journal_read orders "$head" > "$t/orders"
 q identity > "$t/acc" <<'SQL'
 BEGIN READ ONLY;
 SELECT encode(account,'hex') || '|' || identity || '|' || state FROM account;
@@ -31,7 +25,7 @@ BEGIN READ ONLY;
 SELECT 'KRATOS_SESSIONS active ' || count(*) FILTER (WHERE active AND expires_at > now()) FROM sessions;
 COMMIT;
 SQL
-python3 -I - "$t" <<'PY'
+python3 -I - "$t" "$FBX_ROLLOUT_JOURNAL_ROWS" <<'PY'
 import collections, hashlib, json, sys
 d = sys.argv[1]
 ids = dict(l.split("|") for l in open(f"{d}/ids").read().split())
@@ -40,8 +34,12 @@ tester_acc = {a for a, i, s in acc if ids.get(i) == "other"}
 smoke_acc = {a for a, i, s in acc if ids.get(i) == "smoke"}
 orphan_acc = {a for a, i, s in acc if i not in ids}
 opened, claims, open_, ioc = set(), collections.Counter(), {}, 0
-for line in open(f"{d}/orders"):
-    r = json.loads(line); k, b, a = r["kind"], r["body"], r.get("account")
+with open(f"{d}/orders") as stream:
+    records = [json.loads(line) for line in stream if line.strip()]
+if len(records) > int(sys.argv[2]):
+    sys.exit("FAIL: rollout order and account history exceeded the indexed evidence budget")
+for r in sorted(records, key=lambda r: r["seq"]):
+    k, b, a = r["kind"], r["body"], r.get("account")
     if k == "account_opened": opened.add(a)
     elif k == "faucet_credit": claims[a] += 1
     elif k == "order_accepted":

@@ -389,6 +389,18 @@ pub const AUDIT_EVERY: Duration = ms(3_600_000);
 /// A primary object older than this missing from or differing in backup is a finding
 /// (spec 1n section 2).
 pub const BACKUP_STALE_AFTER: Duration = ms(900_000);
+/// The statement limit for one indexed rollout read of the live journal.
+pub const HOST_ROLLOUT_JOURNAL_STATEMENT: Duration = ms(3_000);
+/// The lock wait allowed to a rollout journal reader.
+pub const HOST_ROLLOUT_JOURNAL_LOCK: Duration = ms(250);
+/// The journal rows, counted back from the head, whose order events one rollout record replays.
+pub const HOST_ROLLOUT_JOURNAL_ROWS: u32 = 24_000;
+/// The most rows past the archive walk's proved prefix that a rollout record counts by key range.
+pub const HOST_ROLLOUT_JOURNAL_TAIL_ROWS: u32 = 200_000;
+/// The maximum sequence width of one rollout journal COPY.
+pub const HOST_ROLLOUT_JOURNAL_COPY_ROWS: u32 = 2_048;
+/// The maximum time rollout lock acquisition waits for a journal dump.
+pub const HOST_ROLLOUT_DUMP_WAIT: Duration = ms(60_000);
 /// The longest the last rollout step spends packing, uploading and checking old host backups; the
 /// step stops there and leaves what it did not finish on the host.
 pub const HOST_BACKUP_ARCHIVE_BOUND: Duration = ms(1_200_000);
