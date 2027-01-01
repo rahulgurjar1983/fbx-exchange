@@ -26150,8 +26150,8 @@ async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
     let (status, reply) = ticking(&clock, s.call(&guest, "POST", "/v1/orders", sell)).await;
     assert_eq!(status, 200, "{reply}");
     archived_to_the_head(&s, &clock).await;
-    let seal = to_the_next_minute_seal(&clock, &feed);
-    until_outcomes(&admin, "the guest's cross clears", before + 1, seal).await;
+    let next_seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the guest's cross clears", before + 1, next_seal).await;
     archived_to_the_head(&s, &clock).await;
     let board = leaderboard_at_the_head(&s, &clock).await;
     let (status, league) = s.call_unsigned("GET", "/v1/leaderboard?period=week").await;
@@ -26162,7 +26162,7 @@ async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
     })
     .await;
     assert_eq!(notes["notes"][0]["name"], "Probe-Owl", "{notes}");
-    let trades = until_market_read(&clock, "the trade is public", || async {
+    let public_trades = until_market_read(&clock, "the trade is public", || async {
         let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
         (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
     })
@@ -26181,7 +26181,7 @@ async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
         ("leaderboard", &board),
         ("agent league", &league),
         ("notes", &notes),
-        ("trades", &trades),
+        ("trades", &public_trades),
     ] {
         let text = output.to_string();
         for secret in &secrets {
