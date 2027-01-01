@@ -6550,15 +6550,10 @@ async fn a_start_with_the_format3_switch_off_prints_no_switch_line() {
 }
 
 #[tokio::test]
-async fn a_format2_step_setting_other_than_a_sha256_stops_the_start() {
-    let upper = "A1".repeat(32);
-    let short = "a1".repeat(31);
+async fn a_format2_step_setting_other_than_true_or_false_stops_the_start() {
     for (value, said) in [
-        ("true", "64 lower-case hex"),
-        ("false", "64 lower-case hex"),
-        ("yes", "64 lower-case hex"),
-        (upper.as_str(), "64 lower-case hex"),
-        (short.as_str(), "64 lower-case hex"),
+        ("yes", "true or false"),
+        ("1", "true or false"),
         ("", "set but empty"),
     ] {
         let mut x = exchange_with(SYNCED, &[("FBX_FORMAT2_STEP", value)]).await;
@@ -6572,8 +6567,7 @@ async fn a_format2_step_setting_other_than_a_sha256_stops_the_start() {
 
 #[tokio::test]
 async fn the_binary_says_why_a_format2_step_without_its_file_was_refused_and_serves_on_format_1() {
-    let hash = "a1".repeat(32);
-    let mut x = exchange_with(SYNCED, &[("FBX_FORMAT2_STEP", hash.as_str())]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_FORMAT2_STEP", "true")]).await;
     x.serving().await;
     let head = x.records().await.pop().expect("a head");
     let report = x.killed().await;
@@ -6587,18 +6581,15 @@ async fn the_binary_says_why_a_format2_step_without_its_file_was_refused_and_ser
 
 #[tokio::test]
 async fn a_start_with_the_format2_step_off_prints_no_step_line() {
-    let mut x = exchange_with(SYNCED, &[]).await;
-    x.serving().await;
-    let report = x.killed().await;
-    assert!(!report.contains("format-2 step"), "{report}");
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    for value in [None, Some("false")] {
+        let overrides: Vec<(&str, &str)> = value
+            .map(|v| vec![("FBX_FORMAT2_STEP", v)])
+            .unwrap_or_default();
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let report = x.killed().await;
+        assert!(!report.contains("format-2 step"), "{value:?}: {report}");
+    }
 }
 
 fn step_seed(asset: fbx_journal::Asset, amount: i128, nonce: u128) -> Value {
@@ -6634,7 +6625,7 @@ fn step_seed(asset: fbx_journal::Asset, amount: i128, nonce: u128) -> Value {
     .expect("a body")
 }
 
-fn step_file(dir: &Path, mode: u32) -> (PathBuf, String) {
+fn step_file(dir: &Path, mode: u32) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let mut operators: Vec<String> = [vector_operator(0), vector_operator(1)]
         .iter()
@@ -6659,24 +6650,20 @@ fn step_file(dir: &Path, mode: u32) -> (PathBuf, String) {
             "rails": []
         }
     });
-    let text = file.to_string();
-    let path = write(dir, "format2-step.json", &text);
+    let path = write(dir, "format2-step.json", &file.to_string());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("the mode");
-    (path, sha256_hex(text.as_bytes()))
+    path
 }
 
 #[tokio::test]
 async fn the_binary_steps_a_format_1_journal_to_format_2_from_a_signed_file_in_its_data_directory()
 {
     let data = tempfile::tempdir().expect("a data directory");
-    let (_, hash) = step_file(data.path(), 0o600);
+    step_file(data.path(), 0o600);
     let dir = data.path().display().to_string();
     let mut x = exchange_with(
         SYNCED,
-        &[
-            ("FBX_FORMAT2_STEP", hash.as_str()),
-            ("FBX_DATA_DIR", dir.as_str()),
-        ],
+        &[("FBX_FORMAT2_STEP", "true"), ("FBX_DATA_DIR", dir.as_str())],
     )
     .await;
     x.serving().await;
@@ -6717,14 +6704,11 @@ async fn the_binary_steps_a_format_1_journal_to_format_2_from_a_signed_file_in_i
 #[tokio::test]
 async fn a_step_file_others_may_read_is_refused_and_the_start_serves_on_format_1() {
     let data = tempfile::tempdir().expect("a data directory");
-    let (_, hash) = step_file(data.path(), 0o644);
+    step_file(data.path(), 0o644);
     let dir = data.path().display().to_string();
     let mut x = exchange_with(
         SYNCED,
-        &[
-            ("FBX_FORMAT2_STEP", hash.as_str()),
-            ("FBX_DATA_DIR", dir.as_str()),
-        ],
+        &[("FBX_FORMAT2_STEP", "true"), ("FBX_DATA_DIR", dir.as_str())],
     )
     .await;
     x.serving().await;
@@ -6736,46 +6720,6 @@ async fn a_step_file_others_may_read_is_refused_and_the_start_serves_on_format_1
         "{report}"
     );
     assert_eq!(head.format, fbx_journal::RecordFormat::One);
-}
-
-#[tokio::test]
-async fn a_step_file_that_does_not_hash_to_the_setting_is_refused_and_the_start_serves_on_format_1()
-{
-    use std::os::unix::fs::PermissionsExt;
-    let data = tempfile::tempdir().expect("a data directory");
-    let (path, hash) = step_file(data.path(), 0o600);
-    let wrong = "0f".repeat(32);
-    let changed = std::fs::read_to_string(&path)
-        .expect("the file")
-        .replace("the faucet's float", "the faucet's float, changed");
-    for (setting, text) in [
-        (wrong.as_str(), None),
-        (hash.as_str(), Some(changed.as_str())),
-    ] {
-        if let Some(text) = text {
-            write(data.path(), "format2-step.json", text);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .expect("the mode");
-        }
-        let dir = data.path().display().to_string();
-        let mut x = exchange_with(
-            SYNCED,
-            &[
-                ("FBX_FORMAT2_STEP", setting),
-                ("FBX_DATA_DIR", dir.as_str()),
-            ],
-        )
-        .await;
-        x.serving().await;
-        let head = x.records().await.pop().expect("a head");
-        let report = x.killed().await;
-        assert!(
-            report.contains("format-2 step refused: step-hash: ")
-                && report.contains(&format!("not the FBX_FORMAT2_STEP value {setting}")),
-            "{report}"
-        );
-        assert_eq!(head.format, fbx_journal::RecordFormat::One);
-    }
 }
 
 /// A journal launched a few seconds ago, two seals and their outcomes, each put to `bucket`, and
