@@ -16,7 +16,7 @@ RUNBOOK = ROOT / "docs" / "pilot-runbook.md"
 DAY = 86400
 BUCKET = "fbx-pilot-database-backup-test"
 TOOLS = ("bash", "env", "tar", "gzip", "sha256sum", "find", "sort", "awk", "sed", "date", "wc", "tee", "mkdir", "rm", "cat", "head", "tail", "cut",
-         "stat", "timeout", "basename", "dirname", "readlink", "mktemp", "ls", "grep", "tr", "du", "df", "cp", "mv", "touch", "sleep", "xargs", "uniq", "printf", "id", "chmod", "mkfifo", "kill", "cmp", "python3", "nproc")
+         "stat", "timeout", "basename", "dirname", "readlink", "mktemp", "ls", "grep", "tr", "du", "df", "cp", "mv", "touch", "sleep", "xargs", "uniq", "printf", "id", "chmod", "mkfifo", "kill", "cmp", "python3", "nproc", "nice", "ionice", "renice", "flock")
 
 FAKE_AWS = r"""#!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE_S3/log"
@@ -147,6 +147,8 @@ class Host:
         (self.dk / "images-size").write_text("12.2GB")
         (self.dk / "log").write_text("")
         (self.s3 / "log").write_text("")
+        self.pressure = self.tmp / "pressure-io"
+        self.pressure.write_text("some avg10=0.50 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
 
     def make_backup(self, name, age_days, files=3, size=2000):
         d = self.backups / name
@@ -161,8 +163,13 @@ class Host:
 
     def run(self, script, *args, path=None, extra=None):
         env = {"PATH": f"{path or self.bin}", "FBX_BACKUP_DIR": str(self.backups), "FBX_HOST_ENV": str(self.env_file), "FAKE_S3": str(self.s3),
-               "FAKE_BUCKET": BUCKET, "FAKE_DOCKER": str(self.dk), "FAKE_BIN": str(self.bin), "HOME": str(self.tmp), "TZ": "UTC", **(extra or {})}
-        r = subprocess.run([str(self.bin / "bash"), "-s", "--", *args], stdin=open(script), capture_output=True, text=True, env=env, timeout=120, check=False)
+               "FAKE_BUCKET": BUCKET, "FAKE_DOCKER": str(self.dk), "FAKE_BIN": str(self.bin), "HOME": str(self.tmp), "TZ": "UTC",
+               "FBX_ROLLOUT_IO_AVG10_MAX": "10", "FBX_ROLLOUT_IO_WAIT_MS": "0", "FBX_ROLLOUT_IO_POLL_MS": "10",
+               "FBX_ROLLOUT_IO_PRESSURE": str(self.pressure), "FBX_ROLLOUT_HEAVY_LOCK": str(self.tmp / "heavy.lock"), **(extra or {})}
+        body = Path(script).read_text()
+        if Path(script).stem in ("archive", "prune", "prepull"):
+            body = (HOST.parent / "heavy.sh").read_text() + body
+        r = subprocess.run([str(self.bin / "bash"), "-s", "--", *args], input=body, capture_output=True, text=True, env=env, timeout=120, check=False)
         return r.returncode, r.stdout, r.stderr
 
 
