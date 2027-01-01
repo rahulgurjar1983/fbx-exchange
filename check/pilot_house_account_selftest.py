@@ -81,8 +81,7 @@ def admin(state, request):
             address = addresses[int(index)]
             op, value = item["op"], item["value"]
             if op == "test":
-                assert field in ("value", "via") and address[field] == value
-                continue
+                return 400, None
             assert field in ("verified", "status", "verified_at")
             if op == "replace" and field not in address:
                 return 400, None
