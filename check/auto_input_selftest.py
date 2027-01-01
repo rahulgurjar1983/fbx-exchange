@@ -743,7 +743,7 @@ def rules_cases(repo, base, tmp):
 
 def approval_cases(repo, base, tmp):
     gh_install(tmp)
-    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)})"
+    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)}) (pilot stage: no owner review)"
     check("an_exact_approval_lets_the_format_switch_stop_through_as_a_note",
           approved_note(repo, base, tmp, "ap-exact", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest())), note % "format-switch"))
     check("an_exact_approval_of_a_launch_terms_change_lets_it_through_as_a_note",
@@ -774,7 +774,7 @@ def approval_cases(repo, base, tmp):
                words=("outside the 14 days an approval lasts",)))
     check("an_approval_dated_fourteen_days_ago_still_passes_the_stop",
           approved_note(repo, base, tmp, "ap-fourteen", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(14))),
-                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)})"))
+                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)}) (pilot stage: no owner review)"))
     check("an_approval_alone_changes_nothing_and_blocks",
           plan(repo, base, tmp, "ap-alone", lambda r: approve(r, "format-switch", switch_digest()), ["approval-without-change"], exact=True))
     held = prepare(repo, base, "ap-held", lambda r: approve(r, "format-switch", switch_digest()))
