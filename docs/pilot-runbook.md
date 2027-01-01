@@ -944,6 +944,15 @@ rm -rf "$tmp"
 The archive needs room for one download in the temporary directory. `pilot-ops.sh health` prints the
 backups' total size, count and oldest and newest dates.
 
+Host backups are release-time rollback aids, not the durable record. The durable record of the
+pilot's journal is the live PostgreSQL database with its pgBackRest backup in the database backup
+bucket (full and differential backups on the `fbx-database-backup-full` and `-diff` timers, and WAL
+pushed to S3 as it fills; see "The database backup disk is filling"), which "Recovery (plan 1zp)"
+restores. The certification records archive cannot stand in for it: its segments expire after 2
+days (`test_expiry_days` in `stack.tf`, `FBX_ARCHIVE_EXPIRY_DAYS=2`), so it cannot rebuild the
+journal (spec 1zp section 1, row 2). "Operator changes still to apply" below still lists the backup
+timers; confirm they run with `sudo -n /opt/fbx/deploy/database-backup.sh info` on the host.
+
 ### Growing the exchange root disk
 
 The exchange host's root disk is `volume_size` in `aws_instance.exchange` (40 GB since issue #524).
@@ -1868,10 +1877,76 @@ head. That stops being true only with the format-3 readers-first release (sectio
 
 The owner decided on 2027-01-01 (plan decision 7) that both one-way steps are rehearsed on a copy of
 the real journal before either runs. `check/journal_rehearsal.py` does this on a work machine with
-Docker. It never reaches the pilot, its buckets or AWS. The operator fetches the backups; the tool
+Docker. It never reaches the pilot, its buckets or AWS. The operator fetches the copy; the tool
 only reads the files it is given.
 
-**What it needs.** The host backups are incremental. Each `fbx-<id>` directory holds
+**The archived host backups cannot rebuild the journal from row 1.** Checked on 2027-01-01, the
+archive holds 70 backups. Three are old-style full `journal.dump` files (p3 to p5, 1 and 2
+December, up to about row 1,054,000). Then come incrementals `journal-rows-from-<N>.copy` from row
+1,054,000 to 1,481,000, and from row 3,030,483 on. Rows from about 1.48 million to 3.03 million
+are in no backup, and the hash links break at rows 1238001, 1263001 and 1481001. The tool refuses
+that chain, as it should. So rehearse on a dump of the live journal.
+
+**The dump.** `pilot-ops.sh journal-dump` streams the whole journal from the live database
+straight to the operator's machine. It is a dry run unless `--apply` is given. Run it from a
+checkout on the machine that holds the pilot's SSH access (the operator runs these):
+
+```bash
+mkdir -p ~/fbx-rehearsal-dump
+deploy/aws/pilot-ops.sh journal-dump --out ~/fbx-rehearsal-dump/pilot.copy.gz
+deploy/aws/pilot-ops.sh journal-dump --out ~/fbx-rehearsal-dump/pilot.copy.gz --apply
+```
+
+It writes `pilot.copy.gz` (the rows in the host backup's copy format, gzipped), `pilot.identity.dump`,
+`pilot.kratos.dump` and `pilot.journal-except-journal-rows.dump` (the same `pg_dump -Fc` files a host
+backup holds) and, last, `pilot.manifest.json`: the row count, the first and last row, the head
+hash, the transaction's isolation and lock timeout as the database reported them, and the bytes and
+SHA-256 of every file. It never overwrites a file. How it stays gentle:
+
+- Nothing is written on the host: every stream goes from `docker exec` through SSH to the operator's
+  machine, and gzip runs there, not on the 2-CPU host. It refuses to start while a release holds
+  `/opt/fbx/release.lock`.
+- The three small dumps come first, each `pg_dump` with `--lock-wait-timeout=2s`. The rows follow in
+  ONE transaction, `ISOLATION LEVEL REPEATABLE READ, READ ONLY`, with `lock_timeout` 2 s, no DDL and
+  no temp table. `temp_file_limit` is 0 and sorts and sequential scans are off, so it reads the
+  primary key in order and never spills to disk. Its `statement_timeout` is 600 s plus twice the
+  table's size at the rate.
+- `psql`, `pg_dump` and the copy's own database process run under `nice` 19 and `ionice` idle.
+- The operator's side reads at most `--rate` bytes a second (default `4M`, 4 MiB a second). TCP
+  holds the database process back to that pace.
+- A watcher asks once a second whether any lock request waits behind the copy. If one does, it
+  cancels the copy at once, so the copy can never hold up the writer, even behind a DDL lock.
+- It asks the exchange's health route (`/v1/live`) first and then every 15 s. If it does not answer
+  200, the dump stops at once, removes its partial files and says so. When the stream is cut for
+  any reason, the host side cancels the copy's session.
+- It checks the hash chain of every row as it arrives. It prints progress lines, never data.
+
+**Time, load and disk.** At 11.2 million rows the copy is about 6 GB. At the default 4 MiB a second
+that is about 25 minutes, plus a minute for the small dumps. On the host the load is one database
+process reading about 4 MiB a second in key order at the lowest priority, with `psql`, `docker` and
+`sshd` relaying the stream: a few percent of one of the two CPUs and a few MB of memory (COPY
+streams; there is no sort and no temp file). The pages it reads pass through the database's shared
+buffers and the page cache, and its snapshot holds back cleanup in the journal database while it
+runs. Keep 8 GB free on the work machine for the dump; the gzipped copy is much smaller than the
+copy itself.
+
+**The command.** From a clean checkout that holds both commits:
+
+```bash
+python3 -I check/journal_rehearsal.py run --dump ~/fbx-rehearsal-dump/pilot.copy.gz \
+  --release <commit of the format-2 step release> --previous <commit the pilot runs> --work ~/fbx-rehearsal-work
+```
+
+`--dump-manifest <file>` names the manifest if it is not `<name>.manifest.json` beside the copy;
+the files it lists are read beside it. The tool checks the SHA-256 and byte count of the copy and of
+each database dump against the manifest before it opens any of them (`checksum differs: ...`). It
+unpacks the copy into the work directory as `journal-rows-from-0.copy` (about 6 GB more), checking
+the copy's own SHA-256 and the hash chain of every row from row 1 to the head (`the chain breaks at
+row N`). It then restores and verifies the chain in the database exactly as from backups, and runs
+the same stages. `--backup` and `--dump` cannot be given together.
+
+**From archived backups** (for a journal whose backups do hold it from row 1). The host backups are
+incremental. Each `fbx-<id>` directory holds
 `journal-rows-from-<N>.copy`, the rows after row N, so the whole journal is every backup from the
 first one (`journal-rows-from-0.copy`) on. Fetch every archived backup, oldest first, with its
 manifest. On a machine that holds the operator's AWS access (these commands are for the operator to
@@ -1892,21 +1967,22 @@ chain with a gap or a wrong link (`fetch every backup between`). The archived ba
 newest ten stay on the host (`pilot-ops.sh backup-list`), so the copy is the real journal up to the
 newest archived one.
 
-**Disk and time.** The repository's own measure is 549 MB of heap for 1,057,993 rows, about 519
+**Disk and time, either way.** The repository's own measure is 549 MB of heap for 1,057,993 rows, about 519
 bytes a row (spec 1zm section 1). At 11.2 million rows that is about 5.8 GB of heap. Plan on the
 compressed archives (1 to 2 GB), the unpacked copy files (about 6 GB), the restored database with its
-indexes and WAL (about 9 GB) and the image builds (about 10 GB): keep 40 GB free. The restore takes
+indexes and WAL (about 9 GB) and the image builds (about 10 GB): keep 40 GB free (48 GB with a dump
+and its unpacked copy). The restore takes
 about 30 minutes. The rest is the replays the rehearsal exists to measure: a full replay of 11.2
 million rows at each verifier run and at the cold first start. Expect two to four hours in all.
 
-**The command.** From a clean checkout that holds both commits:
+**The command from backups.** From a clean checkout that holds both commits:
 
 ```bash
 python3 -I check/journal_rehearsal.py run --backup ~/fbx-rehearsal-backups \
   --release <commit of the format-2 step release> --previous <commit the pilot runs> --work ~/fbx-rehearsal-work
 ```
 
-`--work` must be empty or new. Add `--funding-file <the owner's signed format2-step.json>` to rehearse
+**Options, either way.** `--work` must be empty or new. Add `--funding-file <the owner's signed format2-step.json>` to rehearse
 the exact file the pilot will read; without it the tool makes two throwaway operator keys in the work
 directory and signs its own file. The real keys are not needed: the pilot's format-1 journal holds no
 operator keys, and the step checks the signatures against the keys the file's own terms name. Add
@@ -1955,11 +2031,11 @@ Every start must serve within `START_BOUND` (60 s), no writer statement may reac
 
 **Reading the result.** The tool prints one screen: each stage with PASS, FAIL or SKIP, its measures
 and its first problems. `result.json` in the work directory holds every number, the start lines, the
-container flags, the backups' checksums and the commits; `result.sha256` holds its hash. The hash is
+container flags, the checksums of the backups or the dump and the commits; `result.sha256` holds its hash. The hash is
 what an approval entry's `rehearsal` field cites (see "Approving a planned change").
 
 **What a pass must show before each step.** Before the format-2 release: stages a, both planted
-breaks, b (with its restart and the guest) and e all PASS on the newest backups, with the owner's own
+breaks, b (with its restart and the guest) and e all PASS on a fresh dump, with the owner's own
 signed file given as `--funding-file`. Before the format switch: the same, plus c, the no-grant break,
 d and the refusal of the previous release, run with the reader release and `--format3`.
 
