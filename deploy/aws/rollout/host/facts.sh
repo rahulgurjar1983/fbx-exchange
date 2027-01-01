@@ -124,8 +124,8 @@ fi
 echo "FACT ambiguous_not_paid $count"
 echo "FACT identity_migrations $(pgq identity 'SELECT string_agg(version::text, chr(44) ORDER BY version) FROM refinery_schema_history')"
 stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z'
-stamped="$(docker logs --timestamps "$exchange_id" 2>&1)"
-exlog="$(sed -nE "s/^$stamp //p" <<<"$stamped")"
+stamped="$(docker logs --timestamps "$exch" 2>&1)"
+exlog="$(sed -E "s/^($stamp )?//" <<<"$stamped")"
 sed -nE "s/^($stamp) fbx-exchange: the writer stopped: .*\$/FACT writer_stop \\1/p" <<<"$stamped"
 inlog="$(docker logs fbx-install-1 2>&1)"
 echo "FACT exchange_listening $(sed -nE 's/^listening (.*)$/\1/p' <<<"$exlog" | paste -sd, -)"

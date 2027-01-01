@@ -18,6 +18,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parent.parent
 AWS = ROOT / "deploy" / "aws"
 JOURNAL_SCRIPTS = ("backup", "chain", "facts", "full_replay", "pgstate", "record", "snapshots")
+HEAVY_SCRIPTS = ("backup", "full_replay", "prepull", "prune", "archive")
 SCRIPT = AWS / "pilot-rollout.sh"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 WRITES = ("batch-delete-image", "delete-access-key", "update-access-key", "change-resource-record-sets", "delete-object",
@@ -319,7 +320,7 @@ class Rig:
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         (self.repo / "rollout").mkdir(exist_ok=True)
-        for name in ("outage.py", "journal.sh"):
+        for name in ("outage.py", "journal.sh", "heavy.sh"):
             shutil.copy(AWS / "rollout" / name, self.repo / "rollout" / name)
         (self.repo / "ansible").mkdir()
         for name in ("pilot.yml", "pilot-inputs.yml", "pilot-common.yml", "pilot-phase.yml", "pilot-unit.yml", "pilot-resolved.yml"):
@@ -1584,7 +1585,7 @@ def roll_prepull_gap_warm(rig):
     if rc != 0 or "tee /var/tmp/fbx-r/warm.sh" not in log or "tee /var/tmp/fbx-r/watch.sh" not in log or "nohup setsid" not in log:
         problems.append(f"U6 should install warm.sh and watch.sh on the host and start the watcher: {rc} {err[-200:]}")
     rc, out, err = r.go(step="C2")
-    if rc != 0 or r.ssh_names() != ["snapshots"] or "replays 30000 rows" not in out:
+    if rc != 0 or r.ssh_names() != ["snapshots", "facts"] or "replays 30000 rows" not in out:
         problems.append(f"a newest snapshot 30000 rows behind the head should be named and wait for nothing: {rc} {r.ssh_names()} {(out + err)[-200:]}")
     r3 = RollRig(rig.tmp / "warm-fail")
     for step in ("U1", "U2", "U3", "W1", "U4"):
@@ -3230,6 +3231,8 @@ class HostRig:
 
     def script(self, name, bounds=()):
         body = (AWS / "rollout" / "host" / f"{name}.sh").read_text()
+        if name in HEAVY_SCRIPTS:
+            body = (AWS / "rollout" / "heavy.sh").read_text() + body
         if name in JOURNAL_SCRIPTS:
             body = (AWS / "rollout" / "journal.sh").read_text() + body
         for old, new in (("/opt/fbx/", f"{self.tmp}/opt/fbx/"), ("/var/backups", f"{self.tmp}/var/backups"), ("/var/tmp/fbx-", f"{self.tmp}/var/tmp/fbx-"),
@@ -3245,7 +3248,14 @@ class HostRig:
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_HOST": str(self.tmp), "FAKE_PG": str(self.pg),
                 "FBX_RELEASE_LOCK": str(self.tmp / "opt/fbx/release.lock"), "FBX_ROLLOUT_DUMP_WAIT": "0",
                 "FBX_ROLLOUT_JOURNAL_STATEMENT_MS": "3000", "FBX_ROLLOUT_JOURNAL_LOCK_MS": "250",
-                "FBX_ROLLOUT_JOURNAL_ROWS": "4096", "FBX_ROLLOUT_JOURNAL_TAIL_ROWS": "8192", "FBX_ROLLOUT_JOURNAL_COPY_ROWS": "100"}
+                "FBX_ROLLOUT_JOURNAL_ROWS": "4096", "FBX_ROLLOUT_JOURNAL_TAIL_ROWS": "8192", "FBX_ROLLOUT_JOURNAL_COPY_ROWS": "100",
+                "FBX_ROLLOUT_IO_AVG10_MAX": "10", "FBX_ROLLOUT_IO_WAIT_MS": "0", "FBX_ROLLOUT_IO_POLL_MS": "10",
+                "FBX_ROLLOUT_IO_PRESSURE": self.quiet(), "FBX_ROLLOUT_HEAVY_LOCK": str(self.tmp / "heavy.lock")}
+
+    def quiet(self):
+        path = self.tmp / "pressure-io"
+        path.write_text("some avg10=0.50 avg60=0.20 avg300=0.10 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+        return str(path)
 
     def run(self, name, *args, bounds=(), timeout=60):
         r = subprocess.run(["bash", str(self.script(name, bounds)), *args], env=self.env(), capture_output=True, text=True, timeout=timeout)
@@ -3325,6 +3335,8 @@ def host_facts_read_the_host(rig):
             f"FACT running fbx-net-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} yes",
             "FACT started fbx-postgres-1 2026-12-08T22:42:27.294Z", "FACT started fbx-kratos-1 2026-12-08T22:42:27.294Z"]
     lines = out.splitlines()
+    if not any(re.fullmatch(r"FACT exchange_id \S+", l) for l in lines) or not any(re.fullmatch(r"FACT exchange_observed \d{4}-\d\d-\d\dT[0-9:.]+Z", l) for l in lines):
+        problems.append(f"facts.sh names no exchange container id or reading time: {out[-300:]}")
     if not any(re.fullmatch(r"FACT exchange_config [0-9a-f]{16}", l) for l in lines):
         problems.append(f"facts.sh names no 16 hex digit FACT exchange_config: {out[-300:]}")
     if rc != 0 or lines[-1:] != ["DONE"] or [w for w in want if w not in lines]:
@@ -3333,12 +3345,13 @@ def host_facts_read_the_host(rig):
     h.state["containers"]["fbx-front-1"]["id"] = "sha256:other"
     h.state["containers"]["fbx-net-1"].update(ref=NET_IMAGE, id="sha256:net")
     h.state["images"][NET_IMAGE] = "sha256:net"
-    h.state["logs"]["fbx-exchange-1"] += "ERROR: SQLSTATE 25P04 idle-in-transaction timeout\n"
+    h.state["logs"]["fbx-exchange-1"] += "ERROR: SQLSTATE 25P04 idle-in-transaction timeout\n" \
+        "2026-12-08T22:45:01.123456789Z fbx-exchange: the writer stopped: the writer's transaction outlasted its transaction_timeout\n"
     h.save()
     rc, out, err = h.run("facts", "r")
     lines = out.splitlines()
     for w in ("FACT listeners *:8000,*:8080,*:8443,127.0.0.1:8080", f"FACT running fbx-front-1 {REGISTRY}/fbx-front@{digest('fbx-front', COMMIT)} no",
-              f"FACT running fbx-net-1 {NET_IMAGE} yes", "FACT sqlstate_25p04 1"):
+              f"FACT running fbx-net-1 {NET_IMAGE} yes", "FACT sqlstate_25p04 1", "FACT writer_stop 2026-12-08T22:45:01.123456789Z"):
         if w not in lines:
             problems.append(f"facts.sh did not report {w!r}: {out[-300:]}")
     h.state["containers"]["fbx-exchange-1"]["env"] = []

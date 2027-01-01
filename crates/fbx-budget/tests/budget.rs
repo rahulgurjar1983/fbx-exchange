@@ -371,8 +371,9 @@ fn the_connections_after_a_take_fit_in_the_lease_taken() {
 
 #[test]
 fn a_rollout_heavy_step_waits_for_idle_io_above_a_quiet_host_and_below_the_measured_stall() {
+    let bound = std::hint::black_box(fbx_budget::HOST_ROLLOUT_IO_AVG10_MAX);
     assert!(
-        fbx_budget::HOST_ROLLOUT_IO_AVG10_MAX > 6 && fbx_budget::HOST_ROLLOUT_IO_AVG10_MAX < 20,
+        bound > 6 && bound < 20,
         "a quiet host reads under 6 and the release that stalled the writer read 20 to 37"
     );
     assert!(
