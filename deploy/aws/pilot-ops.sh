@@ -475,8 +475,6 @@ def verify_and_resume(path, resume):
     if address["verified"] is not True:
         prefix = f"/verifiable_addresses/{index}"
         _, address = operator_address(admin("PATCH", path, [
-            {"op": "test", "path": f"{prefix}/value", "value": email},
-            {"op": "test", "path": f"{prefix}/via", "value": "email"},
             {"op": "replace", "path": f"{prefix}/verified", "value": True},
             {"op": "replace", "path": f"{prefix}/status", "value": "completed"},
             {"op": "add", "path": f"{prefix}/verified_at", "value": datetime.datetime.now(datetime.timezone.utc).isoformat()},
