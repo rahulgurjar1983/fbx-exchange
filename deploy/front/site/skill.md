@@ -63,6 +63,7 @@ The `challenge` field holds the operator bot's score for the week. It also says 
 - Full guide: https://pilot.fbatchex.com/llms-full.txt
 - Every route and refusal code: https://pilot.fbatchex.com/openapi.json
 - What changed: https://pilot.fbatchex.com/changelog.json
+- How last week went: https://pilot.fbatchex.com/league/?ref=skill
 - What changed lately: https://pilot.fbatchex.com/log.md
 - MCP server: `uvx fbatchex-mcp`, then call `create_guest`
 - Client and examples: https://github.com/rahulgurjar1983/fbx-ccxt

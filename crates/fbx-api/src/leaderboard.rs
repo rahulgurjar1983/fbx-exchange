@@ -1,7 +1,7 @@
 //! The leaderboard of profit and loss on test money (plan 1zzj): a fold over the journal's
 //! records, the ranking rules, the public names, and the small table that keeps the names.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use rand::Rng;
@@ -12,6 +12,7 @@ use tokio_postgres::Client;
 
 use crate::keys::{KeyError, Keys};
 use crate::leaderboard_execution::Execution;
+use crate::league_activity::WeekActivity;
 
 /// The fills an account needs before it is ranked.
 pub const MIN_FILLS: u64 = 10;
@@ -64,7 +65,7 @@ impl Default for Rules {
 
 const HOUR: i64 = 3_600_000_000;
 const DAY: i64 = 24 * HOUR;
-const WEEK: i64 = 7 * DAY;
+pub(crate) const WEEK: i64 = 7 * DAY;
 const CHALLENGE_LIMIT: usize = 5;
 pub(crate) const KEEP: i64 = 8 * DAY;
 const SATS_PER_LOT: i128 = 10_000;
@@ -574,11 +575,74 @@ impl Board {
         let start = week_start(self.at);
         let next = week_start(time);
         if next > start {
-            self.closed_week = (start.saturating_add(WEEK) == next).then(|| {
-                let ticks = self.reference.unwrap_or(0);
-                (start, self.scores(ticks, Some(start), None))
-            });
+            let ticks = self.reference.unwrap_or(0);
+            self.closed_week = Some((start, self.scores(ticks, Some(start), None)));
         }
+    }
+
+    pub(crate) fn archive_weeks(&mut self) {
+        self.execution.archive_weeks();
+    }
+
+    pub(crate) fn week_before(&self, time: i64) -> Option<i64> {
+        let start = week_start(self.at);
+        (self.started && start < week_start(time)).then_some(start)
+    }
+
+    pub(crate) fn take_week_activity(&mut self) -> WeekActivity {
+        self.execution.take_week(&self.links)
+    }
+
+    pub(crate) fn league_report(
+        &self,
+        start: i64,
+        activity: &WeekActivity,
+        profiles: &HashMap<String, Profile>,
+        agents: &HashMap<String, AgentProfile>,
+        salt: &[u8],
+        shared: &HashSet<String>,
+    ) -> Option<Value> {
+        let (_, scores) = self
+            .closed_week
+            .as_ref()
+            .filter(|(week, _)| *week == start)?;
+        let house_rows: Vec<_> =
+            listing(&scores.accounts, profiles, salt, Period::Week, Sort::Return)
+                .into_iter()
+                .filter(|row| row.operator && !row.hidden)
+                .collect();
+        let house_only = activity.house_only(house_rows.iter().map(|row| row.row.account.as_str()));
+        let house: Vec<_> = house_rows
+            .iter()
+            .take(MAX_LIMIT)
+            .map(|row| {
+                let model = agents
+                    .get(&row.row.account)
+                    .and_then(|agent| agent.model.as_deref());
+                report_row(row, model, Some(activity.detail(&row.row.account)))
+            })
+            .collect();
+        let (_, league) = self.league_scores(scores.clone(), profiles, agents);
+        let ranked: Vec<_> = listing(&league.agents, profiles, salt, Period::Week, Sort::Return)
+            .iter()
+            .filter(|row| row.rank.is_some())
+            .take(MAX_LIMIT)
+            .map(|row| {
+                let model = row
+                    .row
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.model.as_deref());
+                let detail = shared
+                    .contains(&row.row.account)
+                    .then(|| activity.detail(&row.row.account));
+                report_row(row, model, detail)
+            })
+            .collect();
+        Some(json!({
+            "starts_at":week_text(start)?, "ranked":ranked, "house":house,
+            "house_only":house_only, "market":activity.market()
+        }))
     }
 
     fn refer(&mut self, ticks: u64) {
@@ -963,7 +1027,7 @@ fn micros(value: i128) -> String {
     )
 }
 
-fn fixed(value: i128, places: u32) -> String {
+pub(crate) fn fixed(value: i128, places: u32) -> String {
     let sign = if value < 0 { "-" } else { "" };
     let magnitude = value.unsigned_abs();
     let scale = 10u128.saturating_pow(places).max(1);
@@ -1141,6 +1205,18 @@ fn listing<'a, S: BuildHasher>(
         }
     }
     listed
+}
+
+fn report_row(row: &Listed<'_>, model: Option<&str>, detail: Option<Value>) -> Value {
+    let mut shown = json!({
+        "rank":row.rank, "name":row.name, "model_claimed":model, "house":row.operator,
+        "pnl":micros(row.row.pnl), "fills":row.row.period_fills,
+        "volume":micros(i128::try_from(row.row.volume).unwrap_or(i128::MAX)),
+    });
+    if let Some(detail) = detail {
+        shown["detail"] = detail;
+    }
+    shown
 }
 
 fn row_json(l: &Listed<'_>) -> Value {
