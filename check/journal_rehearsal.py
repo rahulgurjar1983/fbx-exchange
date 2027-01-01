@@ -565,7 +565,7 @@ class Stack:
     def remove_step_file(self):
         self.compose("stop", "exchange", "front", timeout=900)
         image = "postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929"
-        self.must(ur.docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{self.project}_exchange-data:/d",
+        self.must(ur.docker("run", "--rm", "--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "-v", f"{self.project}_exchange-data:/d",
                             "--entrypoint", "rm", image, "-f", "/d/" + format2_step.FILE), "removing the step file")
 
     def markets(self):
