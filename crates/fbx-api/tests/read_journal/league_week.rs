@@ -280,7 +280,8 @@ async fn next_week(writer: &mut Writer) -> i64 {
 }
 
 async fn serve_finished_week(p: Parts, writer: Writer) -> Server {
-    let clock = Arc::new(ManualClock::new(fixture_time(SECOND), HEALTHY));
+    let after_boundary = UtcMicros::new(fixture_time(SECOND).get().saturating_add(1));
+    let clock = Arc::new(ManualClock::new(after_boundary, HEALTHY));
     let app = week_app(&p, writer, &clock, &p.api_journal_url).await;
     app.fold_leaderboard_for_test().await;
     let keys = fenced_keys(&p, G1.get()).await;
