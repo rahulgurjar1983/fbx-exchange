@@ -581,7 +581,7 @@ class Stack:
                              "orders": ur.bare(orders).get("orders", []) if s2 == 200 and isinstance(orders, dict) else [{"status": s2}]}
         with ThreadPoolExecutor(max_workers=8) as pool:
             accounts = dict(pool.map(one, self.accounts))
-        book = ur.bare(fbx_request.call(self.base, "GET", "/v1/book")[1])
+        book = ur.bare(fbx_request.call(self.base, "GET", "/v1/book?depth=3")[1])
         board = None
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
@@ -850,7 +850,8 @@ class Run:
         self.refused_plant("plant_no_funding_file", {"FBX_FORMAT2_STEP": "true"}, LINES["no_file"], baseline)
         s.place_step_file(broken_signature(doc))
         self.refused_plant("plant_bad_signature", {"FBX_FORMAT2_STEP": "true"}, LINES["bad_signature"], baseline, prefix=True)
-        if not self.b(doc, baseline, release):
+        baseline = self.b(doc, baseline, release)
+        if not baseline:
             return
         self.e_before(previous, baseline, release)
         s.tag(release)
@@ -900,7 +901,7 @@ class Run:
             problems.append(f"the verifier said {v['verifier_said']!r}")
         ok = self.stage("b_format2_step", problems, self.measured(facts, **more, **v), start_line=facts["start_line"])
         if not ok:
-            return False
+            return None
         h1, _ = s.head()
         facts, problems = self.started("b: restart from the step's snapshot", {"FBX_FORMAT2_STEP": "true"})
         want = f"start: from the snapshot at {getattr(self, 'step_snapshot', '?')}, 0 passed over"
@@ -919,25 +920,30 @@ class Run:
             path.write_text(json.dumps({"account": None, "id": key.get("id"), "scope": "trade", "secret": key.get("secret")}) + "\n")
             os.chmod(path, 0o600)
             st, bal = ur_signed(s.base, path, "/v1/balance")
-            _, session = ur_signed(s.base, path, "/v1/session")
-            key["account"] = session.get("account") if isinstance(session, dict) else None
             paid = st == 200 and isinstance(bal, dict) and (int(bal.get("usdt_available", "0")) > 0 or int(bal.get("btc_available", "0")) > 0)
             if not paid:
                 problems.append(f"the new guest's balance answered {st} {bal}")
+        with_guest = s.state()
         s.compose("stop", "exchange", "front", timeout=900)
-        problems += judge_new_rows(s.rows_after(h1), [], allowed_accounts={key.get("account")} | houses if isinstance(key, dict) else houses)
+        rows = s.rows_after(h1)
+        opened = {json.loads(line).get("account") for _, kind, line in rows if kind == "account_opened"}
+        if len(opened) != 1:
+            problems.append(f"the guest opened {len(opened)} accounts, not one: {sorted(opened)}")
+        problems += judge_new_rows(rows, [], allowed_accounts=opened | houses)
         self.stage("b_faucet_pays_a_guest", problems)
-        return True
+        return {**with_guest, "accounts": baseline["accounts"]}
 
     def e_before(self, previous, baseline, release):
         s = self.stack
         s.tag(previous)
         facts, problems = self.started("e: previous release on format 2", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
         if facts["served_s"] is not None:
-            problems += compare_states(baseline, s.state())
+            found = s.state()
+            problems += compare_states(baseline, {**found, "book": baseline["book"], "leaderboard": baseline["leaderboard"]})
         if s.head()[1] != 2:
             problems.append("the head is not record format 2 after the previous release ran")
-        self.stage("e_previous_release_on_format2", problems, self.measured(facts), start_line=facts["start_line"])
+        self.stage("e_previous_release_on_format2", problems, self.measured(facts), start_line=facts["start_line"],
+                   compared="every account's balance and open orders; the book and leaderboard routes are compared on the release alone, as an older release may not serve them")
         s.compose("stop", "exchange", "front", timeout=900)
         s.tag(release)
 
