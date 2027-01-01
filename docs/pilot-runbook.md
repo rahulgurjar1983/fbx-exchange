@@ -1163,7 +1163,7 @@ stops. Changing `sign_up` between `open` and `invited` in `deploy/aws/pilot-sett
 `AUTO stack` release with one `NOTE sign-up` line. A declaration that is only ADDED (new `pub const` lines whose names hold `FORMAT` or `RULE_VERSION`, every old line still present and unchanged) is not a stop: it prints one `NOTE record-format-added` line that lists the new lines, as the code learns a version it does not yet use. It stays the BLOCKING stop `record-format` when an old line is changed or removed, an added line is in `crates/fbx-server/src/writer.rs` or reuses a name that exists, or a line in `writer.rs` that holds `FORMAT` or `RULE_VERSION` changes. The tool cannot see which value the live writer uses through other code, so a change that makes it use a new version elsewhere is left to review; the first start of a format-3 generation on the pilot (the activation) is still a planned step and is not automatic. All other stops are BLOCKING (record-format and any
 `record-format:*`, launch-terms, wipe, sign-up (opened by a file, or neither `open` nor `invited`), unclassifiable-*, removed-setting:*,
 unplaced-setting:*, edited-migration:*, non-additive-migration:*, unclassed-task:*,
-protected-line:*, pilot-settings:*, format-switch (the `format3_switch` key of `deploy/aws/pilot-settings.json` changes, on or off), first-backup, and any future name). A BLOCKING stop answers
+protected-line:*, pilot-settings:*, format-switch (the `format3_switch` key of `deploy/aws/pilot-settings.json` changes, on or off), first-backup, writer-path, approval-without-change, approval-invalid, and any future name; an exact approval turns a few of them into a NOTE, see "Approving a planned change"). A BLOCKING stop answers
 `PLAN <names>` with its why lines and stops; the runner opens one issue per head and kind labelled
 `deploy-plan`, titled `deploy-plan: <sha12> cannot deploy` for a PLAN, with the why lines and that
 the only way on is a pull request that removes the cause. An open `deploy-plan` issue of the same
@@ -1180,6 +1180,27 @@ issues. A `deploy-halt` for a failure blocks releases until a person closes it.
 
 Two recorded gaps: a pull request that restores a BLOCKING change already on main fails the CI
 step on its own diff; a first page-only release with no stack record strands the baseline.
+
+#### Approving a planned change
+
+A blocking stop cannot merge. When the owner approves ONE specific planned change, that change releases itself as an ordinary merge, and nothing else gets through. The approval is an entry in `deploy/aws/rollout/approved-stops.json` (a JSON list, empty by default):
+
+```
+{"stop": "format-switch", "evidence_sha256": "<64 hex>", "date": "2027-01-01", "reason": "one line", "rehearsal": "path or run id"}
+```
+
+1. Make the change in a pull request. CI prints the blocked stop names.
+2. Print the evidence hash of each pending stop: `python3 -I deploy/aws/rollout/auto_input.py --evidence "$(git merge-base origin/main HEAD)" HEAD` prints `EVIDENCE <stop> <sha256>` and the evidence behind it. Only `format-switch`, `launch-terms`, `record-format`, `record-format:*`, `pilot-settings:*`, `non-additive-migration:*` and `writer-path` can be approved; every other stop cannot.
+3. Add the entry in the SAME pull request as the change, commit, and re-run step 2 on the final tree (the hash covers the change, not the commit).
+4. The owner reviews and approves the pull request. The file has a CODEOWNERS entry, so the owner's review is required for any pull request that touches it, once the repository setting "Require review from Code Owners" is on (branch protection for `main`). Other pull requests still merge with no review.
+
+What the hash covers, per stop: the stop name and a sorted list of parts, as canonical JSON (sorted keys, no spaces), hashed with SHA-256. A settings stop (`format-switch`, `pilot-settings:<key>`, `record-format:<key>`) holds the key with its old and new value. A declaration stop (`record-format`) and any stop caused by changed lines (`format-switch` places, `writer-path`) hold the sorted removed and added lines. `launch-terms` and `non-additive-migration` hold the SHA-256 of each changed file as it is in the commit. A different value, an extra changed key or line, or a different file gives a different hash and the stop blocks as before.
+
+How it behaves: a matching entry turns the stop into `NOTE approved-stop <name>: <reason> (approved <date>)` in the deploy log and the pull request summary; the release runs as for any merge. An entry applies only when it is added in the range being classified, so it cannot be used again, and a pull request that adds an entry matching no stop in its range is blocked (`approval-without-change`). An entry already in the last release that matches nothing prints `NOTE unused approval`. An entry older than 14 days (`APPROVAL_DAYS` in `auto_input.py`, counted to the commit date) does not approve, and the self-test `the_committed_approval_file_holds_no_entry_older_than_the_approval_window` fails while one stays in the file: remove it in a follow-up (removing an entry needs no approval; it causes one stack release because the file is under `deploy/`).
+
+Why the same pull request: the gate runs on the range of a pull request and again at deploy time on the range since the last release. An approval in the same pull request is in both ranges together with its change, is reviewed next to it, and cannot wait unused for a different change. An approval-only pull request would need its own rule and would leave an open approval in main.
+
+The `writer-path` stop: host commands pass as NOTE lines, but a play task or host script runs as root and can write the reader floor or grant the writer a function (for example `psql` with `schema_floor` or `GRANT`), which changes what the live writer may write. An added line in `deploy/` that names `schema_floor`, a SQL `GRANT`, `fbx_append*`, `format_upgrade` or an insert, update or delete on `journal` is the blocking stop `writer-path`.
 
 After a person recovers the host by hand, record what it runs if the deployment has no status for
 the live release, then close the issue:

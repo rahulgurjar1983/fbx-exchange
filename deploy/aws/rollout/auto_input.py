@@ -1,3 +1,5 @@
+import datetime
+import hashlib
 import json
 import os
 import posixpath
@@ -21,7 +23,7 @@ import tasks
 from ci_release_evidence import EXCHANGE_INPUTS, inert, page_only
 from release import net_image
 
-USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
+USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]\n       auto_input.py --evidence <from-commit> <to-commit>"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
 OPTIONAL = ("format3_switch",)
@@ -79,10 +81,35 @@ FORMAT_TOKEN = r"\w*(FORMAT|RULE_VERSION)\w*"
 CONST_NAME = re.compile(r"\bconst (\w+)")
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
 REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
+APPROVALS = "deploy/aws/rollout/approved-stops.json"
+APPROVAL_DAYS = 14
+APPROVAL_FIELDS = {"stop", "evidence_sha256", "date", "reason", "rehearsal"}
+APPROVABLE = re.compile(r"format-switch|launch-terms|record-format(:\w+)?|pilot-settings:\w+|non-additive-migration:\S+|writer-path")
+SWITCH_PATHS = ("deploy/aws/ansible", "deploy/aws/pilot-play.sh", "deploy/compose*.yaml", "deploy/aws/compose*.yaml", "deploy/aws/*.j2",
+                "crates/fbx-api/src", "crates/fbx-server/src")
+PLACES = (
+    ("format-switch", r"format3_switch", SWITCH_PATHS),
+    ("launch-terms", r"FBX_LAUNCH_TERMS", PLAY_PATHS),
+)
+READ_WINDOW = 6
+NAMES_ONLY = re.compile(r"usage:|takes only")
+WRITER_EFFECT = re.compile(r"schema_floor|\bGRANT\s+(?:ALL|EXECUTE|SELECT|INSERT|UPDATE|DELETE|USAGE|CREATE|CONNECT|TRIGGER|REFERENCES|TRUNCATE)\b"
+                           r"|fbx_append|\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+journal\b|format_upgrade", re.I)
+WRITER_PATHS = ("deploy", ":(exclude)deploy/front", ":(exclude)deploy/staging")
 
 
 class Unclassifiable(Exception):
     pass
+
+
+class Stops(list):
+    def __init__(self):
+        super().__init__()
+        self.evidence = {}
+
+    def add(self, name, detail, part):
+        self.append((name, detail))
+        self.evidence.setdefault(name, {})[canon(part)] = part
 
 
 class Tagged:
@@ -105,6 +132,23 @@ def tagged(loader, suffix, node):
 
 
 ComposeLoader.add_multi_constructor("!", tagged)
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def digest(name, parts):
+    return hashlib.sha256(canon({"stop": name, "evidence": sorted(parts, key=canon)}).encode()).hexdigest()
+
+
+def file_part(rev, path):
+    r = subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{path}"], capture_output=True)
+    return {"kind": "file", "path": path, "sha256": hashlib.sha256(r.stdout).hexdigest() if r.returncode == 0 else None}
+
+
+def lines_part(old, new):
+    return {"kind": "lines", "removed": sorted((Counter(old) - Counter(new)).elements()), "added": sorted((Counter(new) - Counter(old)).elements())}
 
 
 def fail(message):
@@ -167,7 +211,7 @@ def standing(frm, to, stops):
         was, now = (before or {}).get(key, False if key in OPTIONAL else None), after.get(key, False if key in OPTIONAL else None)
         if key != "sign_up" and before is not None and was != now:
             name = "format-switch" if key == "format3_switch" else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
-            stops.append((name, f"{SETTINGS} changes {key} from {json.dumps(was)} to {json.dumps(now)}"))
+            stops.add(name, f"{SETTINGS} changes {key} from {json.dumps(was)} to {json.dumps(now)}", {"kind": "setting", "key": key, "was": was, "now": now})
     return before or after, after
 
 
@@ -492,7 +536,7 @@ def migrations_change(frm, to, stops):
             v = migrations_additive.version(Path(path))
             out[kind].append(v)
             if exception(to, d, v, show(to, path) or ""):
-                stops.append((f"non-additive-migration:{d}/V{v}", f"{path} is an exception to the additive rule (check/migrations_additive.py)"))
+                stops.add(f"non-additive-migration:{d}/V{v}", f"{path} is an exception to the additive rule (check/migrations_additive.py)", file_part(to, path))
         out[kind].sort()
     return out
 
@@ -585,8 +629,109 @@ def registry_images_changed(frm, to, front):
     return any(service_changed(service, frm, to, front) for service in SERVICE_INPUTS)
 
 
-def classify(frm, to, page_live=False, registry=False, front=None):
-    stops = []
+def place_lines(rev, pattern, paths):
+    r = git("grep", "-l", "-i", "-E", pattern, rev, "--", *paths)
+    if r.returncode not in (0, 1):
+        fail(f"git grep at {rev} failed: {r.stderr.strip()}")
+    out = []
+    for found in sorted(r.stdout.split()):
+        path = found.split(":", 1)[1]
+        lines = (show(rev, path) or "").splitlines()
+        keep = set()
+        for i, line in enumerate(lines):
+            if re.search(pattern, line, re.I):
+                reads = path.endswith(".rs") and re.search(r'"FBX_\w+"', line)
+                keep |= set(range(i, min(i + 1 + (READ_WINDOW if reads else 0), len(lines))))
+        out += [f"{path}:{' '.join(lines[i].split())}" for i in sorted(keep) if lines[i].strip() and not lines[i].strip().startswith(("//", "#")) and not NAMES_ONLY.search(lines[i])]
+    return out
+
+
+def places(frm, to, stops):
+    for name, pattern, paths in PLACES:
+        old, new = place_lines(frm, pattern, paths), place_lines(to, pattern, paths)
+        if Counter(old) != Counter(new):
+            stops.add(name, f"a line that gives {pattern} its value or default changed: {quoted(old, new)}", lines_part(old, new))
+
+
+def writer_path(frm, to, stops):
+    r = git("diff", "-U0", "--no-renames", frm, to, "--", *WRITER_PATHS)
+    if r.returncode != 0:
+        fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")
+    path, added = None, []
+    for line in r.stdout.splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("+") and path and WRITER_EFFECT.search(line):
+            added.append(f"{path}:{' '.join(line[1:].split())}")
+    if added:
+        stops.add("writer-path", f"a host command or play task adds a line that can change what the live writer may write: {' | '.join(added[:2])}", lines_part([], added))
+
+
+def approvals_at(rev):
+    text = show(rev, APPROVALS)
+    if text is None:
+        return []
+    try:
+        found = json.loads(text)
+    except ValueError as e:
+        fail(f"{APPROVALS} at {rev} is not JSON: {e}")
+    if not isinstance(found, list):
+        fail(f"{APPROVALS} at {rev} is not a list")
+    return found
+
+
+def valid_entry(entry):
+    if not isinstance(entry, dict) or set(entry) != APPROVAL_FIELDS or any(not isinstance(v, str) or not v.strip() for v in entry.values()):
+        return None
+    try:
+        day = datetime.date.fromisoformat(entry["date"])
+    except ValueError:
+        return None
+    if not APPROVABLE.fullmatch(entry["stop"]) or not re.fullmatch(r"[0-9a-f]{64}", entry["evidence_sha256"]) or "\n" in entry["reason"]:
+        return None
+    return day
+
+
+def annotate(stops, name, text):
+    stops[:] = [(n, f"{d}; {text}" if n == name else d) for n, d in stops]
+
+
+def settle(frm, to, stops):
+    held, before = approvals_at(to), {canon(e) for e in approvals_at(frm)}
+    r = git("show", "-s", "--format=%cs", to)
+    if r.returncode != 0:
+        fail(f"git show {to} failed: {r.stderr.strip()}")
+    when = datetime.date.fromisoformat(r.stdout.strip())
+    present = {name: digest(name, list(parts.values())) for name, parts in stops.evidence.items() if APPROVABLE.fullmatch(name) and any(n == name for n, _ in stops)}
+    approved, notes = set(), []
+    for entry in held:
+        day = valid_entry(entry)
+        new = canon(entry) not in before
+        if day is None:
+            if new:
+                stops.append(("approval-invalid", f"an entry in {APPROVALS} is not one of {sorted(APPROVAL_FIELDS)} with an approvable stop name, a 64-hex hash and an ISO date: {canon(entry)[:200]}"))
+            continue
+        name, sha = entry["stop"], entry["evidence_sha256"]
+        matched = present.get(name) == sha
+        if matched and new:
+            if -1 <= (when - day).days <= APPROVAL_DAYS:
+                approved.add(name)
+                notes.append((f"approved-stop {name}", f"{' '.join(entry['reason'].split())} (approved {entry['date']})"))
+            else:
+                annotate(stops, name, f"its approval dated {entry['date']} is outside the {APPROVAL_DAYS} days an approval lasts")
+            continue
+        if matched:
+            annotate(stops, name, f"its approval dated {entry['date']} was already in the last release and approves nothing again")
+        if new:
+            stops.append(("approval-without-change", f"the approval of {name} ({sha[:12]}) is added but the range holds no stop {name} with that evidence hash"))
+        else:
+            notes.append(("unused approval", f"{name} {sha[:12]} dated {entry['date']} matches nothing new in this range; remove it"))
+    stops[:] = [(n, d) for n, d in stops if n not in approved]
+    return notes
+
+
+def classify(frm, to, page_live=False, registry=False, front=None, approvals=True):
+    stops = Stops()
     settings_before, settings_after = standing(frm, to, stops)
     old, new = format_lines(frm), format_lines(to)
     added_note = None
@@ -595,9 +740,10 @@ def classify(frm, to, page_live=False, registry=False, front=None):
         if added_only(old, new, frm, to):
             added_note = ("record-format-added", f"the code learns a format or rule version it does not yet use; added: {', '.join(moved[:4])}")
         else:
-            stops.append(("record-format", f"a record format or rule version declaration changed: {', '.join(moved[:4])}"))
+            stops.add("record-format", f"a record format or rule version declaration changed: {', '.join(moved[:4])}", lines_part(old, new))
     if changed(frm, to, *TERMS_PATHS):
-        stops.append(("launch-terms", f"{', '.join(changed(frm, to, *TERMS_PATHS))} changed"))
+        for path in changed(frm, to, *TERMS_PATHS):
+            stops.add("launch-terms", f"{path} changed", file_part(to, path))
     migrations = migrations_change(frm, to, stops)
     try:
         table = table_at(to)
@@ -616,7 +762,7 @@ def classify(frm, to, page_live=False, registry=False, front=None):
         elif moved:
             stops.append((f"host-commands:{slug(name)}", f"the task {name!r} is {'new' if name not in before else 'gone' if name not in after else 'changed'} in the play, which runs as root on the host"))
         if "terms" in name.lower() and moved:
-            stops.append(("launch-terms", f"the task {name!r} changed"))
+            stops.add("launch-terms", f"the task {name!r} changed", {"kind": "task", "name": name, "sha256": hashlib.sha256("\n".join(text_of(after, name)).encode()).hexdigest()})
         if any(WIPE_SCRIPT in ln for t in after.get(name, []) if t.module in RUNS for ln in t.block):
             stops.append(("wipe", f"the task {name!r} runs {WIPE_SCRIPT} on the host"))
     if BACKUP_TASK in after and BACKUP_TASK not in before:
@@ -633,6 +779,9 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     protected(frm, to, deployed_before, deployed_after, stops)
     settings = settings_change(frm, to, before, after, settings_before, settings_after, deployed_before, deployed_after, stops)
     files = files_change(frm, to, deployed_before, deployed_after, stops)
+    places(frm, to, stops)
+    writer_path(frm, to, stops)
+    approved_notes = settle(frm, to, stops) if approvals else []
     if any(not reviewed(name) for name, _ in stops):
         return None, stops, False
     images = (registry_images_changed(frm, to, front or frm) if registry else
@@ -654,7 +803,7 @@ def classify(frm, to, page_live=False, registry=False, front=None):
     expected = [n for n in after if n in roots or n in handlers]
     spec = {"from": frm, "expected_changed_tasks": expected, "expected_migrations": migrations, "expected_new_settings": settings,
             "expected_changed_files": files, **settings_after}
-    notes = []
+    notes = list(approved_notes)
     net = net_image(ROOT, to)
     if net and net != net_image(ROOT, frm):
         notes.append(("net-image", "the pinned net image changes; replacing net also restarts the exchange and front that share its network"))
@@ -697,6 +846,20 @@ def write(spec, table, to, out):
     os.replace(tmp, out)
 
 
+def evidence(args):
+    if len(args) != 2:
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    frm, to = resolve(args[0]), resolve(args[1])
+    _, stops, _ = classify(frm, to, approvals=False)
+    for name, _ in unique(stops):
+        if name in stops.evidence and APPROVABLE.fullmatch(name):
+            parts = sorted(stops.evidence[name].values(), key=canon)
+            print(f"EVIDENCE {name} {digest(name, parts)}")
+            for part in parts:
+                print(f"  {canon(part)}")
+
+
 def options(rest):
     opts = set(rest)
     if len(opts) != len(rest) or opts - {"--page-live", "--registry"}:
@@ -714,6 +877,9 @@ def plan(stops):
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["--evidence"]:
+        evidence(args[1:])
+        return
     if len(args) < 3:
         print(USAGE, file=sys.stderr)
         sys.exit(2)
