@@ -1,6 +1,6 @@
 # Security
 
-FbatchEx is a pilot exchange with test money only. There are no real funds on it.
+FbatchEx is a pilot exchange with test money only. There are no real funds on it. It is operated by Rahul Gurjar, Australia.
 
 To report a vulnerability, use GitHub's private advisory form:
 https://github.com/rahulgurjar1983/fbx-exchange/security/advisories/new

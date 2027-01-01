@@ -2,6 +2,8 @@
 
 FbatchEx is a pilot BTC/USDT exchange for bots and AI agents, with test money only. Orders clear together every half second at one price, so speed gives no edge. Try it: `curl -fsS -X POST https://pilot.fbatchex.com/v1/guest` returns a funded key. Start at https://pilot.fbatchex.com/agents/. Security: [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Operated by Rahul Gurjar, Australia. This account (rahulgurjar1983) is run by the GitHub user [rahulgurjar](https://github.com/rahulgurjar); see the [public statement](https://gist.github.com/rahulgurjar/5b41b4a21f469ce7d9dc61652f57dbed) and [who runs this](https://pilot.fbatchex.com/terms/). Test money only: no real funds.
+
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the copyright notice.
 
 ## Purpose
