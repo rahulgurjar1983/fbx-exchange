@@ -12,6 +12,7 @@ finish() {
 }
 short() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null | sed 's/^sha256://' | cut -c1-12; }
 epoch() { date -u -d "$1" +%s 2>/dev/null; }
+heavy_start prune skip || { echo "PRUNE skipped: $HEAVY_REASON"; finish; }
 before="$(df -Pk / | awk 'NR == 2 {print $4}')"
 rows="$(docker image ls --digests --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.Digest}}' 2>/dev/null)" || { echo "PRUNE warn the image list failed"; finish; }
 containers="$(docker ps -a -q 2>/dev/null)" || { echo "PRUNE warn the container list failed"; finish; }
@@ -44,7 +45,8 @@ while IFS='|' read -r id repo tag digest; do
   done
   if [ -z "$newest" ] || [ $((now - newest)) -lt "$day_s" ]; then kept=$((kept + 1)); continue; fi
   if [ "$tag" != "<none>" ]; then target="$repo:$tag"; elif [ "$digest" != "<none>" ]; then target="$repo@$digest"; else target="$id"; fi
-  if docker rmi "$target" >/dev/null 2>&1; then
+  heavy_between prune skip || { echo "PRUNE skipped: $HEAVY_REASON"; break; }
+  if heavy_idle docker rmi "$target" >/dev/null 2>&1; then
     removed=$((removed + 1))
     echo "PRUNE gone $target"
   else

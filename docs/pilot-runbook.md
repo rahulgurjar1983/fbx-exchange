@@ -1039,9 +1039,17 @@ A manual run on `main` can also start it. It runs `deploy/aws/auto-deploy.sh` on
   opens a `deploy-halt (bootstrap)` issue and classes, rehearses and deploys nothing;
 - classifies the change first with `deploy/aws/rollout/auto_input.py`, passing `--page-live` when a page
   release is live on top of the last stack deployment, so the stack input lists the task that removes
-  it. With no BLOCKING stop `auto_input.py` answers `AUTO page` or `AUTO stack` and one `NOTE <name>:
+  it. With no BLOCKING stop `auto_input.py` answers `AUTO tooling`, `AUTO page` or `AUTO stack` and
+  one `NOTE <name>:
   <why>` line per REVIEWED stop; any BLOCKING stop answers `PLAN <name>,<name>` with one `<name>:
   <why>` line per name below and stops;
+- for `AUTO tooling`, does nothing on the host. The range changes only docs, specs, checks, CI
+  workflows or the operator scripts named in `check/ci_release_evidence.py` (`INERT_OPERATOR`), with
+  no image input, setting, migration, file shipped to the host or reviewed stop. The run records a
+  deployment with the description `tooling <id>` and stops. It does not touch the exchange's
+  container or database, the page or the host lock. A tooling deployment is not the base of the next
+  release: the next range starts from the last page or stack release and includes the tooling
+  commits. Anything the classifier cannot prove is tooling takes the page or stack path;
 - for a page-only change, asks only the page evidence (`ci_release_evidence.sh page`). If that says
   the full path is needed, the change deploys as a stack. If `page-release.sh` itself exits 3, the
   page deployment is marked `inactive` and the change goes through the stack path below from its
@@ -1742,6 +1750,74 @@ A signed-in tester who ticked "may reply" shows their account email there. A sig
 wants an answer writes an address in the message. How many wait, and since when, is in
 `~/.local/state/fbx-deploy/feedback-unread.log` on the deploy runner after every run; the owner gets a
 mail when something waits over a day (plan 1zv 7.1).
+
+#### IO pressure during a rollout
+
+On 2027-01-01 the pre-release backup, its upload and the image pull held the host's IO pressure
+(`/proc/pressure/io`, `some avg10`) at 20% to 37% for about five minutes before the exchange was
+replaced. A quiet host reads under 6%. The writer stops when one of its transactions lasts over 2 s,
+so that margin is thin.
+
+Every heavy host step of a rollout now runs through `deploy/aws/rollout/heavy.sh`. The operator's
+script sends that file to the host in front of the step. The steps are the pre-release backup with its
+dumps and journal copy (`backup.sh`), the image pulls (`prepull.sh`), the full replay when a release
+needs one (`full_replay.sh`), and after the smoke the image prune (`prune.sh`) and the backup archive
+with its upload and read-back (`archive.sh`). What the helper does:
+
+- It takes the host lock `/run/fbx-rollout-heavy.lock` first, so two heavy steps never run at once.
+  The lock goes when the step's session ends.
+- It lowers the step's own priority with `renice -n 19` and `ionice -c 3`. Each heavy command also
+  runs under `nice -n 19 ionice -c 3`. Commands inside the postgres container keep their own `nice`
+  and `ionice` from the backup script. A `docker pull` does its work in the Docker daemon, so the
+  client's `nice` does not slow it; the guard and the lock are what protect the host there.
+- Before each heavy command it reads `some avg10`. Above `HOST_ROLLOUT_IO_AVG10_MAX` (10%) it waits
+  and reads again every `HOST_ROLLOUT_IO_POLL`. All waits of one host script together may last
+  `HOST_ROLLOUT_IO_WAIT` (120 s). The bound sits above the 6% of a quiet host and under the 20% that
+  the incident's gentlest minutes measured. The cap is long enough for a burst to pass and short
+  enough that a busy host stops the release instead of holding it.
+- On a quiet host it adds one file read and no wait: the extra wall time is near zero.
+
+What happens at the cap depends on where the step sits. The point of no return is the play of W8,
+which replaces the exchange. `backup.sh`, `prepull.sh` and `full_replay.sh` run before it (U3, U4 and
+the replay check in W8), so at the cap they stop before the next heavy command. The host script
+prints `STOP io-pressure: <step> not started: IO pressure some avg10=<n> stayed above 10 for <ms> ms`
+and exits 75, nothing is half applied, and the rollout declines before the play. The next run tries
+again. `prune.sh` and `archive.sh` run after the smoke (U10). At the cap they print
+`PRUNE skipped: ...` or `ARCHIVE skipped: ...` and finish with `DONE`, so a busy host never fails a
+release that already passed. The archive leaves its old backups on the host for the next rollout.
+
+`warm.sh` and `watch.sh` are not guarded. They belong to the restart itself: they read the journal's
+index files back into memory while the exchange starts, and holding them back would lengthen the
+outage. If a named `STOP io-pressure` line shows up, read `/proc/pressure/io` on the host and look for
+what else runs (`docker stats`, the backup timers, a journal dump) before starting again.
+`check/rollout_heavy_selftest.py` runs the helper against stand-ins for `nice`, `ionice`, `renice` and
+`docker`, and fails CI when a heavy command in these scripts runs outside it.
+
+#### Writer stops during a rollout
+
+The exchange logs `fbx-exchange: the writer stopped: <cause>` and exits when the writer fails, and
+Docker restarts the container. U7 reads this as its own finding, not through the lease epoch. The host's
+`facts.sh` gives the container id, the time of the reading, the restart count and the time stamp of
+each such log line. The rollout takes that reading at U2, again at C2 just before the play, and at U7.
+The comparison then counts:
+
+- restarts of one container between two readings, and
+- log lines of one container between the first and the last reading,
+
+and takes the larger number for each container. A planned replacement is not a writer stop: the new
+container has a new id, its restart count starts at 0, and it logs no such line. The old container's
+history is not counted against the new one, and lines older than the rollout are not counted. If the
+old container crashes before the play, its restarts and lines show up in the C2 reading.
+
+The comparison fails with `FAIL writer-stops: <n> during the rollout at <times>` and exit 35. The
+run records the release as live with a finding and opens a `deploy-plan` issue titled
+`deploy-plan: stack rollout <id> is live, writer stopped during the rollout`, with that line in its
+body. Start with the times: compare them with `/proc/pressure/io`, the backup and the image pulls of
+that run (`IO pressure during a rollout`), and the chain and journal checks of the same U7.
+
+`pilot-ops.sh health` also ends with one line about open `deploy-plan` issues, read with the
+operator's own `gh` (`deploy-plan    2 open: #812 #813`). When `gh` cannot reach GitHub it says
+`deploy-plan    not read: ... (skipped)` and the rest of the health report is the same.
 
 ## Abuse on the pilot: one command
 

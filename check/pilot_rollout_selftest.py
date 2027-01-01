@@ -227,10 +227,12 @@ cat "$FAKE/docker-ps" 2>/dev/null || true
     "ssh": r"""#!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$FAKE/log"
 if [[ "$*" == *"bash -s"* ]]; then
-  body="$(cat)"; name=unknown; library="$(cat "$(cat "$FAKE/hostdir")/../journal.sh" 2>/dev/null)"
+  body="$(cat)"; name=unknown; up="$(cat "$FAKE/hostdir")/.."
   for f in "$(cat "$FAKE/hostdir")"/*.sh; do
     if [ "$(cat "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
-    if [ -n "$library" ] && [ "$(cat "$(cat "$FAKE/hostdir")/../journal.sh" "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
+    if [ "$(cat "$up/journal.sh" "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
+    if [ "$(cat "$up/heavy.sh" "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
+    if [ "$(cat "$up/journal.sh" "$up/heavy.sh" "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi
   done
   all="$*"; args=""; [[ "$all" != *"bash -s -- "* ]] || args="${all#*bash -s -- }"
   printf 'hostscript %s %s\n' "$name" "$args" >> "$FAKE/log"
@@ -1102,7 +1104,7 @@ def canned(phase, commit):
                      f"SNAPSHOTS_LAST_3 {head - 42000}@19:00:00 {head - 28000}@20:00:00 {head - 14000}@21:00:00\n"
                      f"EXCH started={STARTED_AFTER if after else STARTED_BEFORE} restarts=0\nSNAPSHOT_LOG_LINES:\nEXCH_LOG_LINES 1\nDONE\n",
         "chain": f"CHAIN count=11768 max={head} gaps=0 bad_hash=0 bad_prev=0 epochs=12..13\nDONE\n",
-        "facts": f"FACT exchange_restarts 0\nFACT exchange_started {STARTED_AFTER if after else STARTED_BEFORE}\nFACT watch_done {1 if after else 0}\n"
+        "facts": f"FACT exchange_id {'b' * 64 if after else 'a' * 64}\nFACT exchange_observed {STARTED_AFTER if after else STARTED_BEFORE}\nFACT exchange_restarts 0\nFACT exchange_started {STARTED_AFTER if after else STARTED_BEFORE}\nFACT watch_done {1 if after else 0}\n"
                  + (f"FACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n" if after else "")
                  + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\nFACT visitor_counter active\n"
                  + f"FACT lease {lease}|holder-{lease}\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
@@ -4360,6 +4362,7 @@ def p14_old_host_files(commit):
             text = text.replace(token, digest(repo, commit)[len("sha256:"):])
         if path.name == "facts.txt":
             text = swap(text, "FACT identity_migrations", f"FACT visitor_counter active\nFACT journal_rules {TEST_GEN}:test\nFACT ambiguous_not_paid 0\nFACT identity_migrations")
+            text = f"FACT exchange_id {'a' * 64}\nFACT exchange_observed 2026-12-11T06:21:00.000000000Z\n" + text
         files[path.name] = text
     return files
 
@@ -4379,6 +4382,8 @@ def p14_old_host_after(before, frm, to):
         f = f.replace("@" + old(repo), "@" + new(repo))
     f = swap_all(f, "FACT lease 17|fbx-exchange-1-00000000", "FACT lease 18|fbx-exchange-1-00000000")
     f = swap_all(f, "FACT watch_done 0", "FACT watch_done 1")
+    f = swap_all(f, f"FACT exchange_id {'a' * 64}", f"FACT exchange_id {'b' * 64}")
+    f = swap_all(f, "FACT exchange_observed 2026-12-11T06:21:00.000000000Z", "FACT exchange_observed 2026-12-12T17:31:00.000000000Z")
     f = swap_all(f, "FACT exchange_config 1f2e3d4c5b6a7988", "FACT exchange_config 8a97b6c5d4e3f2a1")
     f = swap_all(f, "FACT started fbx-postgres-1 2026-12-11T06:20:30.000000000Z", "FACT started fbx-postgres-1 2026-12-12T17:29:59.000000000Z")
     f = swap_all(f, "FACT exchange_started 2026-12-11T06:20:34.203145097Z",

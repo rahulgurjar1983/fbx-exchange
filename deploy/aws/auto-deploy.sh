@@ -336,7 +336,7 @@ What the host runs is unknown. A person checks it (\`deploy/aws/pilot-rollout.sh
       if [ "$followed" = unnamed ] || [[ ! "$followed" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]; then followed="deployment-$dep"; fi
     fi
     at="$(sed -n 's/^success-at //p' <<<"$states" | head -n 1)"
-    if [ -z "$last_any" ] && grep -q '^success' <<<"$states"; then
+    if [ -z "$last_any" ] && grep -q '^success' <<<"$states" && ! grep -qx 'success tooling' <<<"$states"; then
       last_any="$sha"
       if grep -qx 'success stack' <<<"$states"; then live_kind=stack; else live_kind=page; fi
     fi
@@ -464,6 +464,10 @@ case "$rc:$first" in
     ;;
   "0:AUTO stack")
     kind=stack
+    notes="$(tail -n +2 <<<"$said")"
+    ;;
+  "0:AUTO tooling")
+    kind=tooling
     notes="$(tail -n +2 <<<"$said")"
     ;;
   "3:PLAN "*)
@@ -607,7 +611,7 @@ for r in json.load(sys.stdin)["workflow_runs"]:
 if [ "$kind" = stack ]; then
   stack_evidence
   stack_images
-else
+elif [ "$kind" = page ]; then
   building="$(images_run)"
   images_fallback "$building" page-release.sh
 fi
@@ -692,10 +696,13 @@ if [ "$kind" = stack ]; then
   say "AUTO stack: deploy/aws/pilot-rollout.sh $id all $to <input> --wait"
   logged bash deploy/aws/pilot-rollout.sh "$id" all "$to" "$out" --wait
 fi
+if [ "$kind" = tooling ]; then
+  say "AUTO tooling: the range changes no running service, so nothing on the host is touched; $to is recorded as release $id"
+fi
 
 if [ "$rc" = 0 ] && [ "$log_failed" = no ]; then
   status success "$kind $id"
-  say "PASS: $kind rollout $id deployed $to to the pilot"
+  if [ "$kind" = tooling ]; then say "PASS: tooling release $id recorded for $to; the exchange, its database and the page were not touched"; else say "PASS: $kind rollout $id deployed $to to the pilot"; fi
   exit 0
 fi
 if [ "$kind" = stack ] && [ "$log_failed" = no ] && [ "$rc" != 130 ] && [ "$rc" != 143 ] && declined="$(decline_of "$log" "$rc")"; then
@@ -740,7 +747,11 @@ if [ "$kind" = stack ] && grep -qsE '"step":"W8","event":"end",.*"exit":0\}' "$r
   fi
   if grep -qE '"step":"all","event":"live-closed"|"step":"U12","event":"end",.*"exit":0\}' "$rollout_record"; then
     status success "stack $id"
-    decline_notice "deploy-plan: stack rollout $id is live with a health finding" "$failure
+    finding="$(grep -m1 '^FAIL writer-stops:' "$log" || true)"
+    issue_title="deploy-plan: stack rollout $id is live with a health finding"
+    [ -z "$finding" ] || issue_title="deploy-plan: stack rollout $id is live, writer stopped during the rollout"
+    decline_notice "$issue_title" "$failure${finding:+
+finding: $finding}
 
 W8 passed, the pilot runs $to, and the rollout released its host lock. The run failed at $failed_step. Nothing waits on this issue."
   else

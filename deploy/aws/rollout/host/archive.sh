@@ -36,7 +36,7 @@ rm -f "$work/a" "$work/b"
 mkfifo "$work/a" "$work/b"
 sha256sum < "$work/a" | cut -c1-64 > "$work/up.sha" &
 wc -c < "$work/b" > "$work/up.bytes" &
-tar -C "$root" -cf - "$name" | gzip -n -6 | tee "$work/a" "$work/b" | docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.tar.gz" --region "$region" 2> "$work/aws.err"
+nice -n 19 ionice -c 3 tar -C "$root" -cf - "$name" | nice -n 19 ionice -c 3 gzip -n -6 | tee "$work/a" "$work/b" | nice -n 19 ionice -c 3 docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.tar.gz" --region "$region" 2> "$work/aws.err"
 rc=$?
 wait
 exit "$rc"
@@ -47,7 +47,7 @@ name="$1"; bucket="$2"; region="$3"; work="$4"
 rm -f "$work/c"
 mkfifo "$work/c"
 wc -c < "$work/c" > "$work/down.bytes" &
-docker run --rm -i "$cli" s3 cp "s3://$bucket/$prefix/$name.tar.gz" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
+nice -n 19 ionice -c 3 docker run --rm -i "$cli" s3 cp "s3://$bucket/$prefix/$name.tar.gz" - --region "$region" 2> "$work/aws.err" | tee "$work/c" | sha256sum | cut -c1-64 > "$work/down.sha"
 rc=$?
 wait
 exit "$rc"
@@ -92,9 +92,13 @@ while read -r newest name; do
 done <<<"$rows"
 qualify="$(grep -c . <<<"$todo")"
 done_count=0
+if [ "$qualify" -gt 0 ]; then
+  heavy_start archive skip || skip "$HEAVY_REASON"
+fi
 while read -r newest name <&3; do
   [ -n "$name" ] || continue
   [ "$done_count" -lt "$max" ] || break
+  heavy_between archive skip || { echo "ARCHIVE skipped: $HEAVY_REASON"; break; }
   left=$((bound - ($(date +%s) - start)))
   if [ "$left" -le 0 ]; then
     echo "ARCHIVE skipped: the time limit of $bound s is used up"
@@ -134,7 +138,7 @@ while read -r newest name <&3; do
   fi
   files="$(find "$root/$name" -type f | wc -l | tr -d ' ')"
   manifest="{\"name\":\"$name\",\"compression\":\"gzip\",\"bytes\":$bytes,\"sha256\":\"$sha\",\"files\":$files,\"uploaded_at\":\"$(date -u +%FT%TZ)\",\"rollout\":\"$id\"}"
-  if ! printf '%s\n' "$manifest" | docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.manifest.json" --region "$region" 2> "$work/aws.err"; then
+  if ! printf '%s\n' "$manifest" | nice -n 19 ionice -c 3 docker run --rm -i "$cli" s3 cp - "s3://$bucket/$prefix/$name.manifest.json" --region "$region" 2> "$work/aws.err"; then
     echo "ARCHIVE fail $name: the manifest was not written ($(tail -n 1 "$work/aws.err")); the directory stays"
     break
   fi
