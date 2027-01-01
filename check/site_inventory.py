@@ -101,7 +101,7 @@ def check(site=SITE, spec=SPEC):
             if not any(item.get("path") in reached for item in items):
                 problems.append("no whatsnew.js entry points at a page the navigation reaches")
     problems.extend(site_generate.problems(site))
-    for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/skill.md", "/.well-known/security.txt"):
+    for needed in ("/changelog.json", "/changelog.atom", "/agents.md", "/docs.md", "/docs/quickstart.md", "/skill.md", "/.well-known/security.txt", "/log.md", "/log.json"):
         if not (site / needed.lstrip("/")).is_file():
             problems.append(f"the site does not hold {needed}")
     problems.extend(skill_problems(site, spec))

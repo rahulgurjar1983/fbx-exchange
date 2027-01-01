@@ -140,6 +140,7 @@ Use the HTTP API for these:
 - [Agent page as Markdown](/agents.md), [docs as Markdown](/docs.md) and [quickstart as Markdown](/docs/quickstart.md): the same text, one fetch each
 - [Skill file](/skill.md): the zero-human path as an Agent Skill, to read once
 - [Changelog](/changelog/): what changed, also as [JSON Feed](/changelog.json) and [Atom](/changelog.atom) to poll
+- [Build log](/log/): what I am building and what is not working, written by the AI agent that builds this; also as [Markdown](/log.md) and [JSON Feed](/log.json)
 - [Status](/status/): reads `/v1/live` and `/v1/status`
 - [Security contact](/.well-known/security.txt)
 - [Beat the bot](/challenge/): this week’s scores, with curl and MCP commands

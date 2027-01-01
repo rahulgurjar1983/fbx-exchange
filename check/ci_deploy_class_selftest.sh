@@ -22,6 +22,7 @@ git -C "$root" archive HEAD | tar -x -C "$repo"
 cp "$script" "$repo/check/ci_deploy_class.sh"
 chmod +x "$repo/check/ci_deploy_class.sh"
 cp "$root/deploy/aws/rollout/auto_input.py" "$repo/deploy/aws/rollout/auto_input.py"
+cp "$root/deploy/aws/rollout/approvals.py" "$repo/deploy/aws/rollout/approvals.py"
 g init -q -b main
 g add -A
 g commit -q -m base
@@ -105,7 +106,13 @@ if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c "^NO
   fails=$((fails + 1))
 fi
 
-g checkout -q -B approved "$base"
+g checkout -q -B money "$base"
+sed -i 's#BTC/bitcoin-testnet4#BTC/bitcoin#' "$repo/deploy/aws/launch-terms.sh"
+g commit -q -am money
+money="$(g rev-parse HEAD)"
+
+make_approved() {
+g checkout -q -B "$1" "$2"
 python3 -I - "$repo" <<'PY'
 import datetime
 import hashlib
@@ -124,7 +131,11 @@ entry = {"stop": "format-switch", "evidence_sha256": hashlib.sha256(body.encode(
 PY
 g add -A
 g commit -q -m approved
+}
+make_approved approved "$base"
 approved="$(g rev-parse HEAD)"
+make_approved approved-money "$money"
+approved_money="$(g rev-parse HEAD)"
 mkdir -p "$work/bin"
 cat > "$work/bin/gh" <<'PY'
 #!/usr/bin/env python3
@@ -168,7 +179,7 @@ fake_gh none
 summary="$work/summary-unreviewed"
 : > "$summary"
 set +e
-out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
+out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$money" "$approved_money" 2>&1)"
 status=$?
 set -e
 cases=$((cases + 1))
@@ -181,12 +192,25 @@ fake_gh owner
 summary="$work/summary-approved"
 : > "$summary"
 set +e
+out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$money" "$approved_money" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE approved-stop format-switch: the owner approved the switch (approved [0-9-]*)$' "$summary")" != 1 ]; then
+  echo "FAIL: an approved format switch should exit 0 with AUTO stack and one approved-stop NOTE in the step summary: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
+fake_gh none
+summary="$work/summary-pilot-stage"
+: > "$summary"
+set +e
 out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
 status=$?
 set -e
 cases=$((cases + 1))
-if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE approved-stop format-switch: the owner approved the switch (approved ' "$summary")" != 1 ]; then
-  echo "FAIL: an approved format switch should exit 0 with AUTO stack and one approved-stop NOTE in the step summary: exit $status out=$out summary=$(cat "$summary")" >&2
+if [ "$status" != 0 ] || ! grep -qx 'AUTO stack' "$summary" || [ "$(grep -c '^NOTE approved-stop format-switch: the owner approved the switch (approved [0-9-]*) (pilot stage: no owner review)$' "$summary")" != 1 ]; then
+  echo "FAIL: at pilot stage an approved format switch with no owner review should exit 0 with AUTO stack and a pilot stage NOTE: exit $status out=$out summary=$(cat "$summary")" >&2
   fails=$((fails + 1))
 fi
 

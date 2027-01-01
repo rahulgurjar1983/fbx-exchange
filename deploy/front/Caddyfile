@@ -41,10 +41,12 @@
 	handle {
 		@text path /llms.txt /llms-full.txt /robots.txt /.well-known/security.txt
 		header @text Content-Type "text/plain; charset=utf-8"
-		@markdown path /agents.md /docs.md /docs/quickstart.md /skill.md
+		@markdown path /agents.md /docs.md /docs/quickstart.md /skill.md /log.md
 		header @markdown Content-Type "text/markdown; charset=utf-8"
 		@atom path /changelog.atom
 		header @atom Content-Type application/atom+xml
+		@feed path /log.json
+		header @feed Content-Type application/feed+json
 		@catalog path /.well-known/api-catalog
 		header @catalog Content-Type application/linkset+json
 		header {

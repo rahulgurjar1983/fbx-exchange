@@ -567,6 +567,22 @@ def gh_install(tmp):
     gh_set(gh_world())
 
 
+def real_money(repo):
+    edit(repo, "deploy/aws/launch-terms.sh", "BTC/bitcoin-testnet4", "BTC/bitcoin")
+
+
+def faucet_off(repo):
+    edit(repo, "deploy/aws/launch-terms.sh", '"faucet_assets": ["USDT"]', '"faucet_assets": []')
+
+
+def phase_production(repo):
+    edit(repo, "deploy/aws/pilot-rollout.sh", 'FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh"', 'FBX_PILOT_PHASE=production bash "$here/pilot-play.sh"')
+
+
+def environment_production(repo):
+    edit(repo, "deploy/aws/ansible/host.yml", "FBX_ENVIRONMENT=certification", "FBX_ENVIRONMENT=production")
+
+
 def switch_approved(r):
     switch_on(r)
     approve(r, "format-switch", switch_digest())
@@ -581,6 +597,53 @@ def not_reviewed(repo, base, tmp, label, world, mutate=switch_approved, deploy=F
         gh_set(gh_world())
         if saved:
             os.environ["FBX_APPROVAL_PR"] = saved
+
+
+def pilot_stage_cases(repo, base, money, tmp):
+    stage = f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(0)}) (pilot stage: no owner review)"
+    unreviewed = gh_world(reviews=[])
+    gh_set(unreviewed)
+    check("at_pilot_stage_an_exact_entry_with_no_review_passes_as_a_note_that_says_so",
+          approved_note(repo, base, tmp, "ps-ok", switch_approved, stage))
+    check("at_pilot_stage_an_exact_entry_passes_at_deploy_time_with_no_pull_request_found",
+          deploy_mode(approved_note, repo, base, tmp, "ps-deploy", switch_approved, stage, world=gh_world(reviews=[], listed=[])))
+    check("at_pilot_stage_an_exact_entry_passes_without_the_gh_cli",
+          no_gh(approved_note, repo, base, tmp, "ps-no-gh", switch_approved, stage))
+    check("at_pilot_stage_a_change_with_no_entry_still_blocks",
+          plan(repo, base, tmp, "ps-none", switch_on, ["format-switch"], exact=True))
+    check("at_pilot_stage_an_entry_with_the_wrong_hash_still_blocks",
+          plan(repo, base, tmp, "ps-wrong", lambda r: (switch_on(r), approve(r, "format-switch", "0" * 64)), ["format-switch", "approval-without-change"], exact=True))
+    check("at_pilot_stage_an_entry_older_than_fourteen_days_still_blocks",
+          plan(repo, base, tmp, "ps-old", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(15))), ["format-switch"], exact=True,
+               words=("outside the 14 days an approval lasts",)))
+    check("a_change_that_turns_real_money_on_is_a_launch_terms_stop_that_needs_the_reviewed_approval",
+          not_reviewed(repo, base, tmp, "ps-turn-on", unreviewed,
+                       mutate=lambda r: (real_money(r), approve(r, "launch-terms", digest("launch-terms", [file_part(r, "deploy/aws/launch-terms.sh")]))),
+                       names=("launch-terms", "approval-not-reviewed"), words=("no approving review",)))
+    gh_set(gh_world())
+    check("a_change_that_turns_real_money_on_passes_as_a_plain_note_with_the_owner_review",
+          approved_note(repo, base, tmp, "ps-turn-on-ok",
+                        lambda r: (real_money(r), approve(r, "launch-terms", digest("launch-terms", [file_part(r, "deploy/aws/launch-terms.sh")]))),
+                        f"NOTE approved-stop launch-terms: the owner approved this change (approved {days_ago(0)})"))
+    gh_set(unreviewed)
+    for name, declare in (("a_head_with_a_real_money_rail", real_money), ("a_head_with_the_faucet_off", faucet_off),
+                          ("a_head_that_runs_the_production_phase", phase_production), ("a_head_that_sets_the_production_environment", environment_production)):
+        held = prepare(repo, base, f"ps-{name[:20]}", declare)
+        check(f"{name}_needs_the_owner_review_for_the_same_entry",
+              not_reviewed(repo, held, tmp, f"ps-rv-{name[:18]}", unreviewed, words=("no approving review",)))
+    gh_set(gh_world())
+
+
+def no_gh(fn, repo, base, tmp, label, mutate, line):
+    saved = os.environ["PATH"]
+    (tmp / "empty-bin").mkdir(exist_ok=True)
+    os.environ["PATH"] = str(tmp / "empty-bin")
+    if not (tmp / "empty-bin" / "git").exists():
+        (tmp / "empty-bin" / "git").symlink_to(shutil.which("git", path=saved))
+    try:
+        return fn(repo, base, tmp, label, mutate, line)
+    finally:
+        os.environ["PATH"] = saved
 
 
 def review_cases(repo, base, tmp):
@@ -681,7 +744,7 @@ def rules_cases(repo, base, tmp):
 
 def approval_cases(repo, base, tmp):
     gh_install(tmp)
-    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)})"
+    note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)}) (pilot stage: no owner review)"
     check("an_exact_approval_lets_the_format_switch_stop_through_as_a_note",
           approved_note(repo, base, tmp, "ap-exact", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest())), note % "format-switch"))
     check("an_exact_approval_of_a_launch_terms_change_lets_it_through_as_a_note",
@@ -712,7 +775,7 @@ def approval_cases(repo, base, tmp):
                words=("outside the 14 days an approval lasts",)))
     check("an_approval_dated_fourteen_days_ago_still_passes_the_stop",
           approved_note(repo, base, tmp, "ap-fourteen", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest(), date=days_ago(14))),
-                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)})"))
+                        f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(14)}) (pilot stage: no owner review)"))
     check("an_approval_alone_changes_nothing_and_blocks",
           plan(repo, base, tmp, "ap-alone", lambda r: approve(r, "format-switch", switch_digest()), ["approval-without-change"], exact=True))
     held = prepare(repo, base, "ap-held", lambda r: approve(r, "format-switch", switch_digest()))
@@ -761,8 +824,10 @@ def approval_cases(repo, base, tmp):
                         lambda r: (append(r, "deploy/aws/rollout/host/disk.sh", GRANT + "\n"), approve(r, "writer-path", digest("writer-path", [grant_part]))),
                         note % "writer-path"))
     evidence_cases(repo, base, tmp)
-    review_cases(repo, base, tmp)
-    rules_cases(repo, base, tmp)
+    money = prepare(repo, base, "rm-base", real_money)
+    pilot_stage_cases(repo, base, money, tmp)
+    review_cases(repo, money, tmp)
+    rules_cases(repo, money, tmp)
 
 
 def committed_approvals_problems():

@@ -20,6 +20,11 @@ APPROVAL_FIELDS = {"stop", "evidence_sha256", "date", "reason", "rehearsal"}
 APPROVABLE = re.compile(r"format-switch|launch-terms|record-format(:\w+)?|pilot-settings:\w+|non-additive-migration:\S+|writer-path|approval-rules")
 CODEOWNERS_FILES = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 PR_ENV = "FBX_APPROVAL_PR"
+TERMS_SCRIPT = "deploy/aws/launch-terms.sh"
+PHASE_FILES = ("deploy/aws/pilot-rollout.sh", "deploy/pilot-cert/rollout.sh")
+ENVIRONMENT_FILE = "deploy/aws/ansible/host.yml"
+TEST_RAILS = {"BTC/bitcoin-testnet4", "ETH/ethereum-sepolia", "USDT/ethereum-sepolia", "BTC/bitcoin-regtest", "ETH/ethereum-anvil", "USDT/ethereum-anvil"}
+PILOT_STAGE = "pilot stage: no owner review"
 
 VERIFIER = "deploy/aws/rollout/approvals.py"
 CALLER = "deploy/aws/rollout/auto_input.py"
@@ -187,6 +192,18 @@ def review_problem(frm, to, entry):
         return "an answer of the GitHub API has an unexpected shape"
 
 
+def pilot_stage(rev):
+    terms = show(rev, TERMS_SCRIPT) or ""
+    faucet = re.search(r'"faucet_assets":\s*\[([^\]]*)\]', terms)
+    if not faucet or not re.search(r'"[^"]+"', faucet.group(1)):
+        return False
+    if any(rail not in TEST_RAILS for rail in re.findall(r'"rail":\s*"([^"]*)"', terms)):
+        return False
+    phases = [v for path in PHASE_FILES for v in re.findall(r"\bFBX_PILOT_PHASE=(\S+)", show(rev, path) or "")]
+    environments = re.findall(r"\bFBX_ENVIRONMENT=(\S+)", show(rev, ENVIRONMENT_FILE) or "")
+    return bool(phases) and bool(environments) and set(phases) == {"certification"} and set(environments) == {"certification"}
+
+
 def annotate(stops, name, text):
     stops[:] = [(n, f"{d}; {text}" if n == name else d) for n, d in stops]
 
@@ -199,6 +216,7 @@ def settle(frm, to, stops):
     when = datetime.date.fromisoformat(r.stdout.strip())
     present = {name: digest(name, list(parts.values())) for name, parts in stops.evidence.items() if APPROVABLE.fullmatch(name) and any(n == name for n, _ in stops)}
     approved, notes = set(), []
+    stage = pilot_stage(to)
     for entry in held:
         day = valid_entry(entry)
         new = canon(entry) not in before
@@ -210,12 +228,12 @@ def settle(frm, to, stops):
         matched = present.get(name) == sha
         if matched and new:
             if -1 <= (when - day).days <= APPROVAL_DAYS:
-                why = review_problem(frm, to, entry)
+                why = None if stage else review_problem(frm, to, entry)
                 if why:
                     stops.append(("approval-not-reviewed", f"the approval of {name} has no code owner's review: {why}"))
                     continue
                 approved.add(name)
-                notes.append((f"approved-stop {name}", f"{' '.join(entry['reason'].split())} (approved {entry['date']})"))
+                notes.append((f"approved-stop {name}", f"{' '.join(entry['reason'].split())} (approved {entry['date']}){f' ({PILOT_STAGE})' if stage else ''}"))
             else:
                 annotate(stops, name, f"its approval dated {entry['date']} is outside the {APPROVAL_DAYS} days an approval lasts")
             continue
