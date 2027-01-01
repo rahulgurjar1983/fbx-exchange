@@ -12,5 +12,12 @@
     "date": "2027-01-01",
     "reason": "code for the format-2 step and its setting; both settings absent from pilot-settings.json, so no live effect",
     "rehearsal": "crates/fbx-server/tests (format 1 to 2 to 3 path), CI run 53095776403"
+  },
+  {
+    "stop": "writer-path",
+    "evidence_sha256": "2ab90fbcfea070d05a7a558ba3a0720812fb0484fd5a28f7fbd833dd7ce20471",
+    "date": "2027-01-02",
+    "reason": "rollout record statements bounded; no full scan of the journal",
+    "rehearsal": "check/rollout_journal_selftest.py (EXPLAIN on the real schema, CI deploy-rollout)"
   }
 ]
