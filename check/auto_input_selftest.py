@@ -742,6 +742,10 @@ def approval_cases(repo, base, tmp):
                ["format-switch", "unclassifiable-settings", "approval-without-change"], exact=True))
     check("the_compose_file_giving_the_format_switch_a_value_is_a_format_switch_stop",
           plan(repo, base, tmp, "place-compose", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT3_SWITCH:\n", '      FBX_FORMAT3_SWITCH: "true"\n'), ["format-switch"]))
+    check("the_compose_file_giving_the_format2_step_a_value_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-compose-step", lambda r: edit(r, "deploy/aws/compose.pilot.yaml", "      FBX_FORMAT2_STEP:\n", '      FBX_FORMAT2_STEP: "true"\n'), ["format-switch"]))
+    check("a_new_reader_of_the_format2_step_variable_in_the_server_crate_is_a_format_switch_stop",
+          plan(repo, base, tmp, "place-step-reader", lambda r: append(r, "crates/fbx-server/src/book.rs", '\nconst STEP: &str = "FBX_FORMAT2_STEP";\n'), ["format-switch"], exact=True))
     check("a_comment_in_the_server_crate_that_names_the_format_switch_is_no_stop",
           auto_notes(repo, base, tmp, "place-comment", lambda r: edit(r, MAIN_RS, "`FBX_FORMAT3_SWITCH`, `true` or `false` (default `false`)", "`FBX_FORMAT3_SWITCH`, `true` or `false` (the default is `false`)"), ()))
     check("a_play_task_that_writes_the_reader_floor_is_a_writer_path_stop",
