@@ -1460,7 +1460,7 @@ def front_door(run):
 SITE_PRIMARY = [("Trade", "/"), ("Leaderboard", "/leaderboard/"), ("Agent league", "/agents/"),
                 ("Challenge", "/challenge/"), ("Market", "/market/"), ("History", "/#history"),
                 ("API and agents", "/docs/"), ("Help", "/terms/")]
-SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp")]
+SITE_API = [("Python quickstart", "/docs/quickstart/"), ("OpenAPI description", "/openapi.json"), ("API index", "/api-index.json"), ("Summary for AI agents", "/llms.txt"), ("MCP server", "https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"), ("Build log", "/log/")]
 SITE_VIEWS = {"trade", "orders", "history", "funds", "account"}
 SITE_TAGS = {"Market", "Trading", "Account", "Keys and session", "Health", "Funds (not offered)"}
 SITE_REACHED = {
@@ -1475,6 +1475,7 @@ SITE_REACHED = {
     "the agent page": ["/agents/"],
     "the summary for AI agents": ["/llms.txt"],
     "the MCP server": ["https://github.com/rahulgurjar1983/fbx-exchange/tree/main/mcp"],
+    "the build log": ["/log/"],
     "the terms, feedback and what test money is": ["/terms/"],
 }
 NO_SIDEWAYS = "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
@@ -1627,7 +1628,7 @@ def header_links_are_read_in_one_moment(run):
         expect(nav).to_be_visible()
         early = header_links(page, nav, settled=False)
         names = [text for text, _, _, _ in early]
-        if "Challenge" in names or "Agent league" in names or len(names) != (6 if inline else 11):
+        if "Challenge" in names or "Agent league" in names or len(names) != (6 if inline else 6 + len(SITE_API)):
             b.fail(f"shared header: at {size['width']} px before the market answers the links are {names}")
         nav.get_by_role("link").first.focus()
         reached = []
@@ -1757,7 +1758,22 @@ def market_page(run):
     b.passed("DN6 phone Market shows the chart first and keyboard and touch switch between Depth and Trades without horizontal scroll at 320 and 390 px")
 
 
+def build_log_in_footer(run):
+    for size in (PHONE, DESKTOP):
+        ctx, page = run.context(viewport=size)
+        page.goto("/")
+        expect(page.locator("#app h2").first).to_be_visible()
+        link = page.locator("footer.site-links").get_by_role("link", name="Build log", exact=True)
+        expect(link).to_be_visible()
+        link.click()
+        expect(page).to_have_url(re.compile(r"/log/(?:\?.*)?$"))
+        b.heading(page, "Build log")
+        run.close(ctx)
+        b.passed(f"the front page footer opens the build log at {size['width']} px")
+
+
 def public_pages(run):
+    build_log_in_footer(run)
     site_on_other_pages(run)
     shared_header_matches(run)
     header_links_are_read_in_one_moment(run)
@@ -1860,6 +1876,7 @@ def whats_new(run):
 
 
 def site_navigation(run, page):
+    build_log_in_footer(run)
     ctx, out = run.context(viewport=DESKTOP)
     out.goto("/")
     expect(out.locator("#app h2").first).to_be_visible()
