@@ -670,7 +670,7 @@ def rules_cases(repo, base, tmp):
     check("an_edit_of_the_approval_verifier_is_an_approval_rules_stop",
           plan(repo, base, tmp, "rl-verifier", lambda r: edit(r, APPROVALS_PY, "APPROVAL_DAYS = 14", "APPROVAL_DAYS = 30"), ["approval-rules"], exact=True))
     check("a_rewording_comment_in_the_code_owners_file_is_no_stop",
-          auto_notes(repo, base, tmp, "rl-comment", lambda r: append(r, ".github/CODEOWNERS", "# the owner reviews the approval file\n"), ()))
+          auto_notes(repo, base, tmp, "rl-comment", lambda r: append(r, ".github/CODEOWNERS", "# the owner reviews the approval file\n"), (), want_class="page"))
     check("a_code_owner_line_for_the_code_owners_file_that_drops_the_owner_is_an_approval_rules_stop",
           plan(repo, base, tmp, "rl-drop", lambda r: edit(r, ".github/CODEOWNERS", "/.github/CODEOWNERS @rahulgurjar1983\n", ""), ["approval-rules"], exact=True))
     bare = prepare(repo, base, "rl-bare", lambda r: (r / APPROVALS_PY).unlink())
