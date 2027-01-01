@@ -581,7 +581,7 @@ class Stack:
                              "orders": ur.bare(orders).get("orders", []) if s2 == 200 and isinstance(orders, dict) else [{"status": s2}]}
         with ThreadPoolExecutor(max_workers=8) as pool:
             accounts = dict(pool.map(one, self.accounts))
-        book = ur.bare(fbx_request.call(self.base, "GET", "/v1/book?depth=3")[1])
+        book = steady(fbx_request.call(self.base, "GET", "/v1/book?depth=3")[1])
         board = None
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
@@ -589,7 +589,7 @@ class Stack:
             if status == 200:
                 break
             time.sleep(2)
-        return {"accounts": accounts, "book": book, "leaderboard": ur.bare(board)}
+        return {"accounts": accounts, "book": book, "leaderboard": steady(board)}
 
     def read_keys(self):
         listed = self.psql("journal", "SELECT DISTINCT line::jsonb->>'account' FROM journal WHERE kind = 'account_opened'").split()
@@ -650,6 +650,14 @@ class Stack:
         vols = ur.docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
         say(f"teardown exit {r.returncode}; containers left {left}; volumes left {vols}")
         return not (r.returncode or left or vols)
+
+
+def steady(view):
+    if isinstance(view, dict):
+        return {k: steady(v) for k, v in view.items() if k not in ("as_of", "watermark", "generation")}
+    if isinstance(view, list):
+        return [steady(v) for v in view]
+    return view
 
 
 def fbx_request_status(base):
