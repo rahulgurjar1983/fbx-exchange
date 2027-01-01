@@ -219,6 +219,8 @@ def the_state_compare():
     board = json.loads(json.dumps(base))
     board["leaderboard"]["rows"][0]["total"] = "4"
     need(any("leaderboard" in p for p in jr.compare_states(base, board)), "a changed leaderboard total is a difference")
+    need(jr.steady({"as_of": "2027-01-01T00:00:00Z", "bids": [{"batch": 4}], "watermark": 1}) == {"bids": [{"batch": 4}]},
+         "the time a view was read and its watermark are not part of the state")
     expired = json.loads(json.dumps(base))
     expired["accounts"]["a"]["orders"] = expired["accounts"]["a"]["orders"][1:]
     need(jr.compare_states(base, expired, expired={1}) == [], "an order a recorded expiry removed is not a difference")

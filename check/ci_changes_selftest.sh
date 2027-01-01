@@ -15,7 +15,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-tools lint-deep mcp page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
+all="check deploy-cert deploy-host deploy-identity deploy-node deploy-pipeline deploy-play deploy-production deploy-records deploy-rollout docker-smoke fuzz-smoke journal-rehearsal journal-tools lint-deep mcp page-funds page-main page-walk quick recovery selftests selftests-tools upgrade-rehearsal"
 full_pr="quick check selftests docker-smoke page-walk fuzz-smoke mcp"
 suites="deploy-records deploy-production deploy-rollout deploy-host deploy-play recovery deploy-identity deploy-node deploy-cert"
 page="page-walk page-main page-funds"
