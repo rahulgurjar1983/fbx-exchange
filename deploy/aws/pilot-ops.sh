@@ -445,17 +445,18 @@ def admin(method, path, body=None, *, status="200"):
     return json.loads(answer) if status != "204" else None
 
 
-def verified(row):
-    return any(a["value"] == email and a["via"] == "email" and a["verified"] is True for a in row["verifiable_addresses"])
+def operator_address(row):
+    if row["id"] != identity or row["traits"]["email"] != email or row["state"] != "active":
+        raise Refused("the active identity does not match the operator address")
+    addresses = [(i, a) for i, a in enumerate(row["verifiable_addresses"]) if a["value"] == email and a["via"] == "email"]
+    if len(addresses) != 1:
+        raise Refused("expected one matching verifiable address")
+    return addresses[0]
 
 
 def verify_and_resume(path, resume):
     row = admin("GET", path + ("?include_credential=totp" if resume else ""))
-    if row["id"] != identity or row["traits"]["email"] != email or row["state"] != "active":
-        raise Refused("the active identity does not match the operator address")
-    addresses = [a for a in row["verifiable_addresses"] if a["value"] == email and a["via"] == "email"]
-    if len(addresses) != 1:
-        raise Refused("expected one matching verifiable address")
+    index, address = operator_address(row)
     credential = (row.get("credentials") or {}).get("totp")
     secret = None
     if credential:
@@ -464,17 +465,22 @@ def verify_and_resume(path, resume):
             raise Refused("Kratos did not return a TOTP URI")
         secret, = urllib.parse.parse_qs(url.query)["secret"]
         totp_key(secret)
-    if resume or not verified(row):
-        keys = ("schema_id", "state", "traits", "verifiable_addresses", "recovery_addresses", "metadata_admin", "metadata_public", "external_id")
+    if resume:
+        keys = ("schema_id", "state", "traits", "metadata_admin", "metadata_public", "external_id")
         update = {key: row[key] for key in keys if key in row}
-        if not verified(row):
-            addresses[0].update(verified=True, status="completed", verified_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
-        if resume:
-            update["credentials"] = {"password": {"config": {"password": password}}}
-        if not verified(admin("PUT", path, update)):
+        update["credentials"] = {"password": {"config": {"password": password}}}
+        row = admin("PUT", path, update)
+        admin("DELETE", path + "/sessions", status="204")
+        index, address = operator_address(row)
+    if address["verified"] is not True:
+        prefix = f"/verifiable_addresses/{index}"
+        _, address = operator_address(admin("PATCH", path, [
+            {"op": "replace", "path": f"{prefix}/verified", "value": True},
+            {"op": "replace", "path": f"{prefix}/status", "value": "completed"},
+            {"op": "add", "path": f"{prefix}/verified_at", "value": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+        ]))
+        if address["verified"] is not True or address["status"] != "completed" or not address.get("verified_at"):
             raise Refused("Kratos did not verify the operator address")
-        if resume:
-            admin("DELETE", path + "/sessions", status="204")
     return secret
 
 
