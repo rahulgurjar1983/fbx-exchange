@@ -1770,6 +1770,33 @@ Resume finds the existing identity by its operator address, issues a new passwor
 sessions and verifies the address. It enrols TOTP if needed, opens the exchange account, saves
 the credentials and marks the account.
 
+### House account trade keys
+
+A permanent account's API key can only be made by `POST /v1/keys` from a signed-in session, so
+`house-account <name> --key` does what the page's key form does. It signs in with the stored
+password and a TOTP code computed from the stored secret (aal2), makes one trade key with the page's
+request (`{"scope":"trade","ranges":[]}`, the session's CSRF token and the page origin), writes the
+key file and signs out. The host first confirms the account is a marked operator account. The
+command refuses if the account already holds a trade key unless `--replace-key` is given, which
+revokes the old key first. The account's key management is rate limited (burst 5); a refusal on
+that limit leaves no file. The key file must be new, in a mode-700 directory; it is mode 600 and
+the secret is never printed or passed as an argument. Preview by omitting `--apply`.
+
+For the two existing accounts, run from the exchange checkout:
+
+```sh
+install -d -m 700 "$HOME/.config/fbx-momentum" "$HOME/.config/fbx-reverter"
+deploy/aws/pilot-ops.sh house-account house-momentum --key --credentials "$HOME/.config/fbx/house-accounts/house-momentum.json" --key-out "$HOME/.config/fbx-momentum/key.json" --apply
+deploy/aws/pilot-ops.sh house-account house-reverter --key --credentials "$HOME/.config/fbx/house-accounts/house-reverter.json" --key-out "$HOME/.config/fbx-reverter/key.json" --apply
+```
+
+`--key --key-out <path>` also works with `--out` (and `--resume`) to create the account and its key
+in one command. To make a new key later, add `--replace-key` and a new `--key-out` path.
+
+The key file is the one `python3 -m fbx_ccxt.keyfile` writes and the house agents and maker read: one JSON object
+with exactly `account` (32 zeros), `id` (32 lower-case hex), `scope` (`trade`) and `secret` (64 lower-case hex).
+The public league name is set by `POST /v1/account/agent`, which the trade key signs, so it belongs to the client side.
+
 The weekly challenge uses the earliest visible, non-guest operator with a test-money claim,
 breaking ties by account ID. Existing marks take their time from the journal's account opening
 record, then the profile's naming time if the opening record is unavailable. An existing mark

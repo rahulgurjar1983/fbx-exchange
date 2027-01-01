@@ -4,7 +4,7 @@ shopt -s inherit_errexit
 umask 077
 ops_source="${BASH_SOURCE[0]:-}"
 usage="usage: pilot-ops.sh who | stop <account> | start <account> | operator <account> | clear-link <account> | restore-link <account> | pause-sign-up | resume-sign-up | health | backup-list | funnel [hours] | agents [hours] | visitors [hours] | errors [hours] | format2-file <file> | journal-dump --out <name>.copy.gz [--rate <bytes a second>] [--apply]   (<account> is 32 lower-case hex digits, as who prints it; hours is 1 to 720, default 24)"
-house_usage="usage: pilot-ops.sh house-account <name> --out <path> [--resume] [--apply] | <name> --unmark [--apply] | --list"
+house_usage="usage: pilot-ops.sh house-account <name> --out <path> [--resume] [--key --key-out <path> [--replace-key]] [--apply] | <name> --key --credentials <path> --key-out <path> [--replace-key] [--apply] | <name> --unmark [--apply] | --list"
 dump_usage="usage: pilot-ops.sh journal-dump --out <name>.copy.gz [--rate <bytes a second, with K or M>] [--apply]   (a dry run without --apply; the rate is 4M, 4 MiB a second, unless given)"
 dump_rate=4M
 dump_lock_timeout=2s
@@ -281,8 +281,137 @@ house_name() {
   [[ "$1" =~ ^[a-z0-9-]{3,24}$ ]] || fail "house-account name must be 3 to 24 lower-case letters, digits or hyphens"
 }
 
+house_private_target() {
+  local dir
+  dir="$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P)" || fail "the $2 directory must exist and have mode 700"
+  [ "$(stat -c %a -- "$dir")" = 700 ] || fail "the $2 directory must have mode 700"
+  printf '%s/%s\n' "$dir" "$(basename -- "$1")"
+}
+
+house_key() {
+  local name="$1" credentials="$2" key_out="$3" replace="$4" account origin
+  [ -f "$credentials" ] && [ ! -L "$credentials" ] && [ "$(stat -c %a -- "$credentials")" = 600 ] ||
+    fail "house-account $name: the credentials file must be a regular file with mode 600"
+  account="$(python3 -I -c '
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        row = json.load(f)
+    if set(row) != {"account", "email", "password", "totp"} or any(not isinstance(v, str) or not v for v in row.values()):
+        raise ValueError
+    if not re.fullmatch("[0-9a-f]{32}", row["account"]) or row["email"] != "operator-" + sys.argv[2] + "-1@pilot.fbatchex.com":
+        raise ValueError
+except (OSError, AttributeError, TypeError, ValueError):
+    sys.exit("FAIL: the credentials file is not the one house-account wrote for this name")
+print(row["account"])
+' "$credentials" "$name")"
+  origin="$(to_host house-key-check "$name" "$account")" || fail "house-account $name: the host did not confirm an operator account"
+  [[ "$origin" =~ ^https?://[^/[:space:]]+$ ]] || fail "house-account $name: the host did not give the public origin"
+  { house_py_common; cat <<'PY'
+import os
+import stat
+
+origin, credentials, key_path, replace = sys.argv[1:]
+origin = origin.rstrip("/")
+stage = "reading the credentials"
+client = None
+out = None
+written = False
+made = None
+write = {}
+failure = None
+
+
+def keys():
+    return request(client, "/v1/keys")[1]["keys"]
+
+
+def revoke(key_id):
+    request(client, f"/v1/keys/{key_id}", method="DELETE", headers=write, allowed=(200, 202))
+
+
+try:
+    with open(credentials, encoding="utf-8") as f:
+        row = json.load(f)
+    account, email, password, secret = row["account"], row["email"], row["password"], row["totp"]
+    totp_key(secret)
+    stage = "password sign-in"
+    client = password_login()
+    stage = "TOTP sign-in"
+    status, session = request(client, "/auth/sessions/whoami", allowed=(200, 403))
+    if status == 403:
+        if not re.fullmatch(uuid, session["flow"]):
+            raise Refused("Kratos did not give a step-up flow UUID")
+        flow = request(client, f"/auth/self-service/login/flows?id={session['flow']}")[1]
+        code, _ = totp(secret)
+        submit(client, "login", flow, {"method": "totp", "totp_code": code}, allowed=(200, 422))
+        status, session = request(client, "/auth/sessions/whoami", allowed=(200, 403))
+    if status != 200 or session.get("authenticator_assurance_level") != "aal2":
+        raise Refused("the session did not reach AAL2")
+    stage = "opening the session"
+    _, session = request(client, "/v1/session")
+    if session.get("guest") is not False or session.get("account") != account or not re.fullmatch("[0-9a-f]{64}", session.get("csrf", "")):
+        raise Refused("the exchange did not return the signed-in account and its CSRF token")
+    write = {"Origin": origin, "X-CSRF-Token": session["csrf"]}
+    stage = "reading the keys"
+    held = [k for k in keys() if k["state"] != "revoked" and (k.get("scope") == "trade" or "trade" in k.get("permissions", []))]
+    if held and replace == "no":
+        raise Refused("the account already holds a trade key; nothing was made, run again with --replace-key to revoke it first")
+    stage = "preparing the key file"
+    out = os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w", encoding="utf-8")
+    if held:
+        stage = "revoking the old key"
+        for key in held:
+            if not re.fullmatch("[0-9a-f]{32}", key["id"]):
+                raise Refused("the exchange gave a key id of the wrong form")
+            revoke(key["id"])
+        for _ in range(20):
+            gone = {k["id"] for k in keys() if k["state"] != "revoked"}
+            if not gone.intersection(k["id"] for k in held):
+                break
+            time.sleep(0.5)
+        else:
+            raise Refused("the old key is not revoked yet; no new key was made")
+    stage = "making the key"
+    _, answer = request(client, "/v1/keys", {"scope": "trade", "ranges": []}, method="POST", headers=write)
+    made = answer["id"]
+    if not re.fullmatch("[0-9a-f]{32}", made) or not re.fullmatch("[0-9a-f]{64}", answer["secret"]):
+        raise Refused("the exchange gave a key of the wrong form")
+    stage = "writing the key file"
+    json.dump({"account": "0" * 32, "id": made, "scope": "trade", "secret": answer["secret"]}, out)
+    out.close()
+    written = True
+except Refused as error:
+    failure = f"FAIL: house-account {stage}: {error}"
+except Exception:
+    failure = f"FAIL: house-account {stage} did not finish"
+finally:
+    if out is not None and not written:
+        try:
+            out.close()
+            os.unlink(key_path)
+        except OSError:
+            pass
+        if made is not None:
+            try:
+                revoke(made)
+            except Exception:
+                failure = f"FAIL: house-account {stage} did not finish; revoke key {made} on the page"
+    if client is not None:
+        try:
+            token = request(client, "/auth/self-service/logout/browser")[1]["logout_token"]
+            request(client, "/auth/self-service/logout?token=" + urllib.parse.quote(token), allowed=(200, 204))
+        except Exception:
+            failure = failure or "FAIL: house-account the key was saved but the session could not be signed out"
+if failure:
+    sys.exit(failure)
+print("house-account: one trade key saved")
+PY
+  } | python3 -I - "$origin" "$credentials" "$key_out" "$replace"
+}
+
 house_account() {
-  local name out="" resume=no apply=no unmark=no account staged
+  local name out="" resume=no apply=no unmark=no key=no key_out="" credentials="" replace=no account staged
   if [ "$#" = 1 ] && [ "$1" = --list ]; then to_host house-list; return; fi
   [ "$#" -gt 0 ] || fail "$house_usage"
   name="$1"
@@ -294,10 +423,24 @@ house_account() {
       --resume) [ "$resume" = no ] || fail "$house_usage"; resume=yes ;;
       --apply) [ "$apply" = no ] || fail "$house_usage"; apply=yes ;;
       --unmark) [ "$unmark" = no ] || fail "$house_usage"; unmark=yes ;;
+      --key) [ "$key" = no ] || fail "$house_usage"; key=yes ;;
+      --key-out) [ -z "$key_out" ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$house_usage"; key_out="$2"; shift ;;
+      --credentials) [ -z "$credentials" ] && [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$house_usage"; credentials="$2"; shift ;;
+      --replace-key) [ "$replace" = no ] || fail "$house_usage"; replace=yes ;;
       *) fail "$house_usage" ;;
     esac
     shift
   done
+  if [ "$key" = no ]; then
+    [ -z "$key_out" ] && [ -z "$credentials" ] && [ "$replace" = no ] || fail "$house_usage"
+  else
+    [ "$unmark" = no ] && [ -n "$key_out" ] && [[ "$key_out" != */ ]] || fail "$house_usage"
+    if [ -n "$out" ]; then
+      [ -z "$credentials" ] || fail "$house_usage"
+    else
+      [ -n "$credentials" ] && [ "$resume" = no ] || fail "$house_usage"
+    fi
+  fi
   if [ "$unmark" = yes ]; then
     [ -z "$out" ] && [ "$resume" = no ] || fail "$house_usage"
     if [ "$apply" = yes ]; then
@@ -307,29 +450,57 @@ house_account() {
     fi
     return
   fi
-  [ -n "$out" ] && [[ "$out" != */ ]] || fail "$house_usage"
   ops_source="$(realpath -- "$ops_source")"
   FBX_PILOT_CONFIG="$(realpath -m -- "${FBX_PILOT_CONFIG:-$HOME/.config/fbx}")"
-  cd -- "$(dirname -- "$out")" 2>/dev/null || fail "the credential directory must exist and have mode 700"
-  [ "$(stat -c %a .)" = 700 ] || fail "the credential directory must have mode 700"
-  out="./$(basename -- "$out")"
-  [ ! -e "$out" ] && [ ! -L "$out" ] || fail "the credential output already exists"
-  if [ "$apply" = no ]; then
-    echo "dry run $name: look up the operator identity"
-    if [ "$resume" = yes ]; then
-      echo "dry run $name: sign up if absent or reset the password of the existing identity"
+  if [ "$key" = yes ]; then
+    key_out="$(house_private_target "$key_out" "key output")"
+    [ ! -e "$key_out" ] && [ ! -L "$key_out" ] || fail "the key output already exists"
+    if [ -n "$credentials" ]; then
+      credentials="$(realpath -m -- "$credentials")"
+      [ -f "$credentials" ] && [ ! -L "$credentials" ] && [ "$(stat -c %a -- "$credentials")" = 600 ] ||
+        fail "house-account $name: the credentials file must be a regular file with mode 600"
     else
-      echo "dry run $name: refuse an existing identity, otherwise invite as needed and sign up"
+      credentials="$(realpath -m -- "$out")"
     fi
-    echo "dry run $name: verify through Kratos admin, enrol or reuse TOTP, and open the exchange account"
-    echo "dry run $name: write credentials to the requested mode-600 file"
-    echo "dry run $name: mark the account in a checked transaction"
+  fi
+  if [ -n "$out" ]; then
+    [[ "$out" != */ ]] || fail "$house_usage"
+    cd -- "$(dirname -- "$out")" 2>/dev/null || fail "the credential directory must exist and have mode 700"
+    [ "$(stat -c %a .)" = 700 ] || fail "the credential directory must have mode 700"
+    out="./$(basename -- "$out")"
+    [ ! -e "$out" ] && [ ! -L "$out" ] || fail "the credential output already exists"
+  elif [ "$key" = no ]; then
+    fail "$house_usage"
+  fi
+  if [ "$apply" = no ]; then
+    if [ -n "$out" ]; then
+      echo "dry run $name: look up the operator identity"
+      if [ "$resume" = yes ]; then
+        echo "dry run $name: sign up if absent or reset the password of the existing identity"
+      else
+        echo "dry run $name: refuse an existing identity, otherwise invite as needed and sign up"
+      fi
+      echo "dry run $name: verify through Kratos admin, enrol or reuse TOTP, and open the exchange account"
+      echo "dry run $name: write credentials to the requested mode-600 file"
+      echo "dry run $name: mark the account in a checked transaction"
+    fi
+    if [ "$key" = yes ]; then
+      echo "dry run $name: confirm on the host that the account is a marked operator account"
+      echo "dry run $name: sign in with the stored password and TOTP to aal2, and list the keys"
+      if [ "$replace" = yes ]; then
+        echo "dry run $name: revoke any existing trade key through the public route, then make one"
+      else
+        echo "dry run $name: refuse if the account already holds a trade key"
+      fi
+      echo "dry run $name: make one trade key through POST /v1/keys, write it to a new mode-600 file, and sign out"
+    fi
     return
   fi
-  staged="$(mktemp .house-account.XXXXXX)"
-  trap 'rm -f -- "$staged"' EXIT
-  to_host house-create "$name" "$resume" > "$staged" || fail "house-account $name: credentials were not received"
-  account="$(python3 -I -c '
+  if [ -n "$out" ]; then
+    staged="$(mktemp .house-account.XXXXXX)"
+    trap 'rm -f -- "$staged"' EXIT
+    to_host house-create "$name" "$resume" > "$staged" || fail "house-account $name: credentials were not received"
+    account="$(python3 -I -c '
 import json, re, sys
 try:
     row = json.load(sys.stdin)
@@ -341,11 +512,13 @@ except (AttributeError, TypeError, ValueError):
     sys.exit("FAIL: invalid credential output from the host")
 print(row["account"])
 ' < "$staged")"
-  ln -T -- "$staged" "$out" 2>/dev/null || fail "could not publish the credential file without overwriting"
-  rm -- "$staged"
-  trap - EXIT
-  echo "house-account $name: credentials saved"
-  to_host house-mark "$name" "$account"
+    ln -T -- "$staged" "$out" 2>/dev/null || fail "could not publish the credential file without overwriting"
+    rm -- "$staged"
+    trap - EXIT
+    echo "house-account $name: credentials saved"
+    to_host house-mark "$name" "$account"
+  fi
+  if [ "$key" = yes ]; then house_key "$name" "$credentials" "$key_out" "$replace"; fi
 }
 
 house_identity() {
@@ -356,6 +529,92 @@ house_identity() {
   identity="$(identity_ids "$address")"
   [ -z "$identity" ] || [[ "$identity" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
     fail "house-account $1: expected one Kratos identity UUID"
+}
+
+house_py_common() {
+  cat <<'PY'
+import base64
+import datetime
+import hmac
+import http.cookiejar
+import json
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+class Refused(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def browser():
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
+
+
+def request(client, path, body=None, *, allowed=(200,), method=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(origin + path, data=data, method=method,
+                                 headers={"Accept": "application/json", "Content-Type": "application/json", **(headers or {})})
+    try:
+        response = client.open(req, timeout=30)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        if response.status not in allowed:
+            raise Refused(f"public endpoint answered {response.status}")
+        raw = response.read()
+    return response.status, json.loads(raw) if raw else {}
+
+
+def start(client, kind):
+    return request(client, f"/auth/self-service/{kind}/browser")[1]
+
+
+def submit(client, kind, flow, body, *, allowed=(200,)):
+    if not re.fullmatch(uuid, flow["id"]):
+        raise Refused("public flow did not give a UUID")
+    attrs = (node["attributes"] for node in flow["ui"]["nodes"])
+    csrf = next(a["value"] for a in attrs if a.get("name") == "csrf_token")
+    return request(client, f"/auth/self-service/{kind}?flow={flow['id']}", dict(body, csrf_token=csrf), allowed=allowed)[1]
+
+
+
+def password_login():
+    client = browser()
+    submit(client, "login", start(client, "login"), {"method": "password", "identifier": email, "password": password},
+           allowed=(200, 422))
+    return client
+
+
+def totp_key(secret):
+    if not re.fullmatch(r"[A-Z2-7]+", secret):
+        raise Refused("Kratos gave an invalid TOTP secret")
+    return base64.b32decode(secret + "=" * (-len(secret) % 8))
+
+
+def totp(secret, after=0):
+    while True:
+        now = time.time()
+        step = int(now) // 30
+        if step > after and now % 30 <= 20:
+            digest = hmac.digest(totp_key(secret), step.to_bytes(8, "big"), "sha1")
+            offset = digest[-1] & 15
+            number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+            return f"{number % 1000000:06d}", step
+        time.sleep(0.5)
+PY
 }
 
 house_create() {
@@ -379,65 +638,11 @@ house_create() {
       replace_invites < "$work/invites"
     fi
   fi
-  python3 -I - "$origin" "$address" "$identity" "$deploy/pilot-kratos-admin.sh" <<'PY'
-import base64
-import datetime
-import hmac
-import http.cookiejar
-import json
-import re
-import secrets
-import subprocess
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-
+  { house_py_common; cat <<'PY'
 origin, email, identity, admin_script = sys.argv[1:]
 origin = origin.rstrip("/")
 password = secrets.token_urlsafe(24)
-uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 stage = "public sign-up"
-
-
-class Refused(Exception):
-    pass
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def browser():
-    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
-
-
-def request(client, path, body=None, *, allowed=(200,)):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(origin + path, data=data, headers={"Accept": "application/json", "Content-Type": "application/json"})
-    try:
-        response = client.open(req, timeout=30)
-    except urllib.error.HTTPError as error:
-        response = error
-    with response:
-        if response.status not in allowed:
-            raise Refused(f"public endpoint answered {response.status}")
-        raw = response.read()
-    return response.status, json.loads(raw) if raw else {}
-
-
-def start(client, kind):
-    return request(client, f"/auth/self-service/{kind}/browser")[1]
-
-
-def submit(client, kind, flow, body, *, allowed=(200,)):
-    if not re.fullmatch(uuid, flow["id"]):
-        raise Refused("public flow did not give a UUID")
-    attrs = (node["attributes"] for node in flow["ui"]["nodes"])
-    csrf = next(a["value"] for a in attrs if a.get("name") == "csrf_token")
-    return request(client, f"/auth/self-service/{kind}?flow={flow['id']}", dict(body, csrf_token=csrf), allowed=allowed)[1]
 
 
 def admin(method, path, body=None, *, status="200"):
@@ -490,30 +695,6 @@ def verify_and_resume(path, resume):
     return secret
 
 
-def password_login():
-    client = browser()
-    submit(client, "login", start(client, "login"), {"method": "password", "identifier": email, "password": password},
-           allowed=(200, 422))
-    return client
-
-
-def totp_key(secret):
-    if not re.fullmatch(r"[A-Z2-7]+", secret):
-        raise Refused("Kratos gave an invalid TOTP secret")
-    return base64.b32decode(secret + "=" * (-len(secret) % 8))
-
-
-def totp(secret, after=0):
-    while True:
-        now = time.time()
-        step = int(now) // 30
-        if step > after and now % 30 <= 20:
-            digest = hmac.digest(totp_key(secret), step.to_bytes(8, "big"), "sha1")
-            offset = digest[-1] & 15
-            number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-            return f"{number % 1000000:06d}", step
-        time.sleep(0.5)
-
 
 try:
     resume = bool(identity)
@@ -557,6 +738,7 @@ except Refused as error:
 except Exception:
     sys.exit(f"FAIL: house-account {stage} did not finish")
 PY
+  } | python3 -I - "$origin" "$address" "$identity" "$deploy/pilot-kratos-admin.sh"
 }
 
 house_mark() {
@@ -635,6 +817,19 @@ END;
 \$house\$;
 COMMIT;
 SQL
+}
+
+house_key_check() {
+  local name="$1" account="$2" origin address identity marked
+  [[ "$account" =~ ^[0-9a-f]{32}$ ]] || fail "house-account $name: invalid account id"
+  house_identity "$name"
+  [ -n "$identity" ] || fail "house-account $name: identity is missing"
+  marked="$(read_only identity "SELECT EXISTS (SELECT 1 FROM leaderboard_profile p JOIN account a ON a.account = p.account
+    WHERE a.identity = '$identity' AND a.state = 'open' AND p.operator AND encode(p.account, 'hex') = '$account')")"
+  [ "$marked" = t ] || fail "house-account $name: not a marked operator account"
+  origin="${FBX_API_URL:-$(sed -n 's/^FBX_PAGE_ORIGIN=//p' "$host_env")}"
+  [ -n "$origin" ] || fail "the host does not name the public origin"
+  printf '%s\n' "$origin"
 }
 
 house_list() {
@@ -1240,6 +1435,7 @@ here_on_host() {
   trap leave EXIT
   case "$1" in
     house-create) [ "$#" = 3 ] || fail "$house_usage"; house_create "$2" "$3" ;;
+    house-key-check) [ "$#" = 3 ] || fail "$house_usage"; house_key_check "$2" "$3" ;;
     house-mark) [ "$#" = 3 ] || fail "$house_usage"; house_mark "$2" mark "$3" ;;
     house-unmark) [ "$#" = 2 ] || fail "$house_usage"; house_mark "$2" unmark ;;
     house-list) [ "$#" = 1 ] || fail "$house_usage"; house_list ;;
@@ -1282,7 +1478,7 @@ else
       [ "$#" = 2 ] && [[ "$2" =~ ^(identity|kratos|journal)$ ]] || fail "$dump_usage"
       journal_dump_db "$2" </dev/null
       exit ;;
-    house-create | house-mark | house-unmark | house-list) ;;
+    house-create | house-mark | house-unmark | house-key-check | house-list) ;;
     *) known_command "$@" || { echo "$usage" >&2; exit 2; } ;;
   esac
   here_on_host "$@" </dev/null
