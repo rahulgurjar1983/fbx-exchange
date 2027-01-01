@@ -1,0 +1,12 @@
+services:
+  postgres:
+    command: ["postgres", "-c", "log_min_duration_statement=200", "-c", "log_line_prefix=%m [%p] %u "]
+
+  exchange:
+    cpus: ${FBX_CPUS:?FBX_CPUS must be the pilot's CPUs}
+    mem_limit: ${FBX_MEMORY:?FBX_MEMORY must be the pilot's memory}
+    memswap_limit: ${FBX_MEMORY:?FBX_MEMORY must be the pilot's memory}
+    environment:
+      FBX_ARCHIVE_EXPIRY_DAYS: ${FBX_ARCHIVE_EXPIRY_DAYS:?FBX_ARCHIVE_EXPIRY_DAYS must be set}
+      FBX_FORMAT2_STEP: ${FBX_FORMAT2_STEP:?FBX_FORMAT2_STEP must be true or false}
+      FBX_FORMAT3_SWITCH: ${FBX_FORMAT3_SWITCH:?FBX_FORMAT3_SWITCH must be true or false}
