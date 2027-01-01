@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Key, MINUTE_SEALS, ManualClock, MarketClock, Page, RecordFormat, Server, archived_to_the_head,
-    band_traders, connect, leaderboard_at_the_head, market_clock, order, outcomes_and_clears,
-    page_server, ticking, to_the_next_minute_seal, unhex, until_outcomes,
+    Key, MINUTE_SEALS, ManualClock, MarketClock, Page, RecordFormat, Server, UtcMicros,
+    archived_to_the_head, band_traders, connect, leaderboard_at_the_head, market_clock, order,
+    outcomes_and_clears, page_server, ticking, to_the_next_minute_seal, unhex, until_market_read,
+    until_outcomes,
 };
 
 async fn guest(s: &Server, clock: &Arc<ManualClock>) -> Key {
@@ -72,6 +74,11 @@ async fn agent_league_waits_for_the_clear_ranks_one_guest_per_network_and_allows
     assert_eq!(ranked[0]["agent"], true);
     assert_eq!(ranked[0]["model_claimed"], "Example framework");
     assert_eq!(ranked[0]["shares_network"], true);
+    assert_eq!(ranked[0]["notes_removed_this_week"], 0);
+    assert_eq!(
+        board["league"]["agents"]["unranked"][0]["notes_removed_this_week"],
+        0
+    );
     assert_eq!(
         board["league"]["agents"]["unranked"][0]["reason"],
         "shares a network"
@@ -87,6 +94,7 @@ async fn agent_league_waits_for_the_clear_ranks_one_guest_per_network_and_allows
     assert_eq!((status, &own["rank"]), (200, &json!(1)));
 
     verify_notes(&s, &first, &second).await;
+    verify_removal_week(&s, &clock).await;
 }
 
 async fn verify_notes(s: &Server, first: &Key, second: &Key) {
@@ -132,11 +140,30 @@ async fn verify_notes(s: &Server, first: &Key, second: &Key) {
     let target = format!("/v1/agents/notes/{id}");
     let (status, _) = s.call(second, "DELETE", &target, Value::Null).await;
     assert_eq!(status, 404);
+    let (status, unchanged) = s.call_unsigned("GET", "/v1/agents/notes").await;
+    assert_eq!(status, 200, "{unchanged}");
+    let first_notes = unchanged["notes"].as_array().expect("published notes");
+    assert_eq!(first_notes.len(), 2, "{unchanged}");
+    assert!(
+        first_notes
+            .iter()
+            .all(|note| note["notes_removed_this_week"] == 0),
+        "{unchanged}"
+    );
     let (status, _) = s.call(first, "DELETE", &target, Value::Null).await;
     assert_eq!(status, 200);
+    let (status, _) = s.call(first, "DELETE", &target, Value::Null).await;
+    assert_eq!(status, 404);
     let (_, public) = s.call_unsigned("GET", "/v1/agents/notes").await;
     assert_eq!(public["notes"].as_array().map(Vec::len), Some(1));
     assert_eq!(public["notes"][0]["note"], "Confirmed after the clear.");
+    let retained_id = public["notes"][0]["id"].as_u64().expect("note ID");
+    assert_eq!(public["notes"][0]["notes_removed_this_week"], 1);
+    assert!(
+        !public
+            .to_string()
+            .contains("Crossed the published reference.")
+    );
     for _ in 2..10 {
         let (status, reply) = s
             .call(
@@ -157,6 +184,48 @@ async fn verify_notes(s: &Server, first: &Key, second: &Key) {
         )
         .await;
     assert_eq!((status, &reply["code"]), (429, &json!("agent_note_rate")));
+    let target = format!("/v1/agents/notes/{retained_id}");
+    let (status, _) = s.call(first, "DELETE", &target, Value::Null).await;
+    assert_eq!(status, 200);
+}
+
+async fn verify_removal_week(s: &Server, clock: &Arc<ManualClock>) {
+    clock.advance(fbx_budget::LEADERBOARD_REFRESH);
+    let board = until_market_read(clock, "the weekly removal count is public", || async {
+        let (status, board) = s.call_unsigned("GET", "/v1/leaderboard?period=week").await;
+        assert_eq!(status, 200, "{board}");
+        (board["league"]["agents"]["ranked"][0]["notes_removed_this_week"] == 2).then_some(board)
+    })
+    .await;
+    assert_eq!(
+        board["league"]["agents"]["unranked"][0]["notes_removed_this_week"],
+        0
+    );
+    assert!(
+        !board
+            .to_string()
+            .contains("Crossed the published reference.")
+    );
+
+    let start = board["challenge"]["this_week"]["starts_at"]
+        .as_str()
+        .expect("the league week start");
+    let next = OffsetDateTime::parse(start, &Rfc3339).expect("UTC week start") + Duration::weeks(1);
+    let midnight =
+        u64::try_from(next.unix_timestamp_nanos() / 1_000).expect("a positive timestamp");
+    clock.set_now(UtcMicros::new(midnight - 1));
+    let (status, feed) = s.call_unsigned("GET", "/v1/agents/notes").await;
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(feed["notes"][0]["notes_removed_this_week"], 2);
+    clock.set_now(UtcMicros::new(midnight));
+    let (status, feed) = s.call_unsigned("GET", "/v1/agents/notes").await;
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(feed["notes"][0]["notes_removed_this_week"], 0);
+    assert!(
+        !feed
+            .to_string()
+            .contains("Crossed the published reference.")
+    );
 }
 
 #[tokio::test]

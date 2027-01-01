@@ -180,6 +180,7 @@ pub(crate) struct AgentProfile {
     pub(crate) name: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) source: Option<String>,
+    pub(crate) notes_removed_this_week: i64,
 }
 
 #[derive(Default)]
@@ -1163,6 +1164,7 @@ fn row_json(l: &Listed<'_>) -> Value {
         shown["model_claimed"] = json!(agent.model);
         shown["source"] = json!(agent.source);
         shown["shares_network"] = json!(l.row.shares_network);
+        shown["notes_removed_this_week"] = json!(agent.notes_removed_this_week);
     }
     shown
 }
