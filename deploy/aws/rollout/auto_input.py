@@ -1,5 +1,3 @@
-import datetime
-import fnmatch
 import hashlib
 import json
 import os
@@ -22,6 +20,7 @@ import compare
 import migrations_additive
 import tasks
 from ci_release_evidence import EXCHANGE_INPUTS, inert, page_only
+from approvals import APPROVABLE, canon, digest, rules_change, settle
 from release import net_image
 
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]\n       auto_input.py --evidence <from-commit> <to-commit>"
@@ -82,10 +81,6 @@ FORMAT_TOKEN = r"\w*(FORMAT|RULE_VERSION)\w*"
 CONST_NAME = re.compile(r"\bconst (\w+)")
 MIGRATIONS = {"journal": "crates/fbx-io/migrations", "identity": "crates/fbx-api/migrations"}
 REVIEWED = ("stack-unit", "sshd", "chrony", "resolver")
-APPROVALS = "deploy/aws/rollout/approved-stops.json"
-APPROVAL_DAYS = 14
-APPROVAL_FIELDS = {"stop", "evidence_sha256", "date", "reason", "rehearsal"}
-APPROVABLE = re.compile(r"format-switch|launch-terms|record-format(:\w+)?|pilot-settings:\w+|non-additive-migration:\S+|writer-path")
 SWITCH_PATHS = ("deploy/aws/ansible", "deploy/aws/pilot-play.sh", "deploy/compose*.yaml", "deploy/aws/compose*.yaml", "deploy/aws/*.j2",
                 "crates/fbx-api/src", "crates/fbx-server/src")
 PLACES = (
@@ -96,8 +91,6 @@ READ_WINDOW = 6
 NAMES_ONLY = re.compile(r"usage:|takes only")
 WRITER_EFFECT = re.compile(r"schema_floor|\bGRANT\s+(?:ALL|EXECUTE|SELECT|INSERT|UPDATE|DELETE|USAGE|CREATE|CONNECT|TRIGGER|REFERENCES|TRUNCATE)\b"
                            r"|fbx_append|\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+journal\b|format_upgrade", re.I)
-CODEOWNERS_FILES = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
-PR_ENV = "FBX_APPROVAL_PR"
 WRITER_PATHS = ("deploy", ":(exclude)deploy/front", ":(exclude)deploy/staging", ":(exclude)deploy/aws/rollout/*.py")
 
 
@@ -135,14 +128,6 @@ def tagged(loader, suffix, node):
 
 
 ComposeLoader.add_multi_constructor("!", tagged)
-
-
-def canon(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-
-def digest(name, parts):
-    return hashlib.sha256(canon({"stop": name, "evidence": sorted(parts, key=canon)}).encode()).hexdigest()
 
 
 def file_part(rev, path):
@@ -670,165 +655,6 @@ def writer_path(frm, to, stops):
         stops.add("writer-path", f"a host command or play task adds a line that can change what the live writer may write: {' | '.join(added[:2])}", lines_part([], added))
 
 
-def approvals_at(rev):
-    text = show(rev, APPROVALS)
-    if text is None:
-        return []
-    try:
-        found = json.loads(text)
-    except ValueError as e:
-        fail(f"{APPROVALS} at {rev} is not JSON: {e}")
-    if not isinstance(found, list):
-        fail(f"{APPROVALS} at {rev} is not a list")
-    return found
-
-
-def valid_entry(entry):
-    if not isinstance(entry, dict) or set(entry) != APPROVAL_FIELDS or any(not isinstance(v, str) or not v.strip() for v in entry.values()):
-        return None
-    try:
-        day = datetime.date.fromisoformat(entry["date"])
-    except ValueError:
-        return None
-    if not APPROVABLE.fullmatch(entry["stop"]) or not re.fullmatch(r"[0-9a-f]{64}", entry["evidence_sha256"]) or "\n" in entry["reason"]:
-        return None
-    return day
-
-
-class Unreviewed(Exception):
-    pass
-
-
-def gh_answer(path, paginate=False):
-    command = ["gh", "api", path] + (["--paginate", "--jq", ".[] | tojson"] if paginate else [])
-    try:
-        r = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    except OSError as e:
-        raise Unreviewed(f"could not run gh: {e.strerror}")
-    if r.returncode != 0:
-        raise Unreviewed(f"gh api {path} failed (exit {r.returncode}): {' '.join(r.stderr.split())[:200]}")
-    try:
-        return [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip()] if paginate else json.loads(r.stdout)
-    except ValueError:
-        raise Unreviewed(f"the gh api {path} answer is not JSON")
-
-
-def code_owners(frm):
-    for where in CODEOWNERS_FILES:
-        text = show(frm, where)
-        if text is None:
-            continue
-        owners = []
-        for line in text.splitlines():
-            words = line.split("#")[0].split()
-            if len(words) > 1 and fnmatch.fnmatch(APPROVALS, words[0].lstrip("/").rstrip("/") + ("/*" if words[0].endswith("/") else "")):
-                owners = [w[1:].lower() for w in words[1:] if w.startswith("@") and "/" not in w]
-        return owners
-    return []
-
-
-def entry_commit(frm, to, entry):
-    r = git("log", "--reverse", "--format=%H", f"{frm}..{to}", "--", APPROVALS)
-    if r.returncode != 0:
-        raise Unreviewed(f"git log {frm}..{to} failed: {r.stderr.strip()}")
-    for sha in r.stdout.split():
-        try:
-            held = json.loads(show(sha, APPROVALS) or "[]")
-        except ValueError:
-            continue
-        if canon(entry) in {canon(e) for e in held}:
-            return sha
-    raise Unreviewed(f"no commit in {frm}..{to} adds the approval")
-
-
-def review_problem(frm, to, entry):
-    try:
-        owners = code_owners(frm)
-        if not owners:
-            raise Unreviewed(f"{frm} names no code owner for {APPROVALS}, so no review can approve it")
-        number = os.environ.get(PR_ENV, "")
-        if number:
-            if not re.fullmatch(r"[0-9]+", number):
-                raise Unreviewed(f"{PR_ENV} is not a pull request number")
-        else:
-            sha = entry_commit(frm, to, entry)
-            found = [p for p in gh_answer(f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls", True)
-                     if isinstance(p, dict) and p.get("merged_at") and (p.get("base") or {}).get("ref") == "main"]
-            if len(found) != 1:
-                raise Unreviewed(f"no merged pull request into main (or more than one) holds the commit {sha[:12]} that adds the approval")
-            number = str(found[0]["number"])
-        pull = gh_answer(f"repos/{{owner}}/{{repo}}/pulls/{number}")
-        author, head = pull["user"]["login"].lower(), pull["head"]["sha"]
-        if os.environ.get(PR_ENV):
-            if head != to:
-                raise Unreviewed(f"the head {head[:12]} of pull request {number} is not the range head {to[:12]}")
-        elif not pull.get("merged_at"):
-            raise Unreviewed(f"pull request {number} is not merged")
-        latest = {}
-        for item in gh_answer(f"repos/{{owner}}/{{repo}}/pulls/{number}/reviews", True):
-            if item["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                latest[item["user"]["login"].lower()] = item
-        reasons = []
-        for login, item in sorted(latest.items()):
-            if item["state"] != "APPROVED":
-                reasons.append(f"the last review of {login} is {item['state']}")
-            elif item["commit_id"] != head:
-                reasons.append(f"{login} approved an older commit than the head commit {head[:12]}")
-            elif login == author:
-                reasons.append(f"{login} is the author of the pull request")
-            elif login not in owners:
-                reasons.append(f"{login} is not a code owner of {APPROVALS}")
-            else:
-                return None
-        raise Unreviewed("no approving review counts: " + ("; ".join(reasons) or "no approving review"))
-    except Unreviewed as e:
-        return str(e)
-    except (KeyError, TypeError, AttributeError):
-        return "an answer of the GitHub API has an unexpected shape"
-
-
-def annotate(stops, name, text):
-    stops[:] = [(n, f"{d}; {text}" if n == name else d) for n, d in stops]
-
-
-def settle(frm, to, stops):
-    held, before = approvals_at(to), {canon(e) for e in approvals_at(frm)}
-    r = git("show", "-s", "--format=%cs", to)
-    if r.returncode != 0:
-        fail(f"git show {to} failed: {r.stderr.strip()}")
-    when = datetime.date.fromisoformat(r.stdout.strip())
-    present = {name: digest(name, list(parts.values())) for name, parts in stops.evidence.items() if APPROVABLE.fullmatch(name) and any(n == name for n, _ in stops)}
-    approved, notes = set(), []
-    for entry in held:
-        day = valid_entry(entry)
-        new = canon(entry) not in before
-        if day is None:
-            if new:
-                stops.append(("approval-invalid", f"an entry in {APPROVALS} is not one of {sorted(APPROVAL_FIELDS)} with an approvable stop name, a 64-hex hash and an ISO date: {canon(entry)[:200]}"))
-            continue
-        name, sha = entry["stop"], entry["evidence_sha256"]
-        matched = present.get(name) == sha
-        if matched and new:
-            if -1 <= (when - day).days <= APPROVAL_DAYS:
-                why = review_problem(frm, to, entry)
-                if why:
-                    stops.append(("approval-not-reviewed", f"the approval of {name} has no code owner's review: {why}"))
-                    continue
-                approved.add(name)
-                notes.append((f"approved-stop {name}", f"{' '.join(entry['reason'].split())} (approved {entry['date']})"))
-            else:
-                annotate(stops, name, f"its approval dated {entry['date']} is outside the {APPROVAL_DAYS} days an approval lasts")
-            continue
-        if matched:
-            annotate(stops, name, f"its approval dated {entry['date']} was already in the last release and approves nothing again")
-        if new:
-            stops.append(("approval-without-change", f"the approval of {name} ({sha[:12]}) is added but the range holds no stop {name} with that evidence hash"))
-        else:
-            notes.append(("unused approval", f"{name} {sha[:12]} dated {entry['date']} matches nothing new in this range; remove it"))
-    stops[:] = [(n, d) for n, d in stops if n not in approved]
-    return notes
-
-
 def classify(frm, to, page_live=False, registry=False, front=None, approvals=True):
     stops = Stops()
     settings_before, settings_after = standing(frm, to, stops)
@@ -880,6 +706,8 @@ def classify(frm, to, page_live=False, registry=False, front=None, approvals=Tru
     files = files_change(frm, to, deployed_before, deployed_after, stops)
     places(frm, to, stops)
     writer_path(frm, to, stops)
+    for part in rules_change(frm, to):
+        stops.add("approval-rules", "the rules that decide who may approve a planned change, or the code that checks them, changed", part)
     approved_notes = settle(frm, to, stops) if approvals else []
     if any(not reviewed(name) for name, _ in stops):
         return None, stops, False
