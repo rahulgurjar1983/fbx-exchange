@@ -66,6 +66,8 @@ def build(dest):
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, dest / rel)
     settings(dest, sign_up=STANDING["sign_up"])
+    (dest / ".github").mkdir(exist_ok=True)
+    (dest / ".github" / "CODEOWNERS").write_text("/deploy/aws/rollout/approved-stops.json @rahulgurjar\n")
     (dest / ".gitignore").write_text("__pycache__/\n")
     git(dest, "init", "-q", "-b", "main")
     return commit(dest, "the release running")
@@ -500,7 +502,153 @@ def garbage(repo, base, tmp):
     return []
 
 
+FAKE_GH = '''import fnmatch, json, os, subprocess, sys
+args = sys.argv[1:]
+def die(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+if len(args) < 2 or args[0] != "api" or not args[1].startswith("repos/{owner}/{repo}/"):
+    die("gh: this stand-in takes api repos/{owner}/{repo}/... only")
+rest = args[2:]
+if rest not in ([], ["--paginate", "--jq", ".[] | tojson"]):
+    die("gh: unknown flag " + " ".join(rest))
+answers = json.load(open(os.environ["FAKE_GH"]))
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+for pattern, answer in answers.items():
+    if fnmatch.fnmatch(args[1], pattern):
+        break
+else:
+    die("gh: Not Found (HTTP 404)")
+if "error" in answer:
+    die(answer["error"])
+if "raw" in answer:
+    print(answer["raw"])
+    sys.exit(0)
+body = json.loads(json.dumps(answer["body"]).replace("@HEAD", head))
+if rest:
+    for item in body:
+        print(json.dumps(item))
+else:
+    print(json.dumps(body))
+'''
+OWNER = "rahulgurjar"
+PULLS = "repos/{owner}/{repo}/pulls/7"
+MERGED_AT = "2027-01-01T00:00:00Z"
+
+
+def review(login=OWNER, state="APPROVED", commit="@HEAD"):
+    return {"user": {"login": login}, "state": state, "commit_id": commit, "submitted_at": MERGED_AT}
+
+
+def gh_world(reviews=None, author="builder-bot", head="@HEAD", merged=None, listed=None, **answers):
+    pull = {"user": {"login": author}, "head": {"sha": head}, "merged_at": merged, "base": {"ref": "main"}}
+    world = {PULLS: {"body": pull}, PULLS + "/reviews": {"body": [review()] if reviews is None else reviews},
+             "repos/{owner}/{repo}/commits/*/pulls": {"body": [{**pull, "number": 7, "merged_at": MERGED_AT}] if listed is None else listed}}
+    for path, answer in answers.items():
+        world[{"pull": PULLS, "reviews_answer": PULLS + "/reviews", "commit_pulls": "repos/{owner}/{repo}/commits/*/pulls"}[path]] = answer
+    return world
+
+
+def gh_set(world):
+    Path(os.environ["FAKE_GH"]).write_text(json.dumps(world))
+
+
+def gh_install(tmp):
+    bin_dir = tmp / "gh-bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / "gh"
+    fake.write_text(f"#!{sys.executable} -I\n{FAKE_GH}")
+    fake.chmod(0o755)
+    os.environ["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    os.environ["FAKE_GH"] = str(tmp / "fake-gh.json")
+    os.environ["FBX_APPROVAL_PR"] = "7"
+    gh_set(gh_world())
+
+
+def switch_approved(r):
+    switch_on(r)
+    approve(r, "format-switch", switch_digest())
+
+
+def not_reviewed(repo, base, tmp, label, world, mutate=switch_approved, deploy=False, words=()):
+    gh_set(world)
+    saved = os.environ.pop("FBX_APPROVAL_PR") if deploy else None
+    try:
+        return plan(repo, base, tmp, label, mutate, ["format-switch", "approval-not-reviewed"], exact=True, words=words)
+    finally:
+        gh_set(gh_world())
+        if saved:
+            os.environ["FBX_APPROVAL_PR"] = saved
+
+
+def review_cases(repo, base, tmp):
+    note = f"NOTE approved-stop format-switch: the owner approved this change (approved {days_ago(0)})"
+    cases = (
+        ("approved_by_someone_who_is_not_a_code_owner", gh_world(reviews=[review("builder-bot-2")]), ("no approving review counts", "not a code owner")),
+        ("approved_by_the_author_of_the_pull_request", gh_world(reviews=[review(OWNER)], author=OWNER), ("author",)),
+        ("approved_on_an_older_commit", gh_world(reviews=[review(commit="0" * 40)]), ("older commit than the head commit",)),
+        ("a_dismissed_review", gh_world(reviews=[review(state="DISMISSED")]), ("no approving review",)),
+        ("an_approval_followed_by_a_change_request", gh_world(reviews=[review(), review(state="CHANGES_REQUESTED")]), ("no approving review",)),
+        ("only_a_comment", gh_world(reviews=[review(state="COMMENTED")]), ("no approving review",)),
+        ("no_review_at_all", gh_world(reviews=[]), ("no approving review",)),
+        ("a_pull_request_head_that_is_not_the_range_head", gh_world(head="1" * 40), ("is not the range head",)),
+        ("an_api_error_on_the_pull_request", gh_world(pull={"error": "gh: HTTP 502"}), ("502",)),
+        ("an_api_error_on_the_reviews", gh_world(reviews_answer={"error": "gh: HTTP 500"}), ("500",)),
+        ("an_answer_that_is_not_json", gh_world(pull={"raw": "<html>"}), ("answer is not JSON",)),
+        ("an_answer_of_the_wrong_shape", gh_world(pull={"body": {"user": 1}}), ("unexpected shape",)),
+    )
+    for name, world, words in cases:
+        check(f"an_approval_reviewed_as_{name}_blocks_as_approval_not_reviewed",
+              not_reviewed(repo, base, tmp, f"rv-{name[:24]}", world, words=words))
+    check("an_approval_the_owner_reviewed_on_the_head_commit_passes_as_a_note",
+          approved_note(repo, base, tmp, "rv-ok", switch_approved, note))
+    check("an_approval_without_the_gh_cli_blocks_as_approval_not_reviewed",
+          missing_gh(repo, base, tmp))
+    check("a_code_owner_added_by_the_same_pull_request_does_not_count",
+          not_reviewed(repo, base, tmp, "rv-own-owner", gh_world(reviews=[review("builder-bot-2")]),
+                       mutate=lambda r: (switch_approved(r), append(r, ".github/CODEOWNERS", "/deploy/aws/rollout/approved-stops.json @builder-bot-2\n")),
+                       words=("not a code owner",)))
+    no_owners = prepare(repo, base, "rv-no-owners", lambda r: (r / ".github" / "CODEOWNERS").unlink())
+    check("a_base_without_a_code_owner_for_the_approval_file_blocks_every_approval",
+          plan(repo, no_owners, tmp, "rv-no-owners-range", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("code owner",)))
+    check("a_merged_pull_request_found_from_the_commit_that_added_the_entry_passes_at_deploy_time",
+          deploy_mode(approved_note, repo, base, tmp, "rv-deploy-ok", switch_approved, note, world=gh_world(merged=MERGED_AT)))
+    for name, world, words in (
+        ("a_commit_with_no_pull_request", gh_world(listed=[], merged=MERGED_AT), ("no merged pull request",)),
+        ("an_api_error_while_finding_the_pull_request", gh_world(commit_pulls={"error": "gh: HTTP 403"}), ("403",)),
+        ("a_pull_request_that_was_never_merged", gh_world(listed=[{"number": 7, "merged_at": None, "base": {"ref": "main"}, "user": {"login": "builder-bot"}, "head": {"sha": "@HEAD"}}]),
+         ("no merged pull request",)),
+        ("a_merged_pull_request_with_no_owner_review", gh_world(reviews=[], merged=MERGED_AT), ("no approving review",)),
+    ):
+        check(f"at_deploy_time_{name}_blocks_as_approval_not_reviewed",
+              not_reviewed(repo, base, tmp, f"rv-dep-{name[:18]}", world, deploy=True, words=words))
+    gh_set(gh_world())
+
+
+def deploy_mode(fn, repo, base, tmp, label, mutate, line, world):
+    gh_set(world)
+    saved = os.environ.pop("FBX_APPROVAL_PR")
+    try:
+        return fn(repo, base, tmp, label, mutate, line)
+    finally:
+        os.environ["FBX_APPROVAL_PR"] = saved
+        gh_set(gh_world())
+
+
+def missing_gh(repo, base, tmp):
+    saved = os.environ["PATH"]
+    (tmp / "empty-bin").mkdir(exist_ok=True)
+    os.environ["PATH"] = str(tmp / "empty-bin")
+    if not (tmp / "empty-bin" / "git").exists():
+        (tmp / "empty-bin" / "git").symlink_to(shutil.which("git", path=saved))
+    try:
+        return plan(repo, base, tmp, "rv-no-gh", switch_approved, ["format-switch", "approval-not-reviewed"], exact=True, words=("could not run gh",))
+    finally:
+        os.environ["PATH"] = saved
+
+
 def approval_cases(repo, base, tmp):
+    gh_install(tmp)
     note = f"NOTE approved-stop %s: the owner approved this change (approved {days_ago(0)})"
     check("an_exact_approval_lets_the_format_switch_stop_through_as_a_note",
           approved_note(repo, base, tmp, "ap-exact", lambda r: (switch_on(r), approve(r, "format-switch", switch_digest())), note % "format-switch"))
@@ -577,6 +725,7 @@ def approval_cases(repo, base, tmp):
                         lambda r: (append(r, "deploy/aws/rollout/host/disk.sh", GRANT + "\n"), approve(r, "writer-path", digest("writer-path", [grant_part]))),
                         note % "writer-path"))
     evidence_cases(repo, base, tmp)
+    review_cases(repo, base, tmp)
 
 
 def committed_approvals_problems():

@@ -125,10 +125,63 @@ PY
 g add -A
 g commit -q -m approved
 approved="$(g rev-parse HEAD)"
+mkdir -p "$work/bin"
+cat > "$work/bin/gh" <<'PY'
+#!/usr/bin/env python3
+import fnmatch, json, os, subprocess, sys
+args = sys.argv[1:]
+def die(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+if len(args) < 2 or args[0] != "api" or not args[1].startswith("repos/{owner}/{repo}/"):
+    die("gh: this stand-in takes api repos/{owner}/{repo}/... only")
+rest = args[2:]
+if rest not in ([], ["--paginate", "--jq", ".[] | tojson"]):
+    die("gh: unknown flag " + " ".join(rest))
+answers = json.load(open(os.environ["FAKE_GH"]))
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+for pattern, answer in answers.items():
+    if fnmatch.fnmatch(args[1], pattern):
+        break
+else:
+    die("gh: Not Found (HTTP 404)")
+body = json.loads(json.dumps(answer["body"]).replace("@HEAD", head))
+if rest:
+    for item in body:
+        print(json.dumps(item))
+else:
+    print(json.dumps(body))
+PY
+chmod +x "$work/bin/gh"
+fake_gh() {
+  python3 -I - "$work/fake-gh.json" "$1" <<'PY'
+import json
+import sys
+
+reviews = [{"user": {"login": "rahulgurjar"}, "state": "APPROVED", "commit_id": "@HEAD", "submitted_at": "2027-01-01T00:00:00Z"}] if sys.argv[2] == "owner" else []
+pull = {"user": {"login": "builder-bot"}, "head": {"sha": "@HEAD"}, "merged_at": None, "base": {"ref": "main"}}
+world = {"repos/{owner}/{repo}/pulls/7": {"body": pull}, "repos/{owner}/{repo}/pulls/7/reviews": {"body": reviews}}
+open(sys.argv[1], "w").write(json.dumps(world))
+PY
+}
+fake_gh none
+summary="$work/summary-unreviewed"
+: > "$summary"
+set +e
+out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
+status=$?
+set -e
+cases=$((cases + 1))
+if [ "$status" = 0 ] || ! printf '%s' "$out" | grep -q '^PLAN format-switch,approval-not-reviewed' || [ -s "$summary" ]; then
+  echo "FAIL: an approved format switch with no owner review should exit non-zero with PLAN format-switch,approval-not-reviewed: exit $status out=$out summary=$(cat "$summary")" >&2
+  fails=$((fails + 1))
+fi
+
+fake_gh owner
 summary="$work/summary-approved"
 : > "$summary"
 set +e
-out="$(GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
+out="$(PATH="$work/bin:$PATH" FAKE_GH="$work/fake-gh.json" FBX_APPROVAL_PR=7 GITHUB_STEP_SUMMARY="$summary" "$repo/check/ci_deploy_class.sh" "$base" "$approved" 2>&1)"
 status=$?
 set -e
 cases=$((cases + 1))
