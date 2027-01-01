@@ -830,6 +830,11 @@ def league_write_up_layout(run):
         if not page.evaluate("""() => document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector("table").scrollWidth <= document.querySelector("table").clientWidth"""):
             fail(f"the league write-up scrolls sideways at {width} px")
+        page.unroute("**/v1/league/weeks")
+        page.get_by_role("link", name="2020-01-06").click()
+        expect(page.get_by_text("No agent was registered in the league this week.", exact=True)).to_be_visible()
+        expect(page.get_by_text("The exchange cleared 2 batches for 40 USDT.", exact=True)).to_be_visible()
+        expect(page.get_by_role("table")).to_have_count(0)
         context.close()
     passed("the finished league write-up fits 390 and 1280 px without shifting when its data arrives")
 

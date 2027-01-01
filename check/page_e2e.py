@@ -770,8 +770,10 @@ def seed_finished_league_weeks(project, env):
                 },
             }],
         }
+        if day == "2020-01-06":
+            report.update(agents_registered=False, house_only=False, house=[])
         rows.append(f"('{week}', {seq}, decode('{digest}', 'hex'), '{json.dumps(report)}')")
-    sql = "INSERT INTO league_week (starts_at, watermark, journal_hash, report) VALUES " + ", ".join(rows)
+    sql = "INSERT INTO league_week_archive (starts_at, watermark, journal_hash, report) VALUES " + ", ".join(rows)
     compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-v", "ON_ERROR_STOP=1",
             "-U", "postgres", "-d", "identity", "-c", sql)
 
