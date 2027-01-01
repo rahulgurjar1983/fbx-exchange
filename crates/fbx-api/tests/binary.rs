@@ -6674,8 +6674,8 @@ async fn the_binary_steps_a_format_1_journal_to_format_2_from_a_signed_file_in_i
         ),
         "{launched}"
     );
-    x.respawn();
-    x.serving_after_a_killed_writer().await;
+    x.start_again(SYNCED).await;
+    x.serving_after_standby().await;
     let records = x.records().await;
     let report = x.killed().await;
     assert!(
