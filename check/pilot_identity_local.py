@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import re
 import secrets
@@ -389,6 +390,41 @@ def password_reset(stack, keys):
     check("L.3", "lost_password_reset_keeps_the_same_account_and_balance", problems)
 
 
+def house_resume(stack):
+    name = "house-partial"
+    result = "house_resume_verifies_an_unverified_operator_and_opens_the_account"
+    address = f"operator-{name}-1@" + "pilot.fbatchex.com"
+    previous = secrets.token_urlsafe(24)
+    k.invite(stack.invites, address)
+    status, answer = join(k.Client(stack.auth), address, previous)
+    if status != 200:
+        check("L.6", result, [f"registration answered {status}"])
+        return
+    identity = answer["identity"]
+    if not any(a["value"] == address and a["verified"] is False for a in identity["verifiable_addresses"]):
+        check("L.6", result, ["registration did not leave the operator address unverified"])
+        return
+    if stack.account_of(identity["id"]) is not None:
+        check("L.6", result, ["the identity already has an exchange account"])
+        return
+    env = {**os.environ, "FBX_PROJECT": stack.project, "FBX_INVITES_DIR": str(stack.invites.parent),
+           "FBX_API_URL": stack.base, "FBX_DEPLOY_DIR": str(AWS)}
+    r = subprocess.run(["bash", "-s", "--", "house-create", name, "yes"], input=(AWS / "pilot-ops.sh").read_text(),
+                       env=env, capture_output=True, text=True, timeout=300, check=False)
+    problems = []
+    if r.returncode != 0:
+        detail = "Kratos did not verify the operator address" if "Kratos did not verify the operator address" in r.stderr else f"house-create exited {r.returncode}"
+        problems.append(detail)
+    else:
+        saved = json.loads(r.stdout)
+        if (saved["email"] != address or not saved["password"] or saved["password"] == previous or not saved["totp"]
+                or saved["account"] != stack.account_of(identity["id"])):
+            problems.append("house-create did not reset the password, enrol TOTP and open an account on the original identity")
+        if any(value in r.stderr for value in (address, previous, saved["password"], saved["totp"])):
+            problems.append("house-create reported credentials on stderr")
+    check("L.6", result, problems)
+
+
 def smoke_cleanup(stack):
     problems = []
     run, other = f"{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}", f"20261123t000000z-{secrets.token_hex(4)}"
@@ -465,6 +501,7 @@ def main():
                 for test in (abandon, totp_reset_unfunded, totp_reset_funded, password_reset):
                     test(stack, keys)
                 smoke_cleanup(stack)
+                house_resume(stack)
             finally:
                 down = stack.compose("down", "-v", "--remove-orphans", "--timeout", "5")
             problems = []
@@ -482,7 +519,7 @@ def main():
         hold.close()
     failed = [n for n, _, p in results if p]
     ran = sorted(n for n, _, _ in results)
-    sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5"] else 0)
+    sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5", "L.6"] else 0)
 
 
 if __name__ == "__main__":
