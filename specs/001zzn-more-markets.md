@@ -24,18 +24,16 @@ design.
 
 New books allow 20 open orders per account. A tick times a lot is one micro-unit of
 the quote in every row, so `cost` (ticks times lots) needs no new rounding. Scales:
-BTC 8, ETH 18, BNB 18, SOL 9, XRP 6, USDC 6, USDT 6. Step 2 lists its three books in one release: a USDC book with no way in
-from USDT would strand balances.
+BTC 8, ETH 18, BNB 18, SOL 9, XRP 6, USDC 6, USDT 6. Step 2 lists its three books together, so USDC always has a way in from USDT.
 
 **USDC/USDT exists: yes.** It is the only way to move between the pricing currencies
 without BTC or ETH risk, and the only stable-to-stable book. USDC is its base, as on
-Binance. A one-basis-point tick, a 0.5 to 1.5 range and a 1% collar suit a price near 1.
+Binance. Its tick, range and collar suit a price near 1.
 
 **Rule for later USDC books.** Every base asset is listed against USDT first. It gets a
 USDC book when its USDT book showed both a best bid and a best ask in at least 90% of
 batches over 14 consecutive UTC days, and the capacity gate (section 9) passes with that
-book added. Fourteen days cover two weekly league cycles; an unquoted USDC book
-would be empty. BTC and ETH get theirs at step 2, as the owner named them.
+book added. Fourteen days cover two weekly league cycles. BTC and ETH get theirs at step 2, as the owner named them.
 
 ## 2. The ledger with two pricing currencies
 
@@ -73,7 +71,7 @@ journaled.
 | BNB, XRP, SOL against USDT | Binance | OKX |
 
 Coinbase's USD books are not used for USDC: Coinbase counts USDC at par, so in a depeg
-to 0.80 its mid would sit 25% from a fair BTC/USDC price. Midpoints round down to the
+to 0.80 its mid would sit 20% below a fair BTC/USDC price, outside the collar. Midpoints round down to the
 tick. Checks and ages are the existing ones (`rtk proxy grep -nE
 'LAST_CLEAR_AGE|QUOTE_AGE|QUOTE_AHEAD' crates/fbx-budget/src/lib.rs`). Each source is
 probed from the rehearsal network before enabling.
@@ -97,11 +95,12 @@ Leaderboard, agent league and house-bot loss limit value everything in micro-USD
   no trader can move his own conversion price.
 - A base asset counts at its USDT book's latest journaled mark, as BTC does; by section
   1's rule none is quoted only in USDC. No mark means unpriced.
-- USDC-book volume and fees count at their USDC amount times that batch's USDC mark.
+- USDC-book volume and fees count at that batch's USDC mark.
 - An account holding an unpriced asset is unranked until it is priced. This is new:
   today's fold has no such exclusion (slice E).
-- Gaming: a stablecoin swap gains nothing, because both sides use the same outside mark;
-  the taker pays its fee. Par would pay anyone buying USDC below 1.
+- Gaming: both stablecoins use one outside mark, so moving coins between them creates no
+  value; only buying below or selling above that mark gains, as with any asset. Par
+  would pay anyone buying USDC below 1.
 
 ## 7. Records and snapshot
 
@@ -156,14 +155,14 @@ set ships. A ninth book reruns the gate.
 
 ## 10. Real money later (out of scope)
 
-Real USDC needs a custody rail (network, addresses, deposit finality, withdrawal
-signing, reconciliation, limits), a licensed price source, a depeg policy and the
-owner's go. Nothing here creates a rail.
+Real USDC needs a custody rail (network, deposit finality, withdrawal signing,
+reconciliation, limits), a licensed price source and the owner's go. Nothing here creates
+a rail.
 
 ## 11. Build slices
 
-Each slice is releasable alone and has no live effect until the format-3 generation
-exists and a per-exchange setting lists a book.
+Each slice releases alone, with no live effect until a format-3 generation exists and a
+setting lists a book.
 
 **Built (pull requests 700, 735, 736):** per-asset reserve, spend and exchange in
 `Ledger`; the ETH `SpotBook`; `book_listed` with `base` and `quote`; typed `BookId`;
@@ -182,17 +181,17 @@ encoding 6's `books`; the ETH faucet grant.
   balances in the book entry).
 - `check/journal_lines.py`: the listing oracle knows ETH-USDT only.
 - `crates/fbx-api/src/leaderboard.rs`: `asset_slot` knows USDT and BTC; one reference.
-- `crates/fbx-api/src/feed.rs`: one Coinbase product.
+- `crates/fbx-api/src/feed.rs`: one product.
 - fbx-ccxt `fbx_ccxt/maker/config.py` and `inventory.py`: one market,
   `max_notional_usdt`, `loss_limit_usdt` and `FEE_MICROS` in USDT.
 
 | Slice | What | Acceptance test (red before the slice) |
 | --- | --- | --- |
 | A | Quote-generic ledger: per-asset balances and fees; buys reserve in the book's quote; one open-order cap | A BTC-USDC buy with USDT only is refused `funds`; a USDC fill credits the USDC fee account only; format-2 hashes unchanged |
-| B | Generic ids and listings, Q1 to Q3 | Section 7 vectors pass in Rust and `check/journal_lines.py` |
+| B | Generic ids and listings, Q1 to Q3 | Q1 to Q3 vectors pass in Rust and `check/journal_lines.py` |
 | C | Encoding 6, Q6 | `check/snapshot_encoding_6.json` round-trips; ETH shared by two books restores once |
-| D | ETH/USDT writer, replay, API, page | Place, seal, fill, cancel, restart; no ETH records while idle; `market=all` |
-| E | Step 2: USDC faucet, three books, feeds, Q4, Q5, Q7, valuation | USDT to USDC to BTC and back, no implicit conversion; a missing USDC/USDT reference halts only that book; a swap at the mark leaves rank unchanged |
+| D | ETH/USDT writer, replay, API, page; scores value ETH at its USDT mark | Place, seal, fill, cancel, restart; no ETH records while idle; `market=all`; ETH held counts in rank |
+| E | Step 2: USDC faucet, three books, feeds, Q4, Q5, Q7, valuation | USDT to USDC to BTC and back, no implicit conversion; a missing USDC/USDT reference halts only that book; a swap at the mark changes value by the fee only |
 | F | House bot: per-book configs, one USDT loss ceiling, USDC at the mark | A paper run cancels every USDC quote when the USDC mark is missing |
 | G | BNB, XRP, SOL, one release each | Balance, feed fallback, replay and capacity gates |
 | H | Later USDC books by the section 1 rule | The capacity gate with the added book |
