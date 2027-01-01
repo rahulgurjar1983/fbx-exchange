@@ -221,6 +221,13 @@ def the_state_compare():
     need(any("leaderboard" in p for p in jr.compare_states(base, board)), "a changed leaderboard total is a difference")
     need(jr.steady({"as_of": "2027-01-01T00:00:00Z", "bids": [{"batch": 4}], "watermark": 1}) == {"bids": [{"batch": 4}]},
          "the time a view was read and its watermark are not part of the state")
+    board_a = {"ranked": [], "unranked": [{"name": "trader-1", "fills": 0, "fees": "0.000000", "pnl": "1.500000", "not_counted": "0.000000", "days": 0},
+                                      {"name": "guest", "fills": 2, "fees": "0.008000", "pnl": "-1.000000", "not_counted": "0.000000", "days": 1}], "operator": []}
+    board_b = {**board_a, "unranked": [dict(board_a["unranked"][1]), {**board_a["unranked"][0], "name": "trader-9"}]}
+    need(jr.board_totals(board_a) == jr.board_totals(board_b), "the leaderboard's totals do not depend on the order of tied rows or their salted names")
+    board_c = {**board_a, "unranked": [board_a["unranked"][0], {**board_a["unranked"][1], "fills": 3}]}
+    need(jr.board_totals(board_a) != jr.board_totals(board_c), "a changed fill count changes the leaderboard's totals")
+    need(jr.board_totals({"code": "not_found"}) == {"code": "not_found"}, "an answer that is not a board is compared as it is")
     expired = json.loads(json.dumps(base))
     expired["accounts"]["a"]["orders"] = expired["accounts"]["a"]["orders"][1:]
     need(jr.compare_states(base, expired, expired={1}) == [], "an order a recorded expiry removed is not a difference")
