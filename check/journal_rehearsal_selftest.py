@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import format2_step
+import journal_dump as jd
 import journal_rehearsal as jr
 
 FAILS = []
@@ -159,6 +160,92 @@ def the_backup_chain():
     need('copy="$d/journal-rows-from-$from.copy"' in backup and "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $from ORDER BY seq)" in backup,
          "the host backup writes journal-rows-from-<from>.copy with the columns the restore copies back")
     need("journal-except-journal-rows.dump" in backup and '"$d/$db.dump"' in backup, "the host backup writes the dumps the restore reads")
+
+
+def chained_rows(first, last, break_at=None):
+    out, prev = [], "0" * 64
+    for i in range(1, last + 1):
+        line = json.dumps({"kind": "seal", "note": "q\\r", "prev": prev, "seq": i}, separators=(",", ":"))
+        h = hashlib.sha256(line.encode()).hexdigest()
+        if i >= first:
+            out.append(f"{i}\t\\\\x{'ab' * 16}\t{line.replace(chr(92), chr(92) * 2)}\t\\\\x{'f' * 64 if i == break_at else h}\t3\n")
+        prev = h
+    return "".join(out).encode()
+
+
+def dump_files(tmp, rows, name="pilot", edit=None):
+    copy = tmp / f"{name}.copy.gz"
+    Path(str(copy) + ".part").write_bytes(gzip.compress(rows, mtime=0))
+    for d in jd.DUMPS:
+        Path(f"{tmp}/{name}.{d}.part").write_bytes(b"PGDMP" + d.encode())
+    last = rows.splitlines()[-1].decode().split("\t") if rows else ["0", "", "", ""]
+    facts = {"first_seq": int(rows.split(b"\t", 1)[0]) if rows else 0, "last_seq": int(last[0]), "head_hash": jr.row_hash(last[3]),
+             "rows": rows.count(b"\n"), "isolation": "repeatable read", "read_only": "on", "lock_timeout": "2s", "statement_timeout": "1h",
+             "snapshot_at": "2027-01-01T00:00:00Z", "copy_bytes": len(rows), "copy_sha256": hashlib.sha256(rows).hexdigest()}
+    (tmp / f"{name}.facts.part").write_text(json.dumps(facts))
+    with contextlib.redirect_stdout(io.StringIO()):
+        manifest = jd.finish(copy, 1 << 20)
+    if edit:
+        edit(manifest)
+        (tmp / f"{name}.manifest.json").write_text(json.dumps(manifest))
+    return copy
+
+
+def dump_args(copy, manifest=None):
+    return jr.argparse.Namespace(dump=str(copy), dump_manifest=manifest, backup=None)
+
+
+def the_dump_input():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        (tmp / "in").mkdir()
+        rows = chained_rows(1, 40)
+        copy = dump_files(tmp / "in", rows)
+        (tmp / "w1").mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifests, copies, head, newest = jr.unpack_dump(dump_args(copy), tmp / "w1")
+        need(head == 40 and copies[0]["first_seq"] == 1 and copies[0]["last_seq"] == 40 and (newest / "journal-rows-from-0.copy").read_bytes() == rows,
+             f"a checked dump becomes the host backup's journal-rows-from-0.copy, chained from row 1: {head} {copies}")
+        need(all((newest / d).read_bytes() == b"PGDMP" + d.encode() for d in jd.DUMPS), "the three database dumps sit beside it under the restore's names")
+        need(manifests[0]["rows"] == 40 and manifests[0]["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest(), f"the result records the dump's facts: {manifests}")
+        cases = (
+            ("wrong", chained_rows(1, 40), lambda m: m["copy"].update(sha256="0" * 64), "checksum differs", "a dump whose SHA-256 differs from its manifest"),
+            ("short", chained_rows(1, 40), lambda m: m["copy"].update(bytes=m["copy"]["bytes"] + 1), "checksum differs", "a dump whose size differs from its manifest"),
+            ("inner", chained_rows(1, 40), lambda m: m["copy"].update(copy_sha256="0" * 64), "checksum differs", "a copy whose content differs from its manifest"),
+            ("dumpsum", chained_rows(1, 40), lambda m: m["files"]["kratos.dump"].update(sha256="0" * 64), "checksum differs", "a database dump that differs from its manifest"),
+            ("broken", chained_rows(1, 40, break_at=17), None, "the chain breaks at row 17", "a dump whose chain breaks, with a manifest that matches it"),
+            ("late", chained_rows(5, 40), None, "not row 1", "a dump that does not begin at row 1"),
+            ("count", chained_rows(1, 40), lambda m: m.update(rows=39), "the manifest says", "a dump whose rows differ from its manifest"),
+            ("kind", chained_rows(1, 40), lambda m: m.update(kind="other"), "not a fbx-journal-dump", "a manifest of another kind"),
+        )
+        for name, rows, edit, words, what in cases:
+            (tmp / name).mkdir()
+            copy = dump_files(tmp / name, rows, edit=edit)
+            (tmp / f"w-{name}").mkdir()
+            need(refused(lambda: jr.unpack_dump(dump_args(copy), tmp / f"w-{name}"), words), f"{what} is refused ({words})")
+        (tmp / "gone").mkdir()
+        copy = dump_files(tmp / "gone", chained_rows(1, 5))
+        (tmp / "gone" / "pilot.identity.dump").unlink()
+        (tmp / "w-gone").mkdir()
+        need(refused(lambda: jr.unpack_dump(dump_args(copy), tmp / "w-gone"), "missing"), "a dump whose database dump is missing is refused")
+        elsewhere = tmp / "gone" / "other.manifest.json"
+        elsewhere.write_text((tmp / "in" / "pilot.manifest.json").read_text())
+        (tmp / "w-else").mkdir()
+        need(refused(lambda: jr.unpack_dump(dump_args(tmp / "in" / "pilot.copy.gz", str(elsewhere)), tmp / "w-else"), "missing"),
+             "--dump-manifest names the manifest, and the files it lists are read beside it")
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            rc = jr.main(["run", "--backup", "x", "--dump", "y.copy.gz", "--release", "0" * 40, "--previous", "0" * 40, "--work", "/nonexistent-work"])
+        except SystemExit as e:
+            rc = e.code
+    need(rc == 2 and "not allowed with argument" in err.getvalue(), f"--backup and --dump together are refused: {rc} {err.getvalue()[-200:]!r}")
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        rc = jr.main(["run", "--backup", "x", "--dump-manifest", "m.json", "--release", "0" * 40, "--previous", "0" * 40, "--work", "/nonexistent-work"])
+    need(rc == 2 and "--dump-manifest goes with --dump" in err.getvalue(), f"--dump-manifest without --dump is refused: {rc} {err.getvalue()!r}")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    need("unpack_dump(args, work) if args.dump else unpack(args, work)" in text, "--dump replaces only the unpacking; the restore and the stages are the backup path's")
+    need('"journal-dump", "--out"' in text and "run(nd, built, stages=False, keep_images=True)" in text,
+         "the small CI run makes its dump with pilot-ops.sh journal-dump on the fixture's live Postgres and restores it")
 
 
 def the_segment_objects():
@@ -317,7 +404,7 @@ def the_wiring():
 
 
 def main():
-    for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_segment_objects, the_row_judge, the_state_compare,
+    for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_segment_objects, the_row_judge, the_state_compare,
                  the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_wiring):
         case()
     if FAILS:
