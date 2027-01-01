@@ -12,7 +12,7 @@ VALUE = {"FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT 
          "VALUE_HOST FBX_DATABASE_BACKUP_REGION", "VALUE_HOST FBX_DATABASE_BACKUP_ENDPOINT", "VALUE_EXCH FBX_DATA_DIR",
          "FILE_SHA compose.backup.yaml", "FILE_SHA compose.pilot-backup.yaml", "FILE_SHA fbx-pilot.service"}
 REQUIRED = {
-    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT exchange_config", "FACT started fbx-postgres-1", "FACT started fbx-kratos-1", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration", "FACT compressed_snapshots",
+    "facts": ["FACT exchange_id", "FACT exchange_observed", "FACT exchange_restarts", "FACT exchange_started", "FACT exchange_config", "FACT started fbx-postgres-1", "FACT started fbx-kratos-1", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration", "FACT compressed_snapshots",
               "FACT lease", "FACT journal_rules", "FACT ambiguous_not_paid", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
               "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
               "FACT image FBX_POSTGRES_IMAGE=",

@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release import net_image, release_uses, requirements
 
 CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions": 25, "orders": 26, "signup": 27, "listeners": 28,
-         "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34}
+         "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33, "limits": 34, "writer-stops": 35}
 LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
 EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
 RUNNING = json.loads((Path(__file__).resolve().parent / "running.json").read_text())
@@ -231,11 +231,55 @@ def names(text, key):
 KRATOS_FILES = ("kratos.yml", "compose.identity.yaml", "compose.pilot-identity.yaml")
 
 
+WRITER_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+
+
+def writer_time(text):
+    m = WRITER_TIME.fullmatch(text or "")
+    return (m[1], (m[2] or "").ljust(9, "0")) if m else None
+
+
+def judge_writer_stops(j, directory, before, after):
+    observations = [before]
+    preplay = directory / "before" / "facts-preplay.txt"
+    if preplay.is_file():
+        observations.append(preplay.read_text())
+    observations.append(after)
+    readings = []
+    for facts in observations:
+        seen, container, restarts = writer_time(fact(facts, "exchange_observed")), fact(facts, "exchange_id"), fact(facts, "exchange_restarts")
+        if seen is None or not container or not (restarts or "").isdigit():
+            j.fail("writer-stops", "the exchange container id, the time of the reading or its restart count is unreadable, so writer stops cannot be counted")
+            return
+        readings.append((seen, container, int(restarts), re.findall(r"^FACT writer_stop (\S+)$", facts, re.M)))
+    start, end, original = readings[0][0], readings[-1][0], readings[0][1]
+    restarts, logged = {}, {}
+    for seen, container, count, stamps in readings:
+        restarts.setdefault(container, []).append(count)
+        for stamp in stamps:
+            when = writer_time(stamp)
+            if when is not None and start < when <= end:
+                logged.setdefault(container, {})[when] = stamp
+    found, stamps = 0, []
+    for container in restarts.keys() | logged.keys():
+        counts = restarts.get(container, [0])
+        baseline = counts[0] if container == original else 0
+        log = logged.get(container, {})
+        found += max(max(counts) - baseline, len(log))
+        stamps.extend(log.items())
+    if found:
+        named = [stamp for _, stamp in sorted(stamps)]
+        if found > len(named):
+            named.append(f"unknown ({found - len(named)} without a writer-stop timestamp)")
+        j.fail("writer-stops", f"{found} during the rollout at {', '.join(named)}")
+
+
 def judge(directory, spec, budget):
     j = Judge()
     root = Path(budget).resolve().parents[3]
     rec_b, rec_a = read(directory, "before", "record"), read(directory, "after", "record")
     fac_b, fac_a = read(directory, "before", "facts"), read(directory, "after", "facts")
+    judge_writer_stops(j, directory, fac_b, fac_a)
     set_b, set_a = read(directory, "before", "settings"), read(directory, "after", "settings")
     if fact(fac_a, "exchange_restarts") != "0":
         j.fail("restarts", f"RestartCount {fact(fac_a, 'exchange_restarts')}, want 0")

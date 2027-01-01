@@ -5,8 +5,12 @@ journal_exclude_dump
 log="/var/tmp/fbx-$id/watch.log"
 exch=fbx-exchange-1
 pgq() { docker exec -u postgres fbx-postgres-1 psql -X -At -v ON_ERROR_STOP=1 -d "$1" -c "$2" </dev/null; }
-echo "FACT exchange_restarts $(docker inspect -f '{{.RestartCount}}' "$exch")"
-echo "FACT exchange_started $(docker inspect -f '{{.State.StartedAt}}' "$exch")"
+observed="$(date -u +%FT%T.%NZ)"
+read -r exchange_id restarts started <<<"$(docker inspect -f '{{.Id}} {{.RestartCount}} {{.State.StartedAt}}' "$exch")"
+echo "FACT exchange_id $exchange_id"
+echo "FACT exchange_observed $observed"
+echo "FACT exchange_restarts $restarts"
+echo "FACT exchange_started $started"
 echo "FACT exchange_config $({ docker inspect -f '{{.Config.Image}}' "$exch"; docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$exch" | sort; } | sha256sum | cut -c1-16)"
 for c in fbx-postgres-1 fbx-kratos-1; do echo "FACT started $c $(docker inspect -f '{{.State.StartedAt}}' "$c")"; done
 echo "FACT visitor_counter $(systemctl show -p ActiveState --value fbx-visitor-count 2>/dev/null || echo unread)"
@@ -119,7 +123,10 @@ if [ -n "$pilots" ]; then
 fi
 echo "FACT ambiguous_not_paid $count"
 echo "FACT identity_migrations $(pgq identity 'SELECT string_agg(version::text, chr(44) ORDER BY version) FROM refinery_schema_history')"
-exlog="$(docker logs "$exch" 2>&1)"
+stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z'
+stamped="$(docker logs --timestamps "$exch" 2>&1)"
+exlog="$(sed -E "s/^($stamp )?//" <<<"$stamped")"
+sed -nE "s/^($stamp) fbx-exchange: the writer stopped: .*\$/FACT writer_stop \\1/p" <<<"$stamped"
 inlog="$(docker logs fbx-install-1 2>&1)"
 echo "FACT exchange_listening $(sed -nE 's/^listening (.*)$/\1/p' <<<"$exlog" | paste -sd, -)"
 echo "FACT migrations_applied $(grep -c 'migrations applied' <<<"$inlog" || true)"

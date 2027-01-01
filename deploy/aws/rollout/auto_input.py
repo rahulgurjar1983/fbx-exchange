@@ -676,7 +676,7 @@ def classify(frm, to, page_live=False, registry=False, front=None, approvals=Tru
         must, cannot, _, problems = tasks.derive(ROOT, frm, to, table)
     except tasks.Refused as e:
         stops.append(("unclassifiable-play", str(e)))
-        return None, stops, False
+        return None, stops, ""
     for problem in problems:
         name = re.search(r"has the task '(.*?)', which", problem)
         stops.append((f"unclassed-task:{slug(name.group(1)) if name else 'unknown'}", problem))
@@ -696,7 +696,7 @@ def classify(frm, to, page_live=False, registry=False, front=None, approvals=Tru
         deployed_before, deployed_after = dests(frm, before), dests(to, after)
     except Unclassifiable as e:
         stops.append(("unclassifiable-files", str(e)))
-        return None, stops, False
+        return None, stops, ""
     try:
         host_commands(frm, to, before, after, deployed_before, deployed_after, stops)
     except (Unclassifiable, tasks.Refused) as e:
@@ -710,7 +710,7 @@ def classify(frm, to, page_live=False, registry=False, front=None, approvals=Tru
         stops.add("approval-rules", "the rules that decide who may approve a planned change, or the code that checks them, changed", part)
     approved_notes = settle(frm, to, stops) if approvals else []
     if any(not reviewed(name) for name, _ in stops):
-        return None, stops, False
+        return None, stops, ""
     images = (registry_images_changed(frm, to, front or frm) if registry else
               any(image_inputs_changed(service, frm, to) for service in SERVICE_INPUTS))
     host_settings_changed = images or settings_before.get("sign_up") != settings_after.get("sign_up") \
@@ -742,7 +742,18 @@ def classify(frm, to, page_live=False, registry=False, front=None, approvals=Tru
     if r.returncode != 0:
         fail(f"git diff {frm} {to} failed: {r.stderr.strip()}")
     rows = [line.split("\t", 1) for line in r.stdout.splitlines()]
-    return (spec, table, notes), stops, bool(rows) and all(page_only(path) and (status in ("A", "M") or inert(path)) for status, path in rows)
+    page = bool(rows) and all(page_only(path) and (status in ("A", "M") or inert(path)) for status, path in rows)
+    unpaged = roots - {PAGE_TASK}
+    unpaged_handlers = {h for n in unpaged for t in after.get(n, []) for h in notified(t)}
+    quiet = not (stops or notes) and not [n for n in after if n in unpaged or n in unpaged_handlers] and not spec["expected_new_settings"] \
+        and not spec["expected_changed_files"] and not any(spec["expected_migrations"].values())
+    tooling = quiet and bool(rows) and all(tooling_path(path) for _, path in rows) \
+        and not any(image_inputs_changed(service, frm, to) for service in SERVICE_INPUTS)
+    return (spec, table, notes), stops, "tooling" if tooling else "page" if page else ""
+
+
+def tooling_path(path):
+    return inert(path) and (not path.startswith(".github/") or path.startswith(".github/workflows/"))
 
 
 def unique(stops):
@@ -832,7 +843,7 @@ def main():
         plan(blocking)
     spec, table, notes = computed
     write(spec, table, to, args[2])
-    print(f"AUTO {'page' if page and not (stops or notes) else 'stack'}")
+    print(f"AUTO {page if page in ('page', 'tooling') and not (stops or notes) else 'stack'}")
     for name, detail in stops + notes:
         print(f"NOTE {name}: {' '.join(detail.split())}")
 

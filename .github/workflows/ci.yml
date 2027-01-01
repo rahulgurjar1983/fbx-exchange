@@ -295,6 +295,7 @@ jobs:
         run: |
           node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
           python3 -I check/pilot_ops_report_selftest.py
+          python3 -I check/pilot_ops_plan_line_selftest.py
           python3 -I check/pilot_journal_dump_selftest.py
           python3 -I check/pilot_house_account_selftest.py
           python3 -I check/page_error_report_selftest.py
@@ -528,6 +529,10 @@ jobs:
       - *test-env
       - name: journal evidence uses bounded index plans and excludes operator dumps
         run: python3 -I check/rollout_journal_selftest.py
+      - name: heavy host steps run at idle priority behind a pressure guard, one at a time
+        run: python3 -I check/rollout_heavy_selftest.py
+      - name: a writer stop during a rollout is a named finding and a planned replacement is not
+        run: python3 -I check/rollout_writer_stops_selftest.py
       - name: the rollout command and the Terraform apply on fake tools (plan 1zv)
         run: check/pilot_deploy.sh rollout
 

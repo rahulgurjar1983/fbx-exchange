@@ -1495,6 +1495,22 @@ here_on_host() {
   esac
 }
 
+deploy_plan_line() {
+  local out
+  command -v gh >/dev/null 2>&1 || { echo "deploy-plan    not read: gh is not installed here (skipped)"; return 0; }
+  out="$(timeout 30 gh issue list --repo rahulgurjar1983/fbx-exchange --label deploy-plan --state open --json number --limit 100 2>/dev/null)" \
+    || { echo "deploy-plan    not read: gh could not list issues from here (skipped)"; return 0; }
+  python3 -I -c '
+import json, sys
+try:
+    numbers = sorted(int(i["number"]) for i in json.loads(sys.argv[1]))
+except (ValueError, KeyError, TypeError):
+    print("deploy-plan    not read: gh did not answer with a list of issues (skipped)")
+else:
+    print("deploy-plan    " + (f"{len(numbers)} open: " + " ".join(f"#{n}" for n in numbers) if numbers else "none open"))
+' "$out"
+}
+
 if [ -n "$ops_source" ]; then
   if [ "${1-}" = house-account ]; then shift; house_account "$@"; exit; fi
   if [ "${1-}" = journal-dump ]; then shift; journal_dump "$@"; exit; fi
@@ -1506,6 +1522,12 @@ if [ -n "$ops_source" ]; then
     exit
   fi
   known_command "$@" || { echo "$usage" >&2; exit 2; }
+  if [ "$*" = health ]; then
+    rc=0
+    to_host health || rc=$?
+    deploy_plan_line
+    exit "$rc"
+  fi
   to_host "$@"
 else
   case "${1-}" in

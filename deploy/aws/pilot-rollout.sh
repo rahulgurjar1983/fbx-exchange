@@ -713,12 +713,12 @@ budget_integer() {
   printf '%s\n' "$value"
 }
 invoke_host_script() {
-  local name="$1" library="" statement lock rows tail copy wait
-  local -a options=()
+  local name="$1" statement lock rows tail copy wait io_max io_wait io_poll
+  local -a options=() libraries=()
   shift
   case "$name" in
     backup | chain | facts | full_replay | pgstate | record | snapshots)
-      library="$here/rollout/journal.sh"
+      libraries+=("$here/rollout/journal.sh")
       if ! statement="$(budget_millis HOST_ROLLOUT_JOURNAL_STATEMENT)" || ! lock="$(budget_millis HOST_ROLLOUT_JOURNAL_LOCK)" \
         || ! rows="$(budget_integer HOST_ROLLOUT_JOURNAL_ROWS)" || ! tail="$(budget_integer HOST_ROLLOUT_JOURNAL_TAIL_ROWS)" \
         || ! copy="$(budget_integer HOST_ROLLOUT_JOURNAL_COPY_ROWS)" || ! wait="$(budget_seconds HOST_ROLLOUT_DUMP_WAIT)"; then
@@ -734,8 +734,20 @@ invoke_host_script() {
       options=(env "FBX_ROLLOUT_DUMP_WAIT=$wait")
       ;;
   esac
-  if [ -n "$library" ]; then
-    cat "$library" "$here/rollout/host/$name.sh" | on_host sudo -n "${options[@]}" bash -s -- "$@"
+  case "$name" in
+    backup | full_replay | prepull | prune | archive)
+      libraries+=("$here/rollout/heavy.sh")
+      if ! io_max="$(budget_integer HOST_ROLLOUT_IO_AVG10_MAX)" || ! io_wait="$(budget_millis HOST_ROLLOUT_IO_WAIT)" \
+        || ! io_poll="$(budget_millis HOST_ROLLOUT_IO_POLL)"; then
+        echo "FAIL: fbx-budget does not define every rollout IO pressure bound" >&2
+        return 1
+      fi
+      if [ "${#options[@]}" = 0 ]; then options=(env); fi
+      options+=("FBX_ROLLOUT_IO_AVG10_MAX=$io_max" "FBX_ROLLOUT_IO_WAIT_MS=$io_wait" "FBX_ROLLOUT_IO_POLL_MS=$io_poll")
+      ;;
+  esac
+  if [ "${#libraries[@]}" -gt 0 ]; then
+    cat "${libraries[@]}" "$here/rollout/host/$name.sh" | on_host sudo -n "${options[@]}" bash -s -- "$@"
   else
     on_host sudo -n ${options[@]+"${options[@]}"} bash -s -- "$@" < "$here/rollout/host/$name.sh"
   fi
@@ -1051,6 +1063,7 @@ c2() {
   [[ "$head" =~ ^[0-9]+$ && "$snap" =~ ^[0-9]+$ ]] || refuse "the host gave no journal head and newest snapshot"
   behind=$((head - last))
   [ "$behind" -le "$backup_rows_behind_max" ] || stale "the journal head $head is $behind rows past the backup's last row $last, over backup_rows_behind_max ($backup_rows_behind_max)"
+  host_script facts "$id" > "$rolldir/before/facts-preplay.txt"
   pass "the before-record is $age s old, the journal head is $behind rows past the backup, and the start replays $((head - snap)) rows after the newest snapshot"
 }
 u4() {

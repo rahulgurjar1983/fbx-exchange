@@ -16,7 +16,7 @@ d="$backups/fbx-$id"
 bad=0
 pg() { docker exec -i -u postgres fbx-postgres-1 "$@"; }
 sql() { pg psql -X -At -v ON_ERROR_STOP=1 -d journal -c "$1" </dev/null; }
-bounded() { pg timeout -k "$dump_kill_after_s" "$dump_max_s" nice -n 19 ionice -c 3 "$@"; }
+bounded() { heavy backup stop docker exec -i -u postgres fbx-postgres-1 timeout -k "$dump_kill_after_s" "$dump_max_s" nice -n 19 ionice -c 3 "$@"; }
 lease() { sql "SELECT epoch || '|' || holder FROM lease"; }
 restarts() { docker inspect -f '{{.RestartCount}}' fbx-exchange-1; }
 stop() { echo "BACKUP_PRECHECK FAIL $*"; exit 1; }
@@ -51,6 +51,7 @@ if [ "$mode" = check ]; then
   echo DONE
   exit 0
 fi
+heavy_start backup stop
 mkdir -p "$d"
 chmod 700 "$d"
 copy="$d/journal-rows-from-$from.copy"
@@ -72,6 +73,7 @@ if [ "$from" = 0 ]; then
   [[ "$journal_first" =~ ^[1-9][0-9]*$ && "$journal_first" -le "$head" ]] || stop "the journal gives no first row"
   copy_from=$((journal_first - 1))
 fi
+heavy_between backup stop
 journal_copy "$copy_from" "$head" timeout -k "$dump_kill_after_s" "$dump_max_s" > "$copy.part" \
   || { no journal_rows_first "journal rows $((copy_from + 1)) through $head did not arrive whole"; exit 1; }
 first_seq="$(head -n 1 "$copy.part" | cut -f1)"

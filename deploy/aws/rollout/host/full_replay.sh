@@ -73,11 +73,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 admin "CREATE DATABASE $scratch"
 admin "REVOKE ALL ON DATABASE $scratch FROM PUBLIC"
+heavy_start full-replay stop
 copy_started="$(date +%s)"
 docker exec -u postgres -e "PGOPTIONS=$read_only" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 \
   pg_dump -Fc -Z 1 --exclude-table-data=journal --lock-wait-timeout="${FBX_ROLLOUT_JOURNAL_LOCK_MS}ms" -d journal </dev/null \
   | docker exec -i -u postgres -e "PGOPTIONS=$restore_options" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_restore --no-owner --no-privileges --single-transaction -d "$scratch" \
   || fail "the copy of the journal into $scratch failed"
+heavy_between full-replay stop
 first="$(journal_read first)"
 last="$before"
 [[ "$first" =~ ^[1-9][0-9]*$ && "$first" -le "$last" ]] || fail "the journal gives no first row ($first)"
@@ -100,7 +102,8 @@ if as_role journal "SELECT 1" >/dev/null 2>&1; then fail "the role $role opened 
 [ "$(as_role "$scratch" "SELECT current_user || ' ' || current_database()")" = "$role $scratch" ] || fail "the role $role cannot open $scratch over 127.0.0.1"
 rc=0
 replay_started="$(date +%s)"
-said="$(FBX_JOURNAL_URL="postgres://$role:$password@127.0.0.1:5432/$scratch" timeout -k "$kill_after_s" "$replay_max_s" docker run --pull never --name "$container" \
+heavy_between full-replay stop
+said="$(FBX_JOURNAL_URL="postgres://$role:$password@127.0.0.1:5432/$scratch" timeout -k "$kill_after_s" "$replay_max_s" nice -n 19 ionice -c 3 docker run --pull never --name "$container" \
   --network "container:$pgc" --memory "$replay_memory" --memory-swap "$replay_memory" --cpus "$replay_cpus" --pids-limit "$replay_pids" --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true -e FBX_JOURNAL_URL "$image" restore replay 2>&1)" || rc=$?
 replay_seconds=$(( $(date +%s) - replay_started ))
