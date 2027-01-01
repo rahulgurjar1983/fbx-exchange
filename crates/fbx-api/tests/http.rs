@@ -25591,3 +25591,604 @@ async fn guest_board_lists_the_guest_and_groups_trades_with_a_linked_tester() {
     assert_eq!(status, 200, "{row}");
     assert_eq!(row["fills"], 2, "{row}");
 }
+
+async fn browser_guest_cookie(s: &Server) -> (String, Vec<(&'static str, String)>) {
+    let origin = ("origin", ORIGIN.to_owned());
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(
+            s.addr,
+            "POST",
+            "/v1/guest/browser",
+            std::slice::from_ref(&origin),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let cookie = headers["set-cookie"]
+        .to_str()
+        .expect("guest cookie")
+        .split(';')
+        .next()
+        .expect("cookie")
+        .to_owned();
+    let (status, session, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{session}");
+    let auth = vec![
+        origin,
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("guest CSRF").to_owned(),
+        ),
+    ];
+    (cookie, auth)
+}
+
+async fn browser_guest_key(s: &Server, cookie: &str, auth: &[(&str, String)]) -> (Key, String) {
+    let (status, issued, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/keys",
+            auth,
+            &json!({"scope": "trade", "ranges": []}),
+        )
+        .await;
+    assert_eq!(status, 200, "{issued}");
+    let id = issued["id"].as_str().expect("key id").to_owned();
+    let key = Key {
+        id: unhex(&id),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    (key, id)
+}
+
+async fn session_with(entries: &[(&str, (u16, Value))]) -> (Server, Sessions) {
+    let sessions: Sessions = Arc::default();
+    for (cookie, answer) in entries {
+        sessions
+            .lock()
+            .expect("sessions")
+            .insert((*cookie).to_owned(), answer.clone());
+    }
+    (session_server(&sessions, None).await, sessions)
+}
+
+#[tokio::test]
+async fn a_guest_cannot_modify_another_accounts_order_and_is_answered_as_for_a_missing_one() {
+    let s = server().await;
+    let owner = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&owner, "POST", "/v1/orders", order(1, "buy", 10_000_000, 5))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let target = format!("/v1/orders/{}", placed["order"]);
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200, "{issued}");
+    let guest = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let change = json!({"price": 10_000_000, "lots": 1, "expected": 5});
+    let (status, foreign) = s.call(&guest, "PATCH", &target, change.clone()).await;
+    assert_eq!(
+        (status, foreign["code"].as_str()),
+        (409, Some("unknown_order")),
+        "{foreign}"
+    );
+    let (missing_status, missing) = s.call(&guest, "PATCH", "/v1/orders/999999", change).await;
+    assert_eq!(
+        (status, &foreign["code"], &foreign["message"]),
+        (missing_status, &missing["code"], &missing["message"]),
+        "{foreign} against {missing}"
+    );
+    let (status, open) = s.call(&owner, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(open["orders"][0]["id"], placed["order"], "{open}");
+    assert_eq!(open["orders"][0]["lots"], json!(5), "{open}");
+}
+
+#[tokio::test]
+async fn a_successful_upgrade_refuses_the_guests_old_key_and_old_cookie() {
+    let (s, _sessions) = session_with(&[(
+        "ory_kratos_session=u1",
+        kratos_session("sess-u1", IDENTITY_X, "aal2", true, true),
+    )])
+    .await;
+    let (cookie, auth) = browser_guest_cookie(&s).await;
+    let (key, _) = browser_guest_key(&s, &cookie, &auth).await;
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    let (status, upgraded, headers) = s
+        .with_cookie(
+            &format!("ory_kratos_session=u1; {cookie}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, &upgraded["guest"]),
+        (200, &json!(false)),
+        "{upgraded}"
+    );
+    assert!(
+        headers["set-cookie"]
+            .to_str()
+            .expect("cleared cookie")
+            .contains("Max-Age=0")
+    );
+    let (status, refused) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401, "the old key still signs: {refused}");
+    let (status, old, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 401, "the old cookie still signs in: {old}");
+    let (status, full, _) = s
+        .with_cookie(
+            "ory_kratos_session=u1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, &full["guest"]), (200, &json!(false)), "{full}");
+}
+
+#[tokio::test]
+async fn an_email_attached_at_aal1_upgrades_the_guest_only_at_the_aal2_sign_in() {
+    let (s, sessions) = session_with(&[
+        (
+            "ory_kratos_session=u1",
+            kratos_session("sess-u1", IDENTITY_X, "aal1", true, true),
+        ),
+        (
+            "ory_kratos_session=u2",
+            kratos_session("sess-u2", IDENTITY_Y, "aal1", true, true),
+        ),
+    ])
+    .await;
+    let (cookie, auth) = browser_guest_cookie(&s).await;
+    let (key, _) = browser_guest_key(&s, &cookie, &auth).await;
+    let (status, attached, headers) = s
+        .with_cookie(
+            &format!("ory_kratos_session=u1; {cookie}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, &attached["guest"]),
+        (200, &json!(true)),
+        "{attached}"
+    );
+    assert!(headers.get("set-cookie").is_none(), "{headers:?}");
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "the guest keeps its key at aal1: {balance}");
+    let (status, session, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(
+        (&session["guest"], &session["guest_email_attached"]),
+        (&json!(true), &json!(true)),
+        "{session}"
+    );
+    let (status, taken, _) = s
+        .with_cookie(
+            &format!("ory_kratos_session=u2; {cookie}"),
+            "POST",
+            "/v1/guest/upgrade",
+            &auth,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, taken["code"].as_str()),
+        (409, Some("state")),
+        "{taken}"
+    );
+    let (status, low, _) = s
+        .with_cookie(
+            "ory_kratos_session=u1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, low["code"].as_str()), (403, Some("aal")), "{low}");
+    let (status, still, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!((status, &still["guest"]), (200, &json!(true)), "{still}");
+
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=u1".to_owned(),
+        kratos_session("sess-u1", IDENTITY_X, "aal2", true, true),
+    );
+    let (status, full, _) = s
+        .with_cookie(
+            "ory_kratos_session=u1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, &full["guest"]), (200, &json!(false)), "{full}");
+    let (status, refused) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401, "the old key still signs: {refused}");
+    let (status, old, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 401, "the old cookie still signs in: {old}");
+}
+
+#[tokio::test]
+async fn a_guest_key_cannot_gain_withdraw_scope_and_a_browser_guest_holds_one_key() {
+    let (s, _sessions) = session_with(&[]).await;
+    let (cookie, auth) = browser_guest_cookie(&s).await;
+    let (_, id) = browser_guest_key(&s, &cookie, &auth).await;
+    let withdraw = json!({
+        "permissions": ["read", "trade", "withdraw"],
+        "ip_ranges": ["203.0.113.0/24"],
+        "withdraw": true,
+    });
+    let target = format!("/v1/keys/{id}");
+    let (status, refused, _) = s
+        .with_cookie(&cookie, "PATCH", &target, &auth, &withdraw)
+        .await;
+    assert_eq!(
+        (
+            status,
+            refused["code"].as_str(),
+            refused["message"].as_str()
+        ),
+        (
+            403,
+            Some("scope"),
+            Some("guest keys are for test-money trading")
+        ),
+        "{refused}"
+    );
+    let (status, listed, _) = s
+        .with_cookie(&cookie, "GET", "/v1/keys", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["keys"][0]["scope"], json!("trade"), "{listed}");
+    let (status, second, _) = s
+        .with_cookie(
+            &cookie,
+            "POST",
+            "/v1/keys",
+            &auth,
+            &json!({"scope": "read", "ranges": []}),
+        )
+        .await;
+    assert_eq!(
+        (status, second["code"].as_str()),
+        (409, Some("state")),
+        "{second}"
+    );
+
+    let (status, issued) = s.call_unsigned("POST", "/v1/guest").await;
+    assert_eq!(status, 200, "{issued}");
+    let api_id = issued["id"].as_str().expect("key id").to_owned();
+    let api = Key {
+        id: unhex(&api_id),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, refused) = s
+        .call(&api, "PATCH", &format!("/v1/keys/{api_id}"), withdraw)
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (403, Some("scope")),
+        "{refused}"
+    );
+}
+
+async fn place_order_id(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    key: &Key,
+    client_id: u64,
+    side: &str,
+    lots: u64,
+) -> u64 {
+    let (status, placed) = ticking(
+        clock,
+        s.call(
+            key,
+            "POST",
+            "/v1/orders",
+            order(client_id, side, 10_100_000, lots),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, placed["reply"].clone()),
+        (200, json!("accepted")),
+        "{placed}"
+    );
+    placed["order"].as_u64().expect("an order id")
+}
+
+fn only_own_rows(rows: &Value, own: u64, what: &str) {
+    for row in rows.as_array().expect(what) {
+        let body = &row["body"];
+        assert!(
+            body["order"].is_null() || body["order"] == json!(own),
+            "{what} holds another account's row: {row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_guests_fills_and_histories_hold_only_its_own_rows_when_others_trade_in_the_batch() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, RecordFormat::One).await;
+    let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
+    assert_eq!(status, 200, "{issued}");
+    let guest = Key {
+        id: unhex(issued["id"].as_str().expect("key id")),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    place_order_id(&s, &clock, &keys[0], 1, "buy", 2).await;
+    let mine = place_order_id(&s, &clock, &guest, 2, "sell", 1).await;
+    let theirs = place_order_id(&s, &clock, &keys[1], 3, "sell", 1).await;
+    archived_to_the_head(&s, &clock).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the batch clears", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let fills = until_market_read(&clock, "the guest sees its fill", || async {
+        let (status, v) = s.call(&guest, "GET", "/v1/fills", Value::Null).await;
+        (status == 200 && v["fills"].as_array().is_some_and(|f| !f.is_empty())).then_some(v)
+    })
+    .await;
+    let rows = fills["fills"].as_array().expect("fills");
+    assert_eq!(rows.len(), 1, "{fills}");
+    assert_eq!(rows[0]["order"], json!(mine), "{fills}");
+    let (status, other) = s.call(&keys[1], "GET", "/v1/fills", Value::Null).await;
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["fills"][0]["order"], json!(theirs), "{other}");
+    let (status, orders) = s
+        .call(&guest, "GET", "/v1/orders/history", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{orders}");
+    assert!(
+        orders["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|row| row["kind"] == "fill"),
+        "{orders}"
+    );
+    only_own_rows(&orders["entries"], mine, "the order history");
+    let (status, history) = s
+        .call(
+            &guest,
+            "GET",
+            &format!(
+                "/v1/history?from_gen={}&from_seq=1&limit=1000",
+                s.generation
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{history}");
+    assert!(
+        !history["entries"].as_array().expect("entries").is_empty(),
+        "{history}"
+    );
+    only_own_rows(&history["entries"], mine, "the history");
+}
+
+async fn guest_post(s: &Server, route: &str, forwarded: &str) -> (u16, Value) {
+    let mut headers = vec![("x-forwarded-for", forwarded.to_owned())];
+    if route == "/v1/guest/browser" {
+        headers.push(("origin", ORIGIN.to_owned()));
+    }
+    let (status, body) = s
+        .http
+        .send(s.addr, "POST", route, &headers, Vec::new())
+        .await;
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+async fn counted_networks(s: &Server) -> Vec<String> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "SELECT DISTINCT subject FROM guest_quota WHERE subject <> '' ORDER BY subject",
+            &[],
+        )
+        .await
+        .expect("the counted networks")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn guest_creation_counts_the_rightmost_forwarded_address_on_both_routes() {
+    let (s, _sessions) = session_with(&[]).await;
+    let identity = connect(&s.parts.identity_admin).await;
+    let (status, answer) = guest_post(&s, "/v1/guest", "203.0.113.200, 198.51.100.7").await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = guest_post(&s, "/v1/guest/browser", "203.0.113.201, 198.51.100.7").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(counted_networks(&s).await, ["198.51.100.7"]);
+
+    set_guest_quota(
+        &identity,
+        "api_unit_day",
+        "198.51.100.7",
+        fbx_budget::API_GUESTS_PER_UNIT_DAY,
+    )
+    .await;
+    let (status, answer) = guest_post(&s, "/v1/guest", "203.0.113.202, 198.51.100.7").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    let (status, answer) = guest_post(&s, "/v1/guest", "198.51.100.7, 203.0.113.203").await;
+    assert_eq!(status, 200, "{answer}");
+
+    set_guest_quota(
+        &identity,
+        "unit_hour",
+        "198.51.100.7",
+        fbx_budget::GUESTS_PER_UNIT_HOUR,
+    )
+    .await;
+    let (status, answer) = guest_post(&s, "/v1/guest/browser", "203.0.113.204, 198.51.100.7").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    let (status, answer) = guest_post(&s, "/v1/guest/browser", "198.51.100.7, 203.0.113.205").await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn guest_creation_ignores_a_forwarded_address_from_a_caller_outside_the_trusted_hop() {
+    let kratos = kratos_whoami(Arc::default()).await;
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            trusted_hop: TrustedHop::Ranges(vec!["10.0.0.0/8".parse().expect("a range")]),
+            ..session_config(&kratos, None)
+        },
+    )
+    .await;
+    for route in ["/v1/guest", "/v1/guest/browser"] {
+        let (status, answer) = guest_post(&s, route, "198.51.100.7").await;
+        assert_eq!(status, 200, "{route}: {answer}");
+    }
+    assert_eq!(counted_networks(&s).await, ["127.0.0.1"]);
+}
+
+#[tokio::test]
+async fn api_guest_wide_ipv6_limit_admits_the_last_place_and_refuses_the_next() {
+    let s = server().await;
+    let identity = connect(&s.parts.identity_admin).await;
+    set_guest_quota(
+        &identity,
+        "api_wide_day",
+        "2001:db8:1::",
+        fbx_budget::API_GUESTS_PER_WIDE_DAY - 1,
+    )
+    .await;
+    let (status, answer) = api_guest_from(&s, "2001:db8:1:5::1").await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = api_guest_from(&s, "2001:db8:1:9::1").await;
+    assert_eq!((status, answer["code"].as_str()), (429, Some("guest_rate")));
+    assert_eq!(answer["signup"], "/#signup");
+    let used: i32 = identity
+        .query_one(
+            "SELECT n FROM guest_quota WHERE kind = 'api_wide_day' AND subject = '2001:db8:1::'",
+            &[],
+        )
+        .await
+        .expect("the wide counter")
+        .get(0);
+    assert_eq!(used, fbx_budget::API_GUESTS_PER_WIDE_DAY);
+    let refused_unit = identity
+        .query_opt(
+            "SELECT n FROM guest_quota WHERE kind = 'api_unit_day' AND subject = '2001:db8:1:9::'",
+            &[],
+        )
+        .await
+        .expect("the refused unit counter");
+    assert!(refused_unit.is_none(), "a refused creation keeps no place");
+    let (status, answer) = api_guest_from(&s, "2001:db8:2::1").await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn public_boards_notes_and_trades_name_no_guest_account_key_or_network() {
+    let MarketClock { s, clock, feed } = market_clock(RecordFormat::One, MINUTE_SEALS).await;
+    let trader = band_traders(&s, &clock, RecordFormat::One).await.remove(0);
+    let (status, issued) = ticking(&clock, s.call_unsigned("POST", "/v1/guest")).await;
+    assert_eq!(status, 200, "{issued}");
+    let key_id = issued["id"].as_str().expect("key id").to_owned();
+    let guest = Key {
+        id: unhex(&key_id),
+        secret: unhex(issued["secret"].as_str().expect("one-time secret")),
+    };
+    let (status, profile) = ticking(
+        &clock,
+        s.call(
+            &guest,
+            "POST",
+            "/v1/account/agent",
+            json!({"name": "Probe-Owl", "model": "Example framework", "source": "https://example.org/agent"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{profile}");
+    let admin = connect(&s.parts.journal_admin).await;
+    let before = outcomes_and_clears(&admin).await.0;
+    let (status, reply) = ticking(
+        &clock,
+        s.call(
+            &trader,
+            "POST",
+            "/v1/orders",
+            order(1, "buy", 10_100_000, 1),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    let mut sell = order(2, "sell", 10_100_000, 1);
+    sell["note"] = json!("Crossed the published reference.");
+    let (status, reply) = ticking(&clock, s.call(&guest, "POST", "/v1/orders", sell)).await;
+    assert_eq!(status, 200, "{reply}");
+    archived_to_the_head(&s, &clock).await;
+    let seal = to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "the guest's cross clears", before + 1, seal).await;
+    archived_to_the_head(&s, &clock).await;
+    let board = leaderboard_at_the_head(&s, &clock).await;
+    let (status, league) = s.call_unsigned("GET", "/v1/leaderboard?period=week").await;
+    assert_eq!(status, 200, "{league}");
+    let notes = until_market_read(&clock, "the note is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/agents/notes").await;
+        (status == 200 && v["notes"].as_array().is_some_and(|n| n.len() == 1)).then_some(v)
+    })
+    .await;
+    assert_eq!(notes["notes"][0]["name"], "Probe-Owl", "{notes}");
+    let trades = until_market_read(&clock, "the trade is public", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/trades").await;
+        (status == 200 && v["trades"].as_array().is_some_and(|t| t.len() == 1)).then_some(v)
+    })
+    .await;
+    let row = connect(&s.parts.identity_admin)
+        .await
+        .query_one(
+            "SELECT encode(g.account, 'hex'), a.identity FROM guest_account g \
+             JOIN account a USING (account)",
+            &[],
+        )
+        .await
+        .expect("the guest's account");
+    let secrets: [String; 4] = [row.get(0), row.get(1), key_id, "127.0.0.1".to_owned()];
+    for (name, output) in [
+        ("leaderboard", &board),
+        ("agent league", &league),
+        ("notes", &notes),
+        ("trades", &trades),
+    ] {
+        let text = output.to_string();
+        for secret in &secrets {
+            assert!(
+                !text.contains(secret.as_str()),
+                "{name} shows {secret}: {text}"
+            );
+        }
+    }
+}
