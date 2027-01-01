@@ -4,7 +4,7 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; chmod 700 "$t"
 q() { docker exec -i -u postgres fbx-postgres-1 psql -X -At -F '|' -v ON_ERROR_STOP=1 -d "$1" | sed '/^BEGIN$/d;/^COMMIT$/d'; }
 echo "T $(date -u +%FT%T.%3NZ)"
 journal_read record | sed '/^$/d' > "$t/summary"
-head="$(sed -nE 's/^J_HEAD ([0-9]+) count [0-9]+$/\1/p' "$t/summary")"
+head="$(sed -nE 's/^J_HEAD ([0-9]+) count ([0-9]+|unproven beyond [0-9]+ tail [0-9]+ of [0-9]+)$/\1/p' "$t/summary")"
 if [[ ! "$head" =~ ^[0-9]+$ ]] || grep -qE '^J_GEN over-budget' "$t/summary"; then
   cat "$t/summary" >&2
   echo "FAIL: the rollout could not prove the journal head and generations within its evidence budget" >&2

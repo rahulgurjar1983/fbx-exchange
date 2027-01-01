@@ -66,8 +66,9 @@ SQL
 WITH head AS MATERIALIZED (
     SELECT seq, generation FROM journal ORDER BY seq DESC LIMIT 1
 ), cut AS MATERIALIZED (
-    SELECT coalesce((SELECT seq FROM head), 0) AS tip, through, through_hash, breach
-    FROM archive_walk WHERE id = 1
+    SELECT tips.tip, coalesce(w.through, 0) AS through, w.through_hash, w.breach, w.id IS NOT NULL AS walked
+    FROM (SELECT coalesce((SELECT seq FROM head), 0) AS tip) tips
+    LEFT JOIN archive_walk w ON w.id = 1
 ), starts AS MATERIALIZED (
     SELECT generation FROM (VALUES ('launch'), ('format_upgrade'), ('region_loss_recovery')) kinds(kind)
     CROSS JOIN LATERAL (
@@ -78,16 +79,19 @@ WITH head AS MATERIALIZED (
     SELECT generation FROM starts UNION SELECT generation FROM head
 )
 SELECT 'J_HEAD ' || tip || ' count ' || CASE
-    WHEN tip - through NOT BETWEEN 0 AND $tail THEN 'over-budget'
+    WHEN through > tip THEN 'unproved-prefix'
     WHEN through <> 0 AND through_hash IS DISTINCT FROM (SELECT hash FROM journal WHERE seq = cut.through) THEN 'unproved-prefix'
-    ELSE (through + (SELECT count(*) FROM (
+    WHEN walked AND tip - through <= $tail THEN (through + (SELECT count(*) FROM (
         SELECT seq FROM journal WHERE seq > cut.through AND seq <= cut.tip ORDER BY seq LIMIT $((tail + 1))
-    ) tail))::text END
+    ) tail))::text
+    ELSE 'unproven beyond ' || through || ' tail ' || (SELECT count(*) FROM (
+        SELECT seq FROM journal WHERE seq > cut.tip - $tail AND seq <= cut.tip ORDER BY seq LIMIT $((tail + 1))
+    ) tail) || ' of ' || least($tail, tip) END
 FROM cut
 UNION ALL SELECT 'J_GEN ' || CASE WHEN (SELECT count(*) FROM starts) > $rows THEN 'over-budget'
     ELSE coalesce(string_agg(encode(generation, 'hex'), ',' ORDER BY generation), 'none') END FROM generations
 UNION ALL SELECT 'SEG max_last ' || coalesce((SELECT last FROM segment ORDER BY last DESC LIMIT 1), 0)
-UNION ALL SELECT 'WALK through ' || through || ' breach ' || coalesce(breach::text, 'NULL') FROM cut
+UNION ALL SELECT CASE WHEN walked THEN 'WALK through ' || through || ' breach ' || coalesce(breach::text, 'NULL') ELSE 'WALK none' END FROM cut
 UNION ALL SELECT 'REFINERY ' || max(version) FROM refinery_schema_history;
 SQL
       ;;
