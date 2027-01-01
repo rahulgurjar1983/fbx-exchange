@@ -1186,14 +1186,17 @@ function. The owner approved it on 2027-01-01: format 2 first, as its own releas
     210,000,000,000 satoshis (2,100 BTC) and the USDT seed is 21,000 x 10,000,000,000 =
     210,000,000,000,000 micro-USDT (210,000,000 USDT). Both are far below the ceilings (2.1 x
     10^15 and 10^18) and below 2^64 - 1. It is test money: nothing leaves the exchange.
-73. **Signing, offline.** `deploy/aws/format2-step.py` never handles a private key. `prepare`
+73. **Signing, offline.** `check/format2_step.py` never reads or makes a private key. `prepare`
     prints and writes the terms, the two unsigned bodies (fresh random nonces) and the exact
     bytes each operator signs: `fbx-house-adjusted-v1` followed by the canonical JSON of the body
-    without `operators`. `assemble` takes the four Ed25519 signatures the owner made on his own
-    computer (`openssl pkeyutl -sign -rawin`) and writes the file. `verify` checks a file against
+    without `operators`. `sign` asks the operator's own ssh-agent (`SSH_AUTH_SOCK`, the key
+    loaded with `ssh-add -c`) for the Ed25519 signature of those bytes, as `fbx-operator` does,
+    and checks it against the key's `.pub` line. `fbx-operator` itself signs only mainnet kinds,
+    whose bytes also carry the launch hash and generation, so it cannot sign these. `assemble`
+    matches the four signatures to their keys and writes the file. `verify` checks a file against
     the two public keys: the grammar, rules 65 and 67, and every signature (RFC 8032). The
-    runbook gives the owner's steps. `pilot-ops.sh format2-file <file>` verifies the file, then
-    puts it in the exchange's data directory, owner-only.
+    runbook gives the owner's steps. `pilot-ops.sh format2-file <file>` verifies the file on the
+    build machine, then puts it in the exchange's data directory, owner-only.
 74. **One way, and rollback.** The step is one way for the journal: nothing deletes the upgrade
     and no later record returns to format 1. It raises no reader floor, so it is not one way for
     the binary. Every release since record format 2 (spec 001c) reads format-2 chains and

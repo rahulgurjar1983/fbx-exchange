@@ -342,7 +342,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>cursor</code></td><td>400</td><td>The before value is not one a previous page gave.</td></tr>
 <tr><td><code>expect_account</code></td><td>400</td><td>expect_account is not an account id (32 lowercase hex characters).</td></tr>
 <tr><td><code>faucet_closed</code></td><td>409</td><td>The faucet has nothing to pay out on this exchange.</td></tr>
-<tr><td><code>faucet_empty</code></td><td>409</td><td>The exchange&#x27;s faucet account cannot cover the credit right now. Nothing was credited.</td></tr>
+<tr><td><code>faucet_empty</code></td><td>409</td><td>The faucet&#x27;s test money is used up until the operators fund it. Nothing was credited; try again later. POST /v1/guest answers it too, before it makes a guest.</td></tr>
 <tr><td><code>faucet_paused</code></td><td>429</td><td>The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC).</td></tr>
 <tr><td><code>faucet_rate</code></td><td>429</td><td>Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow.</td></tr>
 <tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed today or has received its one guest claim.</td></tr>

@@ -25,6 +25,7 @@ use crate::book::options::{
 };
 use crate::book::{Admission, Book, BookView, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::{Reason, WriterError};
+use crate::format2_step::{self, Format2Step, FormatStep, Steps};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
     WithdrawalState, WithdrawalView, rail_asset,
@@ -200,6 +201,7 @@ pub struct Writer {
     compressed_snapshots: bool,
     pruned_snapshots: bool,
     format_switch: FormatSwitch,
+    format_step: FormatStep,
 }
 
 enum StartupAudit {
@@ -359,6 +361,7 @@ struct Begin {
     custody: Option<Custody>,
     stamp: Option<Box<Stamp>>,
     format_switch: bool,
+    format2_step: Option<Result<Format2Step, (&'static str, String)>>,
 }
 
 /// The most outcomes one [`Writer::published`] call returns.
@@ -437,6 +440,7 @@ impl Writer {
                 custody: None,
                 stamp: None,
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -470,6 +474,7 @@ impl Writer {
                 custody: Some(custody),
                 stamp: None,
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -505,6 +510,7 @@ impl Writer {
                 custody: Some(custody),
                 stamp: Some(Box::new(stamp)),
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -536,6 +542,7 @@ impl Writer {
                 custody: None,
                 stamp: None,
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -567,6 +574,7 @@ impl Writer {
                 custody: None,
                 stamp: Some(Box::new(stamp)),
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -599,6 +607,7 @@ impl Writer {
                 custody: None,
                 stamp: Some(Box::new(stamp)),
                 format_switch: false,
+                format2_step: None,
             },
         ))
         .await
@@ -633,6 +642,46 @@ impl Writer {
                 custody: None,
                 stamp: Some(Box::new(stamp)),
                 format_switch: true,
+                format2_step: None,
+            },
+        ))
+        .await
+    }
+
+    /// [`Writer::start_stamped`] with what `steps` asks beyond a replay: the format-2 step (spec
+    /// 1zzk section 13), then the format switch (section 12), each after any sealed batch is
+    /// completed. On a format-1 head that passes the step's preflight, the start appends the
+    /// `format_upgrade` alone in its own transaction as `generation`, writes each funding
+    /// `house_adjusted` as [`Writer::adjust_house`] does and takes a snapshot. A failed check
+    /// writes nothing and the start goes on in its own format, saying why in
+    /// [`Writer::format_step`]. On a format-2 head it writes only the funding records whose nonce
+    /// the journal has not used; on a format-3 head nothing. A start that began format 2 leaves
+    /// the switch to the next start.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_stamped`], and on a failure after a preflight passed.
+    pub async fn start_with_steps_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+        steps: Steps,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
+                format_switch: steps.format3,
+                format2_step: steps.format2,
             },
         ))
         .await
@@ -642,6 +691,118 @@ impl Writer {
     #[must_use]
     pub const fn format_switch(&self) -> &FormatSwitch {
         &self.format_switch
+    }
+
+    /// What this start did about the format-2 step.
+    #[must_use]
+    pub const fn format_step(&self) -> &FormatStep {
+        &self.format_step
+    }
+
+    async fn step_if_asked(
+        &mut self,
+        asked: Option<Result<Format2Step, (&'static str, String)>>,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<(), WriterError> {
+        if let Some(input) = asked {
+            self.format_step = self.step_format_2(input, generation, now).await?;
+            if let Some(line) = self.format_step.line() {
+                eprintln!("{line}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn step_format_2(
+        &mut self,
+        input: Result<Format2Step, (&'static str, String)>,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<FormatStep, WriterError> {
+        match self.chain.format() {
+            RecordFormat::Three => return Ok(FormatStep::AlreadyFormat3),
+            RecordFormat::Two => return self.top_up(input, now).await,
+            RecordFormat::One => {}
+        }
+        let step = match input {
+            Ok(step) => step,
+            Err((check, reason)) => return Ok(format2_step::refused(check, reason, 1)),
+        };
+        if let Err((check, reason)) = format2_step::preflight(&step, &self.book.engine, generation)
+        {
+            return Ok(format2_step::refused(check, reason, 1));
+        }
+        let opening = crate::ledgers::opening(&self.book.engine)?;
+        let (upgraded, record) =
+            self.chain
+                .upgrade_with(generation, now, step.terms().clone(), opening)?;
+        check(&mut self.db, Threshold::Commit).await?;
+        let latch = self.stop.latch();
+        self.db.append(std::slice::from_ref(&record)).await?;
+        self.book
+            .start_custody(step.terms().clone(), false, record.position)?;
+        self.book.note_record_time(record.time);
+        self.chain = upgraded;
+        self.stop.unlatch(latch);
+        for event in step.funding() {
+            self.adjust_house(event.clone(), now).await?;
+        }
+        self.snapshot(now).await?;
+        Ok(FormatStep::Stepped {
+            funded: step.funding().len(),
+        })
+    }
+
+    async fn top_up(
+        &mut self,
+        input: Result<Format2Step, (&'static str, String)>,
+        now: UtcMicros,
+    ) -> Result<FormatStep, WriterError> {
+        let step = match input {
+            Ok(step) => step,
+            Err((check, reason)) => return Ok(format2_step::refused(check, reason, 2)),
+        };
+        let Some(ledgers) = self.book.ledgers.as_ref() else {
+            return Err(WriterError::unexpected(
+                "a record format 2 head holds no custody state",
+            ));
+        };
+        if ledgers.terms() != step.terms() {
+            return Ok(format2_step::refused(
+                "terms",
+                "the file's terms are not the journal's",
+                2,
+            ));
+        }
+        let new: Vec<CustodyEvent> = step
+            .funding()
+            .iter()
+            .filter(|event| {
+                !matches!(event, CustodyEvent::HouseAdjusted { nonce, .. } if ledgers.nonce_used(*nonce))
+            })
+            .cloned()
+            .collect();
+        let mut trial = ledgers.clone();
+        if let Err((check, reason)) =
+            format2_step::fund(&mut trial, &new, self.chain.head().position.generation())
+        {
+            return Ok(format2_step::refused(check, reason, 2));
+        }
+        for event in &new {
+            self.adjust_house(event.clone(), now).await?;
+        }
+        Ok(FormatStep::AlreadyFormat2 { funded: new.len() })
+    }
+
+    /// Whether the journal's terms list no asset for the faucet, which closes it (plan 1zb
+    /// section 16, slice FA). A journal with no custody terms keeps its faucet open.
+    #[must_use]
+    pub fn faucet_closed(&self) -> bool {
+        self.book
+            .ledgers
+            .as_ref()
+            .is_some_and(Ledgers::faucet_closed)
     }
 
     async fn switch_if_asked(
@@ -737,6 +898,7 @@ impl Writer {
             custody,
             stamp,
             format_switch,
+            format2_step,
         } = options;
         db.renew().await?;
         let restored = if use_snapshots {
@@ -818,6 +980,7 @@ impl Writer {
             compressed_snapshots: false,
             pruned_snapshots: false,
             format_switch: FormatSwitch::Off,
+            format_step: FormatStep::Off,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -828,9 +991,21 @@ impl Writer {
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
-        writer
-            .switch_if_asked(format_switch, generation, now)
-            .await?;
+        writer.step_if_asked(format2_step, generation, now).await?;
+        if format_switch && matches!(writer.format_step, FormatStep::Stepped { .. }) {
+            writer.format_switch = FormatSwitch::Refused {
+                check: "head-format",
+                reason: "this start began record format 2; the switch waits for the next start"
+                    .to_owned(),
+            };
+            if let Some(line) = writer.format_switch.line() {
+                eprintln!("{line}");
+            }
+        } else {
+            writer
+                .switch_if_asked(format_switch, generation, now)
+                .await?;
+        }
         writer.recover_options(now).await?;
         Ok(writer)
     }

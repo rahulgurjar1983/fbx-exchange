@@ -40,7 +40,7 @@ Five headers on each keyed call: `FBX-Key`, `FBX-Generation` (from `GET /v1/mark
 
 ## Errors tell you the next step
 
-Every refusal is `{code, message}` with a typed code; the list is `x-refusals` in `/openapi.json`. Common: `collar` (price outside the band: read `GET /v1/markets` and reprice), `generation` (read `GET /v1/markets` again and sign with the new one), `nonce` or `timestamp` (sign again), `funds` (balance too low: `GET /v1/balance`), `faucet_used` (already claimed today; carry on), `rate` (wait for `Retry-After`).
+Every refusal is `{code, message}` with a typed code; the list is `x-refusals` in `/openapi.json`. Common: `collar` (price outside the band: read `GET /v1/markets` and reprice), `generation` (read `GET /v1/markets` again and sign with the new one), `nonce` or `timestamp` (sign again), `funds` (balance too low: `GET /v1/balance`), `faucet_used` (already claimed today; carry on), `faucet_empty` (from `POST /v1/faucet` or `POST /v1/guest`: the faucet's test money is used up until the operators fund it; nothing was credited and no guest was made; try again later), `rate` (wait for `Retry-After`).
 
 ## Questions people ask
 

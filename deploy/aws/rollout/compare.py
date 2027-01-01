@@ -39,7 +39,7 @@ PLACED = {
     "FBX_LAUNCH_TERMS": ("exch",),
     "FBX_FEED_URL": ("exch",),
 }
-VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS", "FBX_FORMAT3_SWITCH"}
+VALUE_PLACED = {"FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_ACCOUNT_ORDER_MAX", "FBX_ORDER_WINDOW", "FBX_COMPRESSED_SNAPSHOTS", "FBX_PRUNED_SNAPSHOTS", "FBX_FORMAT3_SWITCH", "FBX_FORMAT2_STEP"}
 WHERE = {"host": "host.env", "phase": "the phase env", "exch": "the exchange env"}
 
 
@@ -77,6 +77,7 @@ LEGIT = {
     "FBX_COMPRESSED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_PRUNED_SNAPSHOTS": ("true or false", lambda v: v in ("true", "false")),
     "FBX_FORMAT3_SWITCH": ("true or false", lambda v: v in ("true", "false")),
+    "FBX_FORMAT2_STEP": ("true or false", lambda v: v in ("true", "false")),
     "FBX_TERMS_COMPOSE": ("empty or a list of -f overlays", _terms),
     "FBX_ARCHIVE_EXPIRY_DAYS": ("a whole number of days", _positive),
     "FBX_HOLDER": ("a name, not empty, 0 or -", _plain),
@@ -424,7 +425,8 @@ def judge(directory, spec, budget):
         if got != [str(want), str(want)]:
             host, exch = (got + ["unread", "unread"])[:2]
             j.fail("limits", f"{name} after W8 is {host} in host.env and {exch} in the exchange, want {want} in both")
-    for key, name in (("compressed_snapshots", "FBX_COMPRESSED_SNAPSHOTS"), ("pruned_snapshots", "FBX_PRUNED_SNAPSHOTS"), *((("format3_switch", "FBX_FORMAT3_SWITCH"),) if spec.get("format3_switch") is True else ())):
+    for key, name in (("compressed_snapshots", "FBX_COMPRESSED_SNAPSHOTS"), ("pruned_snapshots", "FBX_PRUNED_SNAPSHOTS"), *((("format3_switch", "FBX_FORMAT3_SWITCH"),) if spec.get("format3_switch") is True else ()),
+                      *((("format2_step", "FBX_FORMAT2_STEP"),) if spec.get("format2_step") is True else ())):
         want = "true true" if spec.get(key) is True else "- -"
         got = value(set_a, f"VALUE {name}")
         if got != want:

@@ -15,6 +15,7 @@
     "compressed_snapshots, when given, is true or false, so a typo can never turn compressed snapshots on (plan 1zz S1b)": {"class": "never", "why": "an assert"},
     "pruned_snapshots, when given, is true or false, so a typo can never turn pruned snapshots on (plan 1zz S2b)": {"class": "never", "why": "an assert"},
     "format3_switch, when given, is true or false, so a typo can never start record format 3 (spec 1zzk section 12)": {"class": "never", "why": "an assert"},
+    "format2_step, when given, is true or false, so a typo can never start record format 2 (spec 1zzk section 13)": {"class": "never", "why": "an assert"},
     "The book's open-order limit, 190 unless the play names one (spec 1zu section 13)": {"class": "never", "why": "a set_fact"},
     "The invite list on the build machine": {"class": "never", "why": "a stat"},
     "The invite list is there": {"class": "never", "why": "an assert"},

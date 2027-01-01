@@ -24,7 +24,7 @@ from release import net_image
 USAGE = "usage: auto_input.py <from-commit> <to-commit> <out-file> [--page-live] [--registry]"
 SETTINGS = "deploy/aws/pilot-settings.json"
 STANDING = ("sign_up", "account_open_max", "compressed_snapshots")
-OPTIONAL = ("format3_switch",)
+OPTIONAL = ("format3_switch", "format2_step")
 SNAPSHOT_SETTINGS = ("compressed_snapshots", "pruned_snapshots")
 SERVICE_INPUTS = {
     "exchange": EXCHANGE_INPUTS,
@@ -166,7 +166,7 @@ def standing(frm, to, stops):
     for key in STANDING + OPTIONAL:
         was, now = (before or {}).get(key, False if key in OPTIONAL else None), after.get(key, False if key in OPTIONAL else None)
         if key != "sign_up" and before is not None and was != now:
-            name = "format-switch" if key == "format3_switch" else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
+            name = "format-switch" if key in OPTIONAL else f"record-format:{key}" if key in SNAPSHOT_SETTINGS else f"pilot-settings:{key}"
             stops.append((name, f"{SETTINGS} changes {key} from {json.dumps(was)} to {json.dumps(now)}"))
     return before or after, after
 

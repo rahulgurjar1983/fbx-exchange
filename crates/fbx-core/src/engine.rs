@@ -208,7 +208,7 @@ impl fmt::Display for Reject {
             Self::FaucetUsed => "faucet already claimed today",
             Self::OutcomePending => "the last batch's queued requests are still being applied",
             Self::Frozen => "the account owes a debt, so it is frozen",
-            Self::FaucetEmpty => "the house cannot cover the faucet's credit",
+            Self::FaucetEmpty => "the faucet's test-money float is used up until the operators fund it; nothing was credited; try again later",
         })
     }
 }
