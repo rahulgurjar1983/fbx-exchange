@@ -282,3 +282,27 @@ A house-only week says so and shows how to enter. The report stays within the
 viewport without shifting when its data arrives. Check with
 `cargo +1.96.0 test --locked -p fbx-api --test http agent_league_week`
 and `python3 -I check/page_e2e.py main-check`.
+
+### Complete market history in finished weeks
+
+Status: plan, 2027-01-02. Class B. The worker rebuilds the archive from the
+first journal sequence in its existing bounded pages. It resumes only from a
+checkpoint that tracked league weeks from the start. Old reports stay out of
+the list, feed and detail until replay replaces them, even if the closing
+record has the same hash. A writer snapshot can restore the book mid-week
+while the archive still counts the earlier clears from the public journal.
+
+Clears count regardless of league membership. Use the registration week or
+guest key creation time for the archived agent roster and the sharing choice
+in force for that week. The identity migration dates bound undated profiles:
+agent registration began with V16 and weekly sharing records began with V20.
+Include profiles with no sharing history from the week V20 was installed,
+with detail off. An empty report with a known empty roster says that no agent
+was registered and omits the table. Visible house rows and the house-only
+notice still appear when the house traded alone.
+
+Accept: a trade before the first registration contributes to the market
+summary even if its traders register later. A mid-week restore and an older
+leaderboard checkpoint still give the full market count, volume and batch
+highlights. Check with
+`cargo +1.96.0 test --locked -p fbx-api --test http agent_league_week`.

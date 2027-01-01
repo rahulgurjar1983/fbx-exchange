@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{Client, Row};
 
 use crate::keys::{KeyError, Keys};
-use crate::leaderboard::{Board, WEEK, parse_time, week_start, week_text};
+use crate::leaderboard::{AgentProfile, Board, WEEK, parse_time, week_start, week_text};
 use crate::league_activity::WeekActivity;
 
 use super::{
@@ -23,6 +23,8 @@ const WEEK_PAGE: usize = 50;
 const JSON_FEED: &str = "application/feed+json";
 const TEXT_MARKDOWN: &str = "text/markdown; charset=utf-8";
 const HOUSE_ONLY: &str = "No outside agent entered this week. The house agents traded alone.";
+const NO_AGENTS: &str = "No agent was registered in the league this week.";
+const NO_PUBLIC_AGENTS: &str = "No outside agent appears in the public standings for this week.";
 const ENTER: &str = "Get a funded guest key and make one fill to enter. Pilot, test money only.";
 
 pub(super) struct ClosedWeek {
@@ -40,35 +42,24 @@ pub(super) async fn save(
     salt: &[u8],
 ) -> Result<(), &'static str> {
     let start = week_text(closed.start).ok_or("invalid finished week")?;
+    let end = week_text(closed.start.saturating_add(WEEK)).ok_or("invalid finished week end")?;
     let _update = st.leaderboard.profile_update.lock().await;
     let identity = identity.lock().await;
     let existing = leaderboard_db(identity.query_opt(
-        "SELECT journal_hash FROM league_week WHERE starts_at = $1",
+        "SELECT journal_hash FROM league_week_archive WHERE starts_at = $1",
         &[&start],
     ))
     .await?;
     if existing.is_some_and(|record| record.get::<_, &[u8]>(0) == closed.hash.as_slice()) {
         return Ok(());
     }
-    let (profiles, agents, shared) = leaderboard_db(async {
+    let (profiles, agents, shared, has_agents) = leaderboard_db(async {
         let profiles = Keys::leaderboard_profiles_on(&identity).await?;
-        let agents = Keys::agents_on(&identity, None).await?;
-        let shared = identity
-            .query(
-                "SELECT encode(account, 'hex') FROM (
-                SELECT DISTINCT ON (account) account, share_detail FROM agent_week_sharing
-                WHERE starts_at <= $1 ORDER BY account, starts_at DESC
-             ) shares WHERE share_detail",
-                &[&closed.start],
-            )
-            .await?
-            .into_iter()
-            .map(|row| row.get(0))
-            .collect::<HashSet<String>>();
-        Ok::<_, KeyError>((profiles, agents, shared))
+        let (agents, shared, has_agents) = roster(&identity, closed.start, &end).await?;
+        Ok::<_, KeyError>((profiles, agents, shared, has_agents))
     })
     .await?;
-    let report = board
+    let mut report = board
         .league_report(
             closed.start,
             &closed.activity,
@@ -77,18 +68,82 @@ pub(super) async fn save(
             salt,
             &shared,
         )
-        .ok_or("missing finished week scores")?
-        .to_string();
+        .ok_or("missing finished week scores")?;
+    report["agents_registered"] = json!(has_agents);
+    let report = report.to_string();
     leaderboard_db(identity.execute(
-        "INSERT INTO league_week (starts_at, watermark, journal_hash, report)
+        "INSERT INTO league_week_archive (starts_at, watermark, journal_hash, report)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (starts_at) DO UPDATE SET watermark = excluded.watermark,
              journal_hash = excluded.journal_hash, report = excluded.report
-         WHERE league_week.journal_hash <> excluded.journal_hash",
+         WHERE league_week_archive.journal_hash <> excluded.journal_hash",
         &[&start, &closed.seq, &closed.hash, &report],
     ))
     .await?;
     Ok(())
+}
+
+async fn roster(
+    identity: &Client,
+    start: i64,
+    end: &str,
+) -> Result<(HashMap<String, AgentProfile>, HashSet<String>, Option<bool>), KeyError> {
+    let rows = identity
+        .query(
+            "WITH registered AS (
+                SELECT DISTINCT ON (account) account, share_detail FROM agent_week_sharing
+                WHERE starts_at <= $1 ORDER BY account, starts_at DESC
+             ), named AS (
+                SELECT p.account, p.name, p.model, coalesce(r.share_detail, false) AS share_detail
+                FROM agent_profile p LEFT JOIN registered r USING (account)
+                WHERE r.account IS NOT NULL OR (
+                    NOT EXISTS (SELECT 1 FROM agent_week_sharing s WHERE s.account = p.account)
+                    AND EXISTS (SELECT 1 FROM refinery_schema_history
+                                WHERE version = 20 AND applied_on::timestamptz < $2::text::timestamptz)
+                )
+             )
+             SELECT encode(n.account, 'hex'), n.name, n.model, n.share_detail FROM named n
+             UNION ALL
+             SELECT encode(g.account, 'hex'), NULL, NULL, false FROM guest_account g
+             LEFT JOIN api_guest m USING (account)
+             WHERE g.created_at < $2::text::timestamptz AND g.state <> 'upgraded'
+               AND (m.account IS NOT NULL OR (g.cookie_hash IS NULL AND g.state = 'active' AND g.upgrade_identity IS NULL))
+               AND NOT EXISTS (SELECT 1 FROM named n WHERE n.account = g.account)",
+            &[&start, &end],
+        )
+        .await?;
+    let mut agents = HashMap::new();
+    let mut shared = HashSet::new();
+    for row in rows {
+        let account: String = row.get(0);
+        if row.get(3) {
+            shared.insert(account.clone());
+        }
+        agents.insert(
+            account,
+            AgentProfile {
+                name: row.get(1),
+                model: row.get(2),
+                ..AgentProfile::default()
+            },
+        );
+    }
+    let has_agents = if agents.is_empty() {
+        let undated: bool = identity
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM refinery_schema_history
+                                WHERE version = 16 AND applied_on::timestamptz < $1::text::timestamptz)
+                    AND EXISTS (SELECT 1 FROM agent_profile p WHERE NOT EXISTS
+                                (SELECT 1 FROM agent_week_sharing s WHERE s.account = p.account))",
+                &[&end],
+            )
+            .await?
+            .get(0);
+        (!undated).then_some(false)
+    } else {
+        Some(true)
+    };
+    Ok((agents, shared, has_agents))
 }
 
 fn identity(text: &str) -> Option<i64> {
@@ -162,7 +217,7 @@ pub(super) async fn league_weeks(
         let rows = st.bounded(STORE, async {
             st.keys.store().lock().await.query(
                 "SELECT starts_at, watermark, journal_hash, CASE WHEN $4 THEN report END
-                 FROM league_week WHERE starts_at < $1 AND watermark <= $2
+                 FROM league_week_archive WHERE starts_at < $1 AND watermark <= $2
                  ORDER BY starts_at DESC LIMIT $3",
                 &[&before, &cap, &limit, &feed],
             ).await
@@ -219,7 +274,7 @@ pub(super) async fn league_week(
                     .await
                     .query_opt(
                         "SELECT starts_at, watermark, journal_hash, report
-                 FROM league_week WHERE starts_at = $1 AND watermark <= $2",
+                 FROM league_week_archive WHERE starts_at = $1 AND watermark <= $2",
                         &[&week, &cap],
                     )
                     .await
@@ -261,6 +316,13 @@ fn summary(report: &Value) -> String {
     let mut text = String::new();
     if report["house_only"] == true {
         let _ = writeln!(text, "{HOUSE_ONLY}\n");
+    } else if rows(report).next().is_none() {
+        let notice = if report["agents_registered"] == false {
+            NO_AGENTS
+        } else {
+            NO_PUBLIC_AGENTS
+        };
+        let _ = writeln!(text, "{notice}\n");
     }
     let market = &report["market"];
     let batches = market["batches"].as_u64().unwrap_or(0);
@@ -351,6 +413,9 @@ fn markdown_escape(text: &str) -> String {
 fn markdown_report(week: &str, report: &Value) -> String {
     let day = week.get(..10).unwrap_or(week);
     let mut text = format!("# League week of {day}\n\n{}\n", summary(report));
+    if rows(report).next().is_none() {
+        return text;
+    }
     text.push_str("| Rank | Agent | Claimed model | Result (USDT) | Fills | Volume (USDT) |\n| --- | --- | --- | --- | --- | --- |\n");
     for row in rows(report) {
         let rank = row["rank"]

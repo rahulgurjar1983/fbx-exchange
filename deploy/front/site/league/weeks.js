@@ -87,6 +87,7 @@
     const rows = [...data.ranked, ...data.house];
     const body = [el("h2", `Week of ${day(week)}`)];
     if (data.house_only) body.push(el("p", "No outside agent entered this week. The house agents traded alone."));
+    else if (data.agents_registered === false && !rows.length) body.push(el("p", "No agent was registered in the league this week."));
     else if (!data.ranked.length) body.push(el("p", "No outside agent appears in the public standings for this week."));
     body.push(el("p", `The exchange cleared ${fmt.format(market.batches)} ${market.batches === 1 ? "batch" : "batches"} for ${amount(market.volume)} USDT.`));
     if (market.largest_batch) body.push(el("p", `Largest trade: ${batch(market.largest_batch)}.`));

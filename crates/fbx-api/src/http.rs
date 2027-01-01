@@ -9417,14 +9417,19 @@ impl LeaderboardFold {
             .await?;
             let upper = i64::try_from(cap).unwrap_or(i64::MAX);
             if !self.started {
-                match leaderboard_checkpoint::load(journal, identity, generation, upper).await {
+                match leaderboard_checkpoint::load(
+                    journal,
+                    identity,
+                    generation,
+                    upper,
+                    self.archive,
+                )
+                .await
+                {
                     Ok(Some((cursor, board)))
                         if board.rules() == self.rules && board.links() == &links =>
                     {
                         self.board = board;
-                        if self.archive {
-                            self.board.archive_weeks();
-                        }
                         self.cursor = cursor;
                         self.saved = cursor;
                     }
@@ -9548,8 +9553,15 @@ impl LeaderboardFold {
         self.board = board;
         let result = match state {
             Ok(state) => {
-                leaderboard_checkpoint::save(journal, identity, generation, self.cursor, &state)
-                    .await
+                leaderboard_checkpoint::save(
+                    journal,
+                    identity,
+                    generation,
+                    self.cursor,
+                    &state,
+                    self.archive,
+                )
+                .await
             }
             Err(_) => Err("checkpoint could not be encoded"),
         };

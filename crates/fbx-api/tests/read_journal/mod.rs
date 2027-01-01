@@ -211,7 +211,7 @@ async fn seed_finished_week(identity: &Client, journal: &Client, tail: i64) {
     });
     identity
         .execute(
-            "INSERT INTO league_week (starts_at, watermark, journal_hash, report)
+            "INSERT INTO league_week_archive (starts_at, watermark, journal_hash, report)
          VALUES ($1, $2, $3, $4)",
             &[&ARCHIVED_WEEK, &tail, &hash, &report.to_string()],
         )
