@@ -63,6 +63,8 @@ REFUSED = {
     "url() to an outside file in app.css": (appended("app.css", "\n.x { background: URL(\"https://example.test/a.png\"); }\n"), 'URL("https://example.test/a.png")'),
     "@import in app.css": (appended("app.css", '\n@import "/vendor/x.css";\n'), '@import "/vendor/x.css"'),
     "a site file named in app.js": (appended("app.js", '\nfetch("/logo.svg");\n'), 'fetch("/logo.svg")'),
+    "a fetch of skill.md in app.js": (appended("app.js", '\nfetch("/skill.md");\n'), 'fetch("/skill.md")'),
+    "a fetch of the full skill.md address in app.js": (appended("app.js", '\nfetch("https://pilot.fbatchex.com/skill.md");\n'), 'fetch("https://pilot.fbatchex.com/skill.md")'),
     "a site file named in app.css": (appended("app.css", "\n/* logo-mono.svg */\n"), "app.css names logo-mono.svg"),
     "import() in app.js": (appended("app.js", '\nimport("/x.js");\n'), 'import("/x.js")'),
     "a Worker in app.js": (appended("app.js", '\nnew Worker("/w.js");\n'), 'new Worker("/w.js")'),

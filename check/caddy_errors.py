@@ -64,6 +64,21 @@ def same_proxy_rules():
     print("PASS: the front and pilot Caddyfiles have the same API proxy, the same error answer and the same 10 s read retry")
 
 
+def forwarded_for_is_the_fronts_view():
+    image = re.findall(r"^COPY --from=caddy:(\d+)\.(\d+)\.\d+@sha256:[0-9a-f]{64} /usr/bin/caddy ", DOCKERFILE.read_text(), re.M)
+    if len(image) != 1 or (int(image[0][0]), int(image[0][1])) < (2, 5):
+        fail("deploy/front/Dockerfile must pin a Caddy from 2.5 on, which replaces a client's X-Forwarded-For unless trusted_proxies names the client")
+    for path in (FRONT, PILOT):
+        text = path.read_text()
+        for pattern, what in (
+            (r"(?m)^\s*(?:trusted_proxies|client_ip_headers)\b", "trusts a client's forwarding headers"),
+            (r"(?im)^\s*(?:header_up|header_down|request_header|header)\b.*x-forwarded-for", "sets X-Forwarded-For itself"),
+        ):
+            if re.search(pattern, text):
+                fail(f"{path.name} {what}; the exchange counts the last X-Forwarded-For entry as the front's own view of the client")
+    print("PASS: the front replaces a client's X-Forwarded-For with the address it saw, so the last entry is the front's view")
+
+
 def caddy_binary(into):
     if shutil.which("docker") is None:
         fail("docker is not installed; the check takes the pinned Caddy binary from its image")
@@ -246,6 +261,7 @@ def cors(caddy, upstream):
 def main():
     wait = retry_after_seconds()
     same_proxy_rules()
+    forwarded_for_is_the_fronts_view()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         binary = work / "caddy"

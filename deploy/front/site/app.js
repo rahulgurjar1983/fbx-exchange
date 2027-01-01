@@ -1177,7 +1177,7 @@
 
   const agentTest = () => MODE === null || certification();
   const agentPromise = () => `Your bot or AI agent gets a funded key with one call and trades BTC/USDT. ${agentTest() ? "Pilot, test money only." : "Pilot."}`;
-  const agentTell = () => `Read https://pilot.fbatchex.com/${["skill", "md"].join(".")} and trade on FbatchEx${agentTest() ? " (test money only)." : "."}`;
+  const agentTell = () => `Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx${agentTest() ? " (test money only)." : "."}`;
 
   function renderAgent() {
     setText("front-agent-promise", agentPromise());

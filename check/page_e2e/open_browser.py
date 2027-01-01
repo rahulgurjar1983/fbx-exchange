@@ -17,6 +17,9 @@ TERMS_LINK = "What we keep and how to ask for deletion"
 TERMS_WORDS = [
     "All money here is test money",
     "no real funds",
+    "Who runs this",
+    "Rahul Gurjar",
+    "Australia",
     "balances may be reset",
     "your email address",
     "password, kept only as a salted hash",
@@ -24,7 +27,6 @@ TERMS_WORDS = [
     "your orders and trades",
     "your IP address, in server logs",
     "the IP addresses each of your API keys was used from",
-    "not a financial service",
     "I did not sign up",
     "If you are not signed in, write your email address in the message",
     "Send feedback",

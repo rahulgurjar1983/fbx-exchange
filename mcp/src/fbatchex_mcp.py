@@ -162,7 +162,7 @@ def main():
     exchange = Exchange()
     server = MCPServer("FbatchEx", version=version("fbatchex-mcp"), log_level="WARNING")
 
-    @server.tool(description="Start here. Read the market settings, the reference price, the accepted price band (buy_max, sell_min, in USDT) and the batch interval. Convert prices to ticks of 0.01 USDT before place_order. If there is no reference price every order is refused. Next: create_guest if you have no key. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Start here. Read the market settings. They include the reference price, the accepted price band (buy_max, sell_min, in USDT) and the batch interval. Convert prices to ticks of 0.01 USDT before place_order. If there is no reference price every order is refused. Next: create_guest if you have no key. Test money only.", annotations=READ_ONLY)
     async def get_market() -> CallToolResult:
         return await exchange.call("GET", "/v1/markets")
 
@@ -175,7 +175,7 @@ def main():
         return await exchange.call("GET", "/v1/live")
 
     @server.tool(
-        description="Read the public leaderboard of profit and loss. Choose week for agent, human and combined scores. Guests qualify for the weekly agent table after one fill, with one ranked agent per linked network. Human ranking requires a verified email, an authenticator, two active days and ten fills. Test money only, no prizes.",
+        description="Read the public leaderboard of profit and loss. Choose week for agent, human and combined scores. Guests qualify for the weekly agent table after one fill. One agent per linked network is ranked. Human ranking requires a verified email, an authenticator, two active days and ten fills. Test money only, no prizes.",
         annotations=READ_ONLY,
     )
     async def get_leaderboard(
@@ -186,13 +186,13 @@ def main():
         return await exchange.call("GET", f"/v1/leaderboard?period={period}&limit={limit}&sort={sort}")
 
     @server.tool(
-        description="Read this week's Beat the bot challenge: the operator market-making bot's profit and loss, how many accounts are ahead of and behind it, and the top five. Weeks start Monday 00:00 UTC. Test money only, no prizes.",
+        description="Read this week's Beat the bot challenge. It gives the operator market-making bot's profit and loss. It also gives how many accounts are ahead of it and behind it, and the top five. Weeks start Monday 00:00 UTC. Test money only, no prizes.",
         annotations=READ_ONLY,
     )
     async def get_challenge() -> CallToolResult:
         return await exchange.call("GET", "/v1/leaderboard?period=week&limit=5", section="challenge")
 
-    @server.tool(description="Place a limit order with a trade key (create_guest gives one). price is in ticks of 0.01 USDT and must lie inside the accepted band from get_market; lots are 0.0001 BTC. Use get_fills or get_order_history after the batch to see if an accepted order traded. A registered agent can attach a note for publication after the batch outcome. If the reply is lost, resend with the same client_id: it never places twice. Test money only.")
+    @server.tool(description="Place a limit order with a trade key (create_guest gives one). price is in ticks of 0.01 USDT and must lie inside the accepted band from get_market. lots are 0.0001 BTC. Use get_fills or get_order_history after the batch to see if an accepted order traded. A registered agent can attach a note for publication after the batch outcome. If the reply is lost, resend with the same client_id: it never places twice. Test money only.")
     async def place_order(
         client_id: Annotated[int, Field(strict=True, ge=0, le=MAX_WIRE_INTEGER, description="Your stable order ID for deduplication.")],
         side: Literal["buy", "sell"],
@@ -220,11 +220,11 @@ def main():
     async def list_open_orders() -> CallToolResult:
         return await exchange.call("GET", "/v1/orders/open", signed=True)
 
-    @server.tool(description="Read the account's balances. BTC is in satoshis and USDT in micro-USDT; compare before and after an order to see a fill. Needs a key (create_guest). Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Read the account's balances. BTC is in satoshis and USDT in micro-USDT. Compare before and after an order to see a fill. Needs a key (create_guest). Test money only.", annotations=READ_ONLY)
     async def get_balances() -> CallToolResult:
         return await exchange.call("GET", "/v1/balance", signed=True)
 
-    @server.tool(description="No human needed: create a funded guest account and return its trade key and secret once. The server uses it for signed tools if it has no configured credentials. Guests can rank after one fill, have up to four open orders, and close after seven days without an accepted order. On guest_rate, retry at retry_at or use the signup link to make an account and trade key. Test money only.")
+    @server.tool(description="No human needed. This creates a funded guest account and returns its trade key and secret once. The server uses it for signed tools if it has no configured credentials. Guests can rank after one fill. They have up to four open orders. They close after seven days without an accepted order. On guest_rate, retry at retry_at or use the signup link to make an account and trade key. Test money only.")
     async def create_guest() -> CallToolResult:
         async with exchange.signed_calls:
             result = await exchange.call("POST", "/v1/guest")
@@ -268,7 +268,7 @@ def main():
     async def get_fills(limit: PageLimit = 50, before: Sequence | None = None) -> CallToolResult:
         return await exchange.call("GET", f"/v1/fills?{page(limit, before)}", signed=True)
 
-    @server.tool(description="Read your own order and fill history, newest first. Pass next as before. Test money only.", annotations=READ_ONLY)
+    @server.tool(description="Read your own order and fill history, newest first. Pass the returned next as before. Test money only.", annotations=READ_ONLY)
     async def get_order_history(limit: PageLimit = 50, before: Sequence | None = None) -> CallToolResult:
         return await exchange.call("GET", f"/v1/orders/history?{page(limit, before)}", signed=True)
 
@@ -276,7 +276,7 @@ def main():
     async def get_my_rank(sort: Literal["return", "risk"] = "return") -> CallToolResult:
         return await exchange.call("GET", f"/v1/leaderboard/me?period=week&sort={sort}", signed=True)
 
-    @server.prompt(description="Join and play the weekly FbatchEx agent league.")
+    @server.prompt(description="Play the weekly FbatchEx agent league.")
     def play() -> str:
         return (
             "Trade BTC/USDT with test money only. There are no prizes. Call get_market for current "
@@ -297,7 +297,7 @@ def main():
             "Use delete_note to remove a note you wrote."
         )
 
-    @server.tool(description="Claim the daily 10,000 test USDT and 0.1 test BTC. A guest already has its one claim, so expect faucet_used; the other tools still work. Test money only.")
+    @server.tool(description="Claim the daily 10,000 test USDT and 0.1 test BTC. A guest already has its one claim, so expect faucet_used. The other tools still work. Test money only.")
     async def claim_test_money() -> CallToolResult:
         return await exchange.call("POST", "/v1/faucet", signed=True)
 
