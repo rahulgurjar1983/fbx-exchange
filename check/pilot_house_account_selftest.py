@@ -559,9 +559,12 @@ def keys(op, env, out, fixture):
            "a key file or key appeared beyond the key-management limit")
     print("PASS: the key-management limit stops a replacement and leaves no half-made file")
 
+    sql(env, "identity", f"DELETE FROM leaderboard_profile a USING leaderboard_profile b WHERE a.account = b.account AND a.ctid > b.ctid; "
+        f"ALTER TABLE leaderboard_profile ADD PRIMARY KEY (account)")
     combined = out / "fresh.json"
     fresh_key = out / "fresh-key.json"
     r = run("house-fresh", "--out", str(combined), "--key", "--key-out", str(fresh_key), "--apply")
+    expect(r.returncode == 0, f"creating with --key exited {r.returncode}: {r.stderr[-300:]}")
     created = json.loads(combined.read_text())
     held = read_key_file(fresh_key)
     expect(r.returncode == 0 and created["account"] == FRESH and [k["id"] for k in active(FRESH)] == [held["id"]]
