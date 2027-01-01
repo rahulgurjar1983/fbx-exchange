@@ -1728,6 +1728,36 @@ page then says "sign-up is paused for today". `stop` works only on the certifica
 production `fbx-exchange key` is refused, so it stops after the lock and says so. Mail that
 bounces after SES took it shows only in SES.
 
+## House accounts
+
+Run from the exchange checkout after the pilot has the updated Kratos admin helper. Use a private
+directory for the credential files. Preview each command by omitting `--apply`. The preview makes
+no connection to the host. Run one creation at a time, outside a rollout or smoke invite update.
+
+```sh
+install -d -m 700 "$HOME/.config/fbx/house-accounts"
+deploy/aws/pilot-ops.sh house-account house-momentum --out "$HOME/.config/fbx/house-accounts/house-momentum.json" --apply
+deploy/aws/pilot-ops.sh house-account house-reverter --out "$HOME/.config/fbx/house-accounts/house-reverter.json" --apply
+deploy/aws/pilot-ops.sh house-account --list
+```
+
+The command signs up through the public browser flow, adds an invite if the host requires one,
+verifies the address through Kratos admin and proves password and TOTP sign-in. The mode-600
+file contains `account`, `email`, `password` and `totp`. It is saved before marking, so keep it
+if the transaction refuses. The command refuses an existing output path. To recover a creation
+that stopped after sign-up, run with `--resume` and a fresh output path. For an existing identity
+this issues a new password, revokes its sessions and reuses its enrolled TOTP when present.
+
+The weekly challenge in `crates/fbx-api/src/leaderboard.rs` uses the lowest account ID among
+visible, non-guest operator accounts with a test-money claim. The mark transaction refuses an
+ID below the lowest current operator so the maker stays the challenge bot. New account IDs
+are drawn by the exchange, so a house account can be created successfully and still refuse
+marking. The read-only list shows the ID suffix, name and UTC account creation time.
+
+To clear the flag for an auxiliary house account, preview with
+`deploy/aws/pilot-ops.sh house-account house-momentum --unmark`, then append `--apply`.
+The unmark transaction protects the lowest operator and leaves the identity available for sign-in.
+
 ## Operator keys and signed records (plan 1zq)
 
 The owner makes these himself, on his own devices; no agent, server or repository ever holds the
