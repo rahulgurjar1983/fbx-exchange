@@ -9,6 +9,7 @@ commit="$3"
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "the rollout id is lower-case letters, digits and dashes" >&2; exit 1; }
 [[ "$image" =~ ^[a-z0-9][a-z0-9.:/-]*/fbx-exchange@sha256:[0-9a-f]{64}$ ]] || { echo "the image is not an fbx-exchange image named by its digest: $image; $usage" >&2; exit 1; }
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "the commit is not 40 lower-case hex digits: $commit; $usage" >&2; exit 1; }
+journal_exclude_dump
 copy_max_s=1800
 replay_max_s=3600
 kill_after_s=10
@@ -19,6 +20,7 @@ replay_pids=256
 role_work_mem=4MB
 role_statement_s=600
 pgc="${FBX_REPLAY_POSTGRES:-fbx-postgres-1}"
+export journal_container="$pgc"
 [[ "$pgc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || { echo "FBX_REPLAY_POSTGRES is not a container name: $pgc" >&2; exit 1; }
 pgdata=/var/lib/postgresql/data
 read_only="-c default_transaction_read_only=on"
@@ -47,7 +49,7 @@ free_kb="$(pg df -Pk "$pgdata" | awk 'NR == 2 { print $4 }')"
 [[ "$size" =~ ^[0-9]+$ && "$wal" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || fail "no journal size ($size), WAL size ($wal) or free disk ($free_kb KB) reading"
 need=$((space_multiple * (size + wal)))
 [ "$((free_kb * 1024))" -ge "$need" ] || fail "the postgres data disk has $free_kb KB free, not at least three times the journal's $size bytes plus the WAL's $wal ($need bytes)"
-before="$(live "SELECT coalesce(max(seq), 0) FROM journal")"
+before="$(journal_read head)"
 [[ "$before" =~ ^[1-9][0-9]*$ ]] || fail "the journal gives no head ($before)"
 dropped() {
   local bad=0
@@ -72,14 +74,17 @@ trap 'exit 143' TERM
 admin "CREATE DATABASE $scratch"
 admin "REVOKE ALL ON DATABASE $scratch FROM PUBLIC"
 copy_started="$(date +%s)"
-docker exec -u postgres -e "PGOPTIONS=$read_only" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_dump -Fc -d journal </dev/null \
+docker exec -u postgres -e "PGOPTIONS=$read_only" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 \
+  pg_dump -Fc -Z 1 --exclude-table-data=journal --lock-wait-timeout="${FBX_ROLLOUT_JOURNAL_LOCK_MS}ms" -d journal </dev/null \
   | docker exec -i -u postgres -e "PGOPTIONS=$restore_options" "$pgc" timeout -k "$kill_after_s" "$copy_max_s" nice -n 19 ionice -c 3 pg_restore --no-owner --no-privileges --single-transaction -d "$scratch" \
   || fail "the copy of the journal into $scratch failed"
-read -r rows first last <<<"$(in_scratch "SELECT count(*) || ' ' || coalesce(min(seq), 0) || ' ' || coalesce(max(seq), 0) FROM journal")"
-[[ "$rows" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ ]] || fail "the copy gives no row count and head"
-read -r source_rows source_first <<<"$(live "SELECT count(*) || ' ' || coalesce(min(seq), 0) FROM journal WHERE seq <= $last")"
-[ "$last" -ge "$before" ] && [ "$rows" = "$source_rows" ] && [ "$first" = "$source_first" ] \
-  || fail "the copy is short: it holds $rows rows from $first to $last, the journal held $source_rows rows from $source_first to $last and its head was $before before the copy"
+first="$(journal_read first)"
+last="$before"
+[[ "$first" =~ ^[1-9][0-9]*$ && "$first" -le "$last" ]] || fail "the journal gives no first row ($first)"
+rows=$((last - first + 1))
+journal_copy "$((first - 1))" "$last" timeout -k "$kill_after_s" "$copy_max_s" \
+  | journal_load_replay "$scratch" "$restore_options" timeout -k "$kill_after_s" "$copy_max_s" > /dev/null \
+  || fail "the copy is short or could not be loaded into $scratch"
 echo "FULL_REPLAY copy $scratch rows $rows first $first last $last head_before $before seconds $(( $(date +%s) - copy_started ))"
 password="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 [[ "$password" =~ ^[0-9a-f]{48}$ ]] || fail "no password could be drawn from /dev/urandom"

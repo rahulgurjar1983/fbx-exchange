@@ -706,10 +706,44 @@ rollback() {
 }
 
 root="$(cd "$here/../.." && pwd)"
+budget_integer() {
+  local value
+  value="$(sed -nE "s/^pub const $1: u(32|64) = ([0-9_]+);$/\\2/p" "$root/crates/fbx-budget/src/lib.rs" | tr -d _)"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$value"
+}
+invoke_host_script() {
+  local name="$1" library="" statement lock rows tail copy wait
+  local -a options=()
+  shift
+  case "$name" in
+    backup | chain | facts | full_replay | pgstate | record | snapshots)
+      library="$here/rollout/journal.sh"
+      if ! statement="$(budget_millis HOST_ROLLOUT_JOURNAL_STATEMENT)" || ! lock="$(budget_millis HOST_ROLLOUT_JOURNAL_LOCK)" \
+        || ! rows="$(budget_integer HOST_ROLLOUT_JOURNAL_ROWS)" || ! tail="$(budget_integer HOST_ROLLOUT_JOURNAL_TAIL_ROWS)" \
+        || ! copy="$(budget_integer HOST_ROLLOUT_JOURNAL_COPY_ROWS)" || ! wait="$(budget_seconds HOST_ROLLOUT_DUMP_WAIT)"; then
+        echo "FAIL: fbx-budget does not define every rollout journal bound" >&2
+        return 1
+      fi
+      options=(env "FBX_ROLLOUT_JOURNAL_STATEMENT_MS=$statement"
+               "FBX_ROLLOUT_JOURNAL_LOCK_MS=$lock" "FBX_ROLLOUT_JOURNAL_ROWS=$rows" "FBX_ROLLOUT_JOURNAL_TAIL_ROWS=$tail"
+               "FBX_ROLLOUT_JOURNAL_COPY_ROWS=$copy" "FBX_ROLLOUT_DUMP_WAIT=$wait")
+      ;;
+    lock)
+      wait="$(budget_seconds HOST_ROLLOUT_DUMP_WAIT)" || { echo "FAIL: fbx-budget does not define HOST_ROLLOUT_DUMP_WAIT" >&2; return 1; }
+      options=(env "FBX_ROLLOUT_DUMP_WAIT=$wait")
+      ;;
+  esac
+  if [ -n "$library" ]; then
+    cat "$library" "$here/rollout/host/$name.sh" | on_host sudo -n "${options[@]}" bash -s -- "$@"
+  else
+    on_host sudo -n ${options[@]+"${options[@]}"} bash -s -- "$@" < "$here/rollout/host/$name.sh"
+  fi
+}
 host_script() {
   local name="$1" out
   shift
-  out="$(on_host sudo -n bash -s -- "$@" < "$here/rollout/host/$name.sh")" || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh exited non-zero"; }
+  out="$(invoke_host_script "$name" "$@")" || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh exited non-zero"; }
   [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh did not finish: its last line is not DONE"; }
   printf '%s\n' "$out"
 }
@@ -1130,10 +1164,15 @@ unread() {
   unread_rows
   echo "UNREAD $others"
 }
-budget_seconds() {
+budget_millis() {
   local ms
   ms="$(sed -nE "s/^pub const $1: Duration = ms\(([0-9_]+)\);\$/\1/p" "$here/../../crates/fbx-budget/src/lib.rs" | tr -d _)"
   [[ "$ms" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$ms"
+}
+budget_seconds() {
+  local ms
+  ms="$(budget_millis "$1")" || return
   echo $((ms / 1000))
 }
 tidy_host() {
@@ -1586,7 +1625,7 @@ probe_host() {
       *) args=() ;;
     esac
     rc=0
-    out="$(on_host sudo -n bash -s -- "${args[@]}" < "$here/rollout/host/$name.sh" 2>&1)" || rc=$?
+    out="$(invoke_host_script "$name" "${args[@]}" 2>&1)" || rc=$?
     if [ "$name" = pgstate ]; then head="$(sed -nE 's/^J_HEAD ([0-9]+)$/\1/p' <<<"$out")"; fi
     if [ "$name" = facts ]; then signup="$(sed -nE 's/^FACT open_registration (.*)$/\1/p' <<<"$out")"; fi
     echo "== $name.sh ${args[*]} (exit $rc)"

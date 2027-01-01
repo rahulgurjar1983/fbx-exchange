@@ -157,7 +157,9 @@ def the_backup_chain():
         gap = [facts[0], {**facts[1], "from": 6, "first_seq": 7}]
         need(any("fetch every backup between" in p for p in jr.backup_chain(gap)[0]), "a gap between backups is refused")
     backup = (ROOT / "deploy" / "aws" / "rollout" / "host" / "backup.sh").read_text()
-    need('copy="$d/journal-rows-from-$from.copy"' in backup and "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $from ORDER BY seq)" in backup,
+    helper = (ROOT / "deploy" / "aws" / "rollout" / "journal.sh").read_text()
+    need('copy="$d/journal-rows-from-$from.copy"' in backup and 'journal_copy "$copy_from" "$head"' in backup
+         and "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $2 AND seq <= $3 ORDER BY seq)" in helper,
          "the host backup writes journal-rows-from-<from>.copy with the columns the restore copies back")
     need("journal-except-journal-rows.dump" in backup and '"$d/$db.dump"' in backup, "the host backup writes the dumps the restore reads")
 

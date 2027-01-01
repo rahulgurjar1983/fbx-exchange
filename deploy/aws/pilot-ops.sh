@@ -33,16 +33,23 @@ known_command() {
   esac
 }
 
-to_host() {
-  local config known ip rc=0
+host_transport() {
+  local config known ip
   command -v ssh >/dev/null || { echo "ssh is required" >&2; exit 1; }
   config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
   known="$config/pilot-exchange-known_hosts"
   [ -s "$known" ] || { echo "$known is missing: it pins the pilot host's address and key" >&2; exit 1; }
   ip="$(awk '{print $1}' "$known" | sort -u)"
   [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "$known does not name one IPv4 address" >&2; exit 1; }
-  ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@" < "$ops_source" || rc=$?
+  transport=(ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$config/try-host-ssh" "admin@$ip" sudo -n bash -s -- "$@")
+}
+
+to_host() {
+  local rc=0
+  local -a transport
+  host_transport "$@"
+  "${transport[@]}" < "$ops_source" || rc=$?
   if [ "$rc" = 255 ]; then
     case "$1" in
       house-*) echo "FAIL: the connection to the pilot host failed or was lost during house-account" >&2 ;;
@@ -1292,8 +1299,14 @@ format2_file() {
   echo "placed /var/lib/fbx/format2-step.json in the exchange's data directory, mode 600, owner $user; the next start with format2_step on reads it"
 }
 
+release_dump_lock() {
+  if [ -n "${lock_write:-}" ]; then exec {lock_write}>&-; fi
+  if [ -n "${lock_pid:-}" ]; then wait "$lock_pid" || true; fi
+}
+
 journal_dump() {
   local out="" rate="$dump_rate" apply=no tool bytes base db name f health
+  local lock_pid="" lock_write="" ready
   local -a parts
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1328,8 +1341,18 @@ journal_dump() {
     echo "run it with --apply"
     return
   fi
-  trap 'rm -f -- "${parts[@]}"' EXIT
+  trap 'release_dump_lock; rm -f -- "${parts[@]}"' EXIT
   python3 -I "$tool" health --url "$health" || exit 1
+  local -a transport
+  host_transport journal-dump-lock
+  coproc DUMP_LOCK { exec "${transport[@]}"; }
+  lock_pid=$!
+  lock_write="${DUMP_LOCK[1]:-}"
+  [ -n "$lock_write" ] && [ -n "${DUMP_LOCK[0]:-}" ] || fail "the session holding the journal dump lock did not start"
+  { cat -- "$ops_source" >&"$lock_write"; } 2>/dev/null || fail "the host session for the journal dump lock ended before it read its script"
+  if ! IFS= read -r ready <&"${DUMP_LOCK[0]}" || [ "$ready" != "DUMP_LOCK held" ]; then
+    fail "the host did not grant the journal dump lock"
+  fi
   for db in identity kratos journal; do
     name="$db.dump"
     [ "$db" != journal ] || name=journal-except-journal-rows.dump
@@ -1338,14 +1361,30 @@ journal_dump() {
   done
   to_host journal-dump-rows "$bytes" | python3 -I "$tool" receive-rows --out "$out.part" --facts "$base.facts.part" --rate "$bytes" --health "$health" \
     || fail "the journal's rows did not arrive whole; nothing was written on the host; run it again"
+  kill -0 "$lock_pid" 2>/dev/null || fail "the host session holding the journal dump lock ended"
   python3 -I "$tool" finish --out "$out" --rate "$bytes"
+  release_dump_lock
   trap - EXIT
+}
+
+journal_dump_shared() {
+  exec 8>>"$release_lock.journal-dump"
+  flock -s -n 8 || fail "a release is acquiring $release_lock; the journal dump does not start during a release"
+  [ ! -e "$release_lock" ] || fail "a release is open ($release_lock is held); the journal dump does not start during a release"
+}
+
+journal_dump_hold() {
+  exec 9>>"$release_lock.journal-dump-owner"
+  flock -x -n 9 || fail "a journal dump is already running"
+  journal_dump_shared
+  printf '%s\n' 'DUMP_LOCK held'
+  IFS= read -r _ || true
 }
 
 dump_setup() {
   local project="${FBX_PROJECT:-fbx}"
   [[ "$project" =~ ^fbx(-jr-[0-9]{8}t[0-9]{6}z-[0-9a-f]{6})?$ ]] || fail "FBX_PROJECT is fbx or a journal rehearsal's fbx-jr-<time>-<random>, not $project"
-  [ ! -e "$release_lock" ] || fail "a release is open ($release_lock is held); the journal dump does not start during a release"
+  journal_dump_shared
   postgres="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=postgres)"
   [[ "$postgres" =~ ^[0-9a-f]+$ ]] || fail "not one running postgres container in project $project"
   docker exec -u postgres "$postgres" sh -c 'command -v nice && command -v ionice && command -v renice && command -v psql && command -v pg_dump' >/dev/null \
@@ -1470,6 +1509,10 @@ if [ -n "$ops_source" ]; then
   to_host "$@"
 else
   case "${1-}" in
+    journal-dump-lock)
+      [ "$#" = 1 ] || fail "$dump_usage"
+      journal_dump_hold
+      exit ;;
     journal-dump-rows)
       [ "$#" = 2 ] && [[ "$2" =~ ^[1-9][0-9]{4,8}$ ]] || fail "$dump_usage"
       journal_dump_rows "$2" </dev/null

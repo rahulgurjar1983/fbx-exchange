@@ -1398,6 +1398,39 @@ last row; then run U2 and U3 again by hand and the same `all` command. C2 also p
 every resume until W8 has ended; U6 stops any earlier watcher before it arms a new one, and a refused
 U6, C2 or W8, or an `all` run that stops before W8 ends, stops the watcher on the host.
 
+#### The rollout's journal reads
+
+On 2027-01-01 the record's `J_GEN` statement read all 11.5 million journal rows, twice per rollout.
+IO pressure rose to 91% and the writer broke its 2 s bound five times (plan 1zzo). Now every read of
+the live journal by a rollout host script goes through `deploy/aws/rollout/journal.sh`. It reads by
+an index key range or a limited index walk, never the whole table. Each session is read-only and
+runs with `statement_timeout` `HOST_ROLLOUT_JOURNAL_STATEMENT` and `lock_timeout`
+`HOST_ROLLOUT_JOURNAL_LOCK`, with sequential scans off, at nice 19 and idle IO class.
+`check/rollout_journal_selftest.py` fails CI if any of these statements plans a `Seq Scan` on the
+journal, or if a host script holds journal SQL outside the helper.
+
+What the record now says:
+
+- `J_GEN` lists the generations of the start records (`launch`, `format_upgrade`,
+  `region_loss_recovery`) and the head row's generation.
+- `J_HEAD <head> count <n>` adds the rows above the archive walk's `through` to `through`. A walk
+  that lags more than `HOST_ROLLOUT_JOURNAL_TAIL_ROWS` rows gives `count over-budget`, and the rollout
+  stops before it changes anything. Check the archive walk (`pilot-ops.sh status`) first.
+- `SEG max_last <n>` holds no segment count any more.
+- `ORDERS_WINDOW first <seq> head <seq>` names the rows that `OPEN_GTC_ORDERS` and
+  `JOURNAL_ACCOUNTS_OPENED` were replayed from: the last `HOST_ROLLOUT_JOURNAL_ROWS` rows.
+
+A journal dump and a rollout never run together. `pilot-ops.sh journal-dump --apply` holds a `flock`
+on `/opt/fbx/release.lock.journal-dump` from its own ssh session for the whole dump. The kernel drops
+the lock when that session ends, so a lock is never left behind. The empty file can stay. The dump
+refuses while `release.lock` exists. A rollout waits up to `HOST_ROLLOUT_DUMP_WAIT` for a running
+dump. Then it stops before it reads anything, with `STOP journal-dump: ...` or
+`LOCK refused: a journal dump is running`. Run it again after the dump.
+
+To check a plan on the live database by hand, print a statement with
+`FBX_ROLLOUT_JOURNAL_ROWS=24000 FBX_ROLLOUT_JOURNAL_TAIL_ROWS=200000 bash -c '. deploy/aws/rollout/journal.sh; journal_statement record'`
+and run it after `EXPLAIN` in a read-only session on the host.
+
 W8 polls `GET /v1/live` from this box through the play and writes the outage to `w8-outage.txt` and
 the record file: the downtime (the sum of the gaps between an answer that is not 200 and the next 200),
 the number of gaps, and the span (first failed answer to last 200). No bound is enforced, because no

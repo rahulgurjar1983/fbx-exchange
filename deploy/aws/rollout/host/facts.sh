@@ -1,6 +1,7 @@
 set -euo pipefail
 id="${1:?usage: facts.sh <rollout id>}"
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "the rollout id is lower-case letters, digits and dashes" >&2; exit 1; }
+journal_exclude_dump
 log="/var/tmp/fbx-$id/watch.log"
 exch=fbx-exchange-1
 pgq() { docker exec -u postgres fbx-postgres-1 psql -X -At -v ON_ERROR_STOP=1 -d "$1" -c "$2" </dev/null; }
@@ -63,11 +64,15 @@ pruned="$(sed -nE 's/^FBX_PRUNED_SNAPSHOTS=(.*)$/\1/p' <<<"$env")"
 echo "FACT pruned_snapshots ${pruned:-unset}"
 position="$(sed -nE 's/^FBX_BACKUP_POSITION=(.*)$/\1/p' <<<"$env")"
 echo "FACT backup_position ${position:-verifier}"
-newest="$(pgq journal "SELECT line::jsonb->'body'->>'format' FROM journal WHERE kind = 'snapshot' ORDER BY seq DESC LIMIT 1")"
+newest="$(journal_read snapshot_format)"
 echo "FACT newest_snapshot_format ${newest:-none}"
 echo "FACT lease $(pgq journal 'SELECT epoch || chr(124) || holder FROM lease')"
-starts="$(pgq journal "SELECT encode(generation, 'hex') || chr(9) || line FROM journal WHERE kind IN ('launch', 'format_upgrade', 'region_loss_recovery') ORDER BY seq")"
-newest="$(pgq journal "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")"
+starts="$(journal_read starts)"
+if [ -n "$starts" ] && [ "$(printf '%s\n' "$starts" | wc -l)" -gt "$FBX_ROLLOUT_JOURNAL_ROWS" ]; then
+  echo "FAIL: rollout generation starts exceeded the indexed evidence budget" >&2
+  exit 1
+fi
+newest="$(journal_read generation)"
 rules="$(python3 -I -c '
 import json, re, sys
 MAINNET_RAILS = {"BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"}
@@ -109,7 +114,8 @@ echo "FACT journal_rules $rules"
 pilots="$(tr ',' '\n' <<<"$rules" | sed -nE "s/^([0-9a-f]{32}):pilot$/'\1'/p" | paste -sd, -)"
 count=0
 if [ -n "$pilots" ]; then
-  count="$(pgq journal "SELECT count(*) FROM journal WHERE kind = 'attempt_resolved' AND line::jsonb #>> '{body,outcome}' = 'not_paid' AND encode(generation, 'hex') IN ($pilots)")"
+  count="$(journal_read not_paid "$pilots")"
+  [[ "$count" =~ ^[0-9]+$ ]] || { echo "FAIL: rollout withdrawal resolutions exceeded the indexed evidence budget" >&2; exit 1; }
 fi
 echo "FACT ambiguous_not_paid $count"
 echo "FACT identity_migrations $(pgq identity 'SELECT string_agg(version::text, chr(44) ORDER BY version) FROM refinery_schema_history')"
