@@ -35,7 +35,7 @@ URL_VALUE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 AWS_REAL = ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE",
             "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
 PRIVATE_DIRS = (".aws", ".ssh", ".config/fbx", ".cloudflared")
-HEARTBEAT = ("clock_sample", "seal", "seal_skipped", "outcome", "order_expired", "balance", "snapshot", "segment_confirmed")
+HEARTBEAT = ("clock_sample", "seal", "seal_skipped", "outcome", "order_expired", "fee_released", "balance", "snapshot", "segment_confirmed")
 STEP_FILE_IN = "/var/lib/fbx/" + format2_step.FILE
 EXPIRY_DAYS = 1
 SEGMENT_KEEP_DAYS = 3
