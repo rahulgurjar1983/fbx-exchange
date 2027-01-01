@@ -21,7 +21,7 @@ SCRIPT = AWS / "pilot-ops.sh"
 HOST = "203.0.113.10"
 MID = 10_000_000
 BOOK_MAX = 190
-WANT = ["O.1", "O.2", "O.3", "O.4", "O.5", "O.6"]
+WANT = ["O.1", "O.2", "O.3", "O.4", "O.5", "O.6", "O.6a"]
 SSH = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_SSH_LOG"
 while [ "$#" -gt 0 ] && [ "$1" != sudo ]; do shift; done
@@ -280,6 +280,21 @@ def pause(op, stack):
     pil.check("O.5", "sign_up_stays_paused_past_midnight_until_resumed_and_the_days_count_comes_back", problems)
 
 
+def health_format(op):
+    problems = []
+    r = op.run("health")
+    if r.returncode != 0:
+        problems.append(f"health exited {r.returncode}: {r.stderr[-500:]}")
+    found = re.search(r"^format\s+head generation is record format ([0-9]+|none), last seal rule version ([0-9]+|none)$", r.stdout, re.MULTILINE)
+    if found is None:
+        problems.append(f"no line says the head generation's record format and the last seal's rule version: {r.stdout[-400:]}")
+    else:
+        fmt = sql(op.stack, "journal", "SELECT coalesce(line::jsonb ->> 'fmt', '1') FROM journal ORDER BY seq DESC LIMIT 1")
+        if found.group(1) != fmt:
+            problems.append(f"health says record format {found.group(1)}, the journal's last line says {fmt}")
+    pil.check("O.6a", "health_shows_the_head_generations_record_format_and_the_last_seals_rule_version", problems)
+
+
 def health(op):
     problems = []
     r = op.run("health")
@@ -345,6 +360,7 @@ def run(stack, tmp, keys):
     pause(op, stack)
     leaderboard_commands(op, stack, mallory, bob)
     health(op)
+    health_format(op)
     told = "\n".join(op.said)
     shown = [line for line in told.splitlines() if re.search(r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z]", line)]
     if shown or any(user["address"].split("@")[0] in told for user in (mallory, bob)):

@@ -63,6 +63,12 @@
     fail_msg: "pruned_snapshots must be true or false, not {{ pruned_snapshots | default('') | to_json }}"
     quiet: true
 
+- name: format3_switch, when given, is true or false, so a typo can never start record format 3 (spec 1zzk section 12)
+  ansible.builtin.assert:
+    that: format3_switch is not defined or (format3_switch | string) in ['true', 'false', 'True', 'False']
+    fail_msg: "format3_switch must be true or false, not {{ format3_switch | default('') | to_json }}"
+    quiet: true
+
 - name: The book's open-order limit, 190 unless the play names one (spec 1zu section 13)
   ansible.builtin.set_fact:
     pilot_book_open_max: "{{ book_open_max | default(190) }}"

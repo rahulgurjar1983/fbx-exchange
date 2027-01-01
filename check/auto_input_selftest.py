@@ -42,7 +42,7 @@ def module_reviewed_problems(root):
     for name in ("stack-unit", "sshd", "chrony", "resolver", "host-commands:anything"):
         if not reviewed(name):
             problems.append(f"{name!r} should be reviewed")
-    for name in ("record-format", "record-format:compressed_snapshots", "future-stop", "pilot-settings:account_open_max", "first-backup"):
+    for name in ("format-switch", "record-format", "record-format:compressed_snapshots", "future-stop", "pilot-settings:account_open_max", "first-backup"):
         if reviewed(name):
             problems.append(f"{name!r} should block")
     return problems
@@ -567,6 +567,14 @@ def main():
         check("a_sign_up_neither_open_nor_invited_stops", plan(repo, base, tmp, "signup", lambda r: settings(r, sign_up="everyone"), ["sign-up"], exact=True))
         check("a_changed_standing_limit_stops",
               plan(repo, base, tmp, "limit", lambda r: settings(r, account_open_max=30), ["pilot-settings:account_open_max"], exact=True))
+        check("turning_the_format_switch_on_is_a_blocking_format_switch_stop",
+              plan(repo, base, tmp, "switch-on", lambda r: settings(r, format3_switch=True), ["format-switch"], exact=True))
+        on = prepare(repo, base, "switch-was-on", lambda r: settings(r, format3_switch=True))
+        check("turning_the_format_switch_off_again_is_a_blocking_format_switch_stop",
+              plan(repo, on, tmp, "switch-off", lambda r: settings(r, format3_switch=False),
+                   ["format-switch", "removed-setting:FBX_FORMAT3_SWITCH"], exact=True))
+        check("a_format_switch_left_false_is_no_stop",
+              auto_notes(repo, base, tmp, "switch-false", lambda r: settings(r, format3_switch=False), ()))
         check("an_unknown_stop_name_blocks", module_reviewed_problems(ROOT)
               + plan(repo, base, tmp, "unknown-extra", lambda r: (stack_unit(r), settings(r, account_open_max=30)),
                      ["pilot-settings:account_open_max"], exact=True))

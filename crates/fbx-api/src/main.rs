@@ -74,6 +74,10 @@
 //!   both forms, so it can change at any restart; a release before plan 1zz S1a reads only the
 //!   old key. The start prints `start: from the snapshot at <position>, <n> passed over` (with
 //!   each one passed over and why), or `start: from the launch, ...`, and the setting.
+//! - Optional: `FBX_FORMAT3_SWITCH`, `true` or `false` (default `false`): `true` lets a start that
+//!   finds a record format 2 head start the first record format 3 generation when the preflight
+//!   passes, and says why when it does not (spec 1zzk section 12). Off or unset, a start is what
+//!   it was. The switch is one way; `false` on a format 3 head starts it as it is.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms, or a Money v0
 //!   mainnet journal's (plan 1zzh V18) (spec 1z): an owner-only JSON file of `operators`,
 //!   `rails`, and `money_v0` on a Money v0 launch. An empty journal is launched at record format
@@ -310,6 +314,7 @@ struct Settings {
     order_window: u64,
     compressed_snapshots: bool,
     pruned_snapshots: bool,
+    format3_switch: bool,
 }
 
 fn launch_beside(
@@ -879,6 +884,15 @@ impl Settings {
                 Some(other) => {
                     return Err(format!(
                         "FBX_PRUNED_SNAPSHOTS must be true or false, not {other:?}"
+                    ));
+                }
+            },
+            format3_switch: match setting("FBX_FORMAT3_SWITCH")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_FORMAT3_SWITCH must be true or false, not {other:?}"
                     ));
                 }
             },
@@ -2279,6 +2293,7 @@ async fn start_writer(
     store: SegmentStore,
     clock: &Arc<SystemClock>,
     start: launch_terms::Start,
+    format3_switch: bool,
 ) -> Result<Writer, String> {
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
@@ -2289,6 +2304,9 @@ async fn start_writer(
         health.synced.then_some((now, health.error_ns))
     };
     match start {
+        launch_terms::Start::AsBefore if format3_switch => {
+            Writer::start_switching_stamped(db, store, generation, now, error_ns, stamp).await
+        }
         launch_terms::Start::AsBefore => {
             Writer::start_stamped(db, store, generation, now, error_ns, stamp).await
         }
@@ -2432,7 +2450,7 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let mut writer = Box::pin(start_writer(db, store, &clock, start))
+    let mut writer = Box::pin(start_writer(db, store, &clock, start, s.format3_switch))
         .await?
         .with_archive_breach_marker(&s.data_dir)
         .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;

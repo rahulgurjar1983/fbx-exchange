@@ -199,6 +199,7 @@ pub struct Writer {
     queued_max: usize,
     compressed_snapshots: bool,
     pruned_snapshots: bool,
+    format_switch: FormatSwitch,
 }
 
 enum StartupAudit {
@@ -301,12 +302,63 @@ mod stop {
     }
 }
 
+/// The settlement house of the format switch: the keyless trading account of the 16 bytes
+/// `fbx-settle-house`, outside the ledgers' `ff` range (spec 1zzk section 12, rule 55).
+pub const SETTLEMENT_HOUSE: AccountId = AccountId::new(u128::from_be_bytes(*b"fbx-settle-house"));
+
+/// What a start did about the record format switch (spec 1zzk section 12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatSwitch {
+    /// The start was not asked to switch.
+    Off,
+    /// The start was asked to switch and the head generation is already record format 3.
+    AlreadyFormat3,
+    /// A preflight check failed before any write; the start went on in its own format.
+    Refused {
+        /// The failed check: `head-format`, `terms`, `pending-seal`, `reader-floor` or
+        /// `append-grant`.
+        check: &'static str,
+        /// Why it failed.
+        reason: String,
+    },
+    /// The start opened the settlement house, appended the `format_upgrade` and snapshotted.
+    Switched,
+}
+
+impl FormatSwitch {
+    /// The one start line the outcome earns, or `None` when nothing was asked.
+    #[must_use]
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::AlreadyFormat3 => {
+                Some("format switch: the head generation is already record format 3".to_owned())
+            }
+            Self::Refused { check, reason } => Some(format!(
+                "format switch refused: {check}: {reason}; starting on record format 2"
+            )),
+            Self::Switched => Some(
+                "format switch: record format 3 started, settlement house opened, snapshot written"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+fn refused(check: &'static str, reason: &str) -> FormatSwitch {
+    FormatSwitch::Refused {
+        check,
+        reason: reason.to_owned(),
+    }
+}
+
 /// How a start begins: from snapshots or from the launch, with format 2's custody terms, and
 /// with the clock its confirmations are stamped by.
 struct Begin {
     use_snapshots: bool,
     custody: Option<Custody>,
     stamp: Option<Box<Stamp>>,
+    format_switch: bool,
 }
 
 /// The most outcomes one [`Writer::published`] call returns.
@@ -384,6 +436,7 @@ impl Writer {
                 use_snapshots: true,
                 custody: None,
                 stamp: None,
+                format_switch: false,
             },
         ))
         .await
@@ -416,6 +469,7 @@ impl Writer {
                 use_snapshots: true,
                 custody: Some(custody),
                 stamp: None,
+                format_switch: false,
             },
         ))
         .await
@@ -450,6 +504,7 @@ impl Writer {
                 use_snapshots: true,
                 custody: Some(custody),
                 stamp: Some(Box::new(stamp)),
+                format_switch: false,
             },
         ))
         .await
@@ -480,6 +535,7 @@ impl Writer {
                 use_snapshots: false,
                 custody: None,
                 stamp: None,
+                format_switch: false,
             },
         ))
         .await
@@ -510,6 +566,7 @@ impl Writer {
                 use_snapshots: true,
                 custody: None,
                 stamp: Some(Box::new(stamp)),
+                format_switch: false,
             },
         ))
         .await
@@ -541,11 +598,132 @@ impl Writer {
                 use_snapshots: false,
                 custody: None,
                 stamp: Some(Box::new(stamp)),
+                format_switch: false,
             },
         ))
         .await
     }
 
+    /// [`Writer::start_stamped`] with the format switch asked for (spec 1zzk section 12): a start
+    /// that finds a record format 2 head, rail-free USDT-faucet terms, no batch pending its
+    /// outcome, a database reader floor above 27 and the format-3 append grant, opens the
+    /// settlement house, appends the `format_upgrade` alone in its own transaction as `generation`
+    /// and writes an encoding-6 snapshot. Any failed check leaves the journal as it was, starts in
+    /// format 2 and says so in [`Writer::format_switch`]. A format 3 head starts as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_stamped`], and on a failure after the preflight passed.
+    pub async fn start_switching_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
+                format_switch: true,
+            },
+        ))
+        .await
+    }
+
+    /// What this start did about the format switch.
+    #[must_use]
+    pub const fn format_switch(&self) -> &FormatSwitch {
+        &self.format_switch
+    }
+
+    async fn switch_if_asked(
+        &mut self,
+        asked: bool,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<(), WriterError> {
+        if asked {
+            self.format_switch = self.switch_format(generation, now).await?;
+            if let Some(line) = self.format_switch.line() {
+                eprintln!("{line}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn switch_format(
+        &mut self,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<FormatSwitch, WriterError> {
+        match self.chain.format() {
+            RecordFormat::Three => return Ok(FormatSwitch::AlreadyFormat3),
+            RecordFormat::Two => {}
+            RecordFormat::One => {
+                return Ok(refused(
+                    "head-format",
+                    "the head generation is record format 1",
+                ));
+            }
+        }
+        let Some(terms) = self.book.ledgers.as_ref().map(|l| l.terms().clone()) else {
+            return Ok(refused("terms", "the exchange holds no custody terms"));
+        };
+        if !terms.rails().is_empty() {
+            return Ok(refused("terms", "the terms name a rail"));
+        }
+        if !terms
+            .faucet_assets()
+            .is_some_and(|assets| assets.contains(&Asset::Usdt))
+        {
+            return Ok(refused("terms", "the terms do not enable the USDT faucet"));
+        }
+        if self.book.is_sealed() {
+            return Ok(refused(
+                "pending-seal",
+                "a sealed batch waits for its outcome",
+            ));
+        }
+        if let Some((check, reason)) = self.db.format_3_gap().await? {
+            return Ok(refused(check, reason));
+        }
+        if !self.engine().has_account(SETTLEMENT_HOUSE) {
+            let opened = self
+                .handle(Request::OpenAccount(SETTLEMENT_HOUSE), now, None)
+                .await?;
+            if opened.answer.reply != Reply::Done {
+                return Err(WriterError::unexpected(
+                    "the settlement house could not be opened",
+                ));
+            }
+        }
+        let (chain, record) =
+            self.chain
+                .upgrade_options(generation, now, &terms, SETTLEMENT_HOUSE)?;
+        let mut options = Options::new(SETTLEMENT_HOUSE, record.time);
+        if let Some(last) = self.book.confirmed.last {
+            options.confirm(last);
+        }
+        check(&mut self.db, Threshold::Commit).await?;
+        let latch = self.stop.latch();
+        self.db.append(std::slice::from_ref(&record)).await?;
+        self.book.note_record_time(record.time);
+        self.book.options = Some(options);
+        self.chain = chain;
+        self.stop.unlatch(latch);
+        self.snapshot(now).await?;
+        Ok(FormatSwitch::Switched)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one start-up sequence")]
     async fn begin(
         mut db: JournalDb,
         store: SegmentStore,
@@ -558,6 +736,7 @@ impl Writer {
             use_snapshots,
             custody,
             stamp,
+            format_switch,
         } = options;
         db.renew().await?;
         let restored = if use_snapshots {
@@ -638,6 +817,7 @@ impl Writer {
             queued_max: fbx_budget::QUEUED_MAX,
             compressed_snapshots: false,
             pruned_snapshots: false,
+            format_switch: FormatSwitch::Off,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -648,6 +828,9 @@ impl Writer {
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
+        writer
+            .switch_if_asked(format_switch, generation, now)
+            .await?;
         writer.recover_options(now).await?;
         Ok(writer)
     }
