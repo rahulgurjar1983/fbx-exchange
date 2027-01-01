@@ -875,7 +875,7 @@ async fn the_step_file_parses_into_the_terms_and_the_signed_funding() {
         "an unsigned body is refused"
     );
     assert!(Format2Step::parse(b"{}").is_err(), "both keys are needed");
-    assert!(Format2Step::parse(b"not json").is_err());
+    Format2Step::parse(b"not json").expect_err("bytes that are not JSON are refused");
 }
 
 #[tokio::test]
