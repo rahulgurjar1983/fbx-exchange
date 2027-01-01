@@ -5,9 +5,9 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
     Key, MINUTE_SEALS, ManualClock, MarketClock, Page, RecordFormat, Server, UtcMicros,
-    archived_to_the_head, band_traders, connect, leaderboard_at_the_head, market_clock, order,
-    outcomes_and_clears, page_server, ticking, to_the_next_minute_seal, unhex, until_market_read,
-    until_outcomes,
+    align_to_a_seal, archived_to_the_head, band_traders, connect, leaderboard_at_the_head,
+    market_clock, order, outcomes_and_clears, page_server, ticking, to_the_next_minute_seal, unhex,
+    until_market_read, until_outcomes,
 };
 
 async fn guest(s: &Server, clock: &Arc<ManualClock>) -> Key {
@@ -31,6 +31,7 @@ async fn agent_league_waits_for_the_clear_ranks_one_guest_per_network_and_allows
         (status, &profile["agent"]["name"]),
         (200, &json!("Auction-Owl"))
     );
+    align_to_a_seal(&s, &clock, &feed).await;
 
     let admin = connect(&s.parts.journal_admin).await;
     for (n, key) in [(30, &first), (40, &second)] {
