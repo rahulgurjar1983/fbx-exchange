@@ -80,6 +80,19 @@ pub struct Replayed {
     pub held_max: usize,
 }
 
+/// What a start's replay read (plan 1zzp).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartReplay {
+    /// The records replayed: from the launch, or after the record the snapshot covers.
+    pub rows: u64,
+    /// The most records the replay held at once.
+    pub held_max: usize,
+    /// The progress lines the start printed, in order.
+    pub progress: Vec<String>,
+    /// The position the snapshot the start wrote covers, if it wrote one.
+    pub snapshot: Option<Position>,
+}
+
 /// Replays the whole journal `db` reads from its launch, holding no lease and writing nothing.
 ///
 /// It is [`replay_from_launch_windowed`] with pages of [`fbx_budget::RECORDS_PAGE`] records and
@@ -112,57 +125,115 @@ pub async fn replay_from_launch_windowed(
     page: usize,
     lookahead: usize,
 ) -> Result<Replayed, WriterError> {
-    let mut window = Window {
-        records: VecDeque::new(),
-        after: 0,
-        done: false,
-        page: page.max(1),
-        held_max: 0,
-    };
-    let want = lookahead.saturating_add(1);
-    window.fill(db, want.max(2)).await?;
+    let mut window = Window::new(0, page, lookahead, Hold::Unleased);
+    window.fill_to(db, window.want.max(2)).await?;
     let launch: Vec<Record> = window.records.iter().take(2).cloned().collect();
     let (chain, book, used) = launch_state(&launch)?;
-    let mut generations = BTreeSet::new();
-    let mut records = 0_u64;
-    for r in window.records.drain(..launch.len()) {
-        generations.insert(r.position.generation());
-        records = records.saturating_add(1);
-    }
+    let mut read = Read::default();
+    read.took(window.records.drain(..launch.len()), false);
     let mut state = Replaying::after(chain, book, used)?;
-    loop {
-        window.fill(db, want).await?;
-        if window.records.is_empty() {
-            break;
-        }
-        let held = window.records.make_contiguous();
-        let taken = state.step(held, 0, &mut Unleased(db)).await?;
-        for r in window.records.drain(..taken) {
-            generations.insert(r.position.generation());
-            records = records.saturating_add(1);
-        }
-    }
+    window.replay(db, &mut state, &mut read).await?;
     state.finish();
     Ok(Replayed {
-        records,
-        generations: generations.len(),
+        records: read.records,
+        generations: read.generations.len(),
         held_max: window.held_max,
     })
 }
 
+/// Replays the journal `db` reads from its launch through the window a start reads under its
+/// lease (plan 1zzp), or answers `None` if the journal is empty.
+///
+/// It is [`replay_from_launch_windowed`]'s replay, paced by the lease and printing its progress.
+pub(crate) async fn start_from_launch(
+    db: &mut JournalDb,
+) -> Result<Option<(Chain, Book, StartReplay)>, WriterError> {
+    let mut window = Window::leased(1);
+    window.fill_to(db, window.want.max(2)).await?;
+    if window.records.is_empty() {
+        return Ok(None);
+    }
+    let launch: Vec<Record> = window.records.iter().take(2).cloned().collect();
+    let (chain, book, used) = launch_state(&launch)?;
+    let mut read = Read::default();
+    read.took(window.records.drain(..launch.len()), true);
+    let mut state = Replaying::after(chain, book, used)?;
+    window.replay(db, &mut state, &mut read).await?;
+    let (chain, book) = state.finish();
+    Ok(Some((chain, book, read.start(window.held_max))))
+}
+
+/// Replays the records `window` reads after the state `chain` and `book` hold, as a start from
+/// a snapshot does (spec 1 Records 6) under its lease, printing its progress (plan 1zzp).
+/// `used` holds the generations the journal holds before them.
+pub(crate) async fn start_after(
+    db: &mut JournalDb,
+    mut window: Window,
+    chain: Chain,
+    book: Book,
+    used: BTreeSet<Generation>,
+) -> Result<(Chain, Book, StartReplay), WriterError> {
+    let mut read = Read::default();
+    let mut state = Replaying::after(chain, book, used)?;
+    window.replay(db, &mut state, &mut read).await?;
+    let (chain, book) = state.finish();
+    Ok((chain, book, read.start(window.held_max)))
+}
+
+/// How a window holds the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Under the writer's lease: a check before each page and each bounded step.
+    Lease,
+    /// Under no lease: each step only noted in the trace.
+    Unleased,
+}
+
 /// The records a windowed replay holds: from the next transaction's first on.
-struct Window {
+pub(crate) struct Window {
     records: VecDeque<Record>,
     after: u64,
     done: bool,
     page: usize,
+    want: usize,
     held_max: usize,
+    hold: Hold,
 }
 
 impl Window {
+    fn new(after: u64, page: usize, lookahead: usize, hold: Hold) -> Self {
+        Self {
+            records: VecDeque::new(),
+            after,
+            done: false,
+            page: page.max(1),
+            want: lookahead.saturating_add(1),
+            held_max: 0,
+            hold,
+        }
+    }
+
+    /// The window a start reads from sequence number `first` on under its lease.
+    ///
+    /// It reads pages of [`fbx_budget::RECORDS_PAGE`] records, each its own statement after a
+    /// lease check (plan 1zm slice 2), and keeps a look-ahead of [`REPLAY_LOOKAHEAD`]. While
+    /// the writer holds the lease nothing else appends and no row changes or goes, so the pages
+    /// are the rows one read from `first` would return, in the same order.
+    pub(crate) fn leased(first: u64) -> Self {
+        Self::new(
+            first.saturating_sub(1),
+            fbx_budget::RECORDS_PAGE,
+            REPLAY_LOOKAHEAD,
+            Hold::Lease,
+        )
+    }
+
     /// Reads pages until the window holds `want` records or the journal ends.
-    async fn fill(&mut self, db: &JournalDb, want: usize) -> Result<(), WriterError> {
+    async fn fill_to(&mut self, db: &mut JournalDb, want: usize) -> Result<(), WriterError> {
         while !self.done && self.records.len() < want {
+            if self.hold == Hold::Lease {
+                crate::writer::check(db, Threshold::Unit).await?;
+            }
             let page = db.records_page(self.after, self.page).await?;
             self.done = page.len() < self.page;
             if let Some(last) = page.last() {
@@ -173,32 +244,86 @@ impl Window {
         }
         Ok(())
     }
-}
 
-/// Every record from sequence number `first` on, in order, read in pages of at most
-/// [`fbx_budget::RECORDS_PAGE`] rows, each page its own statement after a lease check, so no
-/// transaction of a start reads more than a page however long the tail (plan 1zm slice 2).
-///
-/// While this writer holds the lease nothing else appends and no row changes or goes, so the
-/// pages joined are the rows one read from `first` would return, in the same order; replay
-/// checks each record's position, `prev` hash and body across page ends as anywhere else.
-pub(crate) async fn tail_from(db: &mut JournalDb, first: u64) -> Result<Vec<Record>, WriterError> {
-    let mut records = Vec::new();
-    let mut after = first.saturating_sub(1);
-    loop {
-        crate::writer::check(db, Threshold::Unit).await?;
-        let page = db.records_page(after, fbx_budget::RECORDS_PAGE).await?;
-        let full = page.len() >= fbx_budget::RECORDS_PAGE;
-        if let Some(last) = page.last() {
-            after = last.position.seq();
-        }
-        records.extend(page);
-        if !full {
-            return Ok(records);
+    /// Reads pages until the window holds its look-ahead or the journal ends.
+    pub(crate) async fn fill(&mut self, db: &mut JournalDb) -> Result<(), WriterError> {
+        self.fill_to(db, self.want).await
+    }
+
+    /// The first record the window holds.
+    pub(crate) fn front(&self) -> Option<&Record> {
+        self.records.front()
+    }
+
+    /// Lets go of the first record the window holds.
+    pub(crate) fn skip_front(&mut self) {
+        self.records.pop_front();
+    }
+
+    /// Writes every record the window reads again after `state`, one transaction a step, and
+    /// notes each in `read`.
+    async fn replay(
+        &mut self,
+        db: &mut JournalDb,
+        state: &mut Replaying,
+        read: &mut Read,
+    ) -> Result<(), WriterError> {
+        loop {
+            self.fill(db).await?;
+            if self.records.is_empty() {
+                return Ok(());
+            }
+            let held = self.records.make_contiguous();
+            let taken = match self.hold {
+                Hold::Lease => state.step(held, 0, &mut Lease(db)).await?,
+                Hold::Unleased => state.step(held, 0, &mut Unleased(db)).await?,
+            };
+            read.took(self.records.drain(..taken), self.hold == Hold::Lease);
         }
     }
 }
 
+/// What a windowed replay read.
+#[derive(Default)]
+struct Read {
+    records: u64,
+    generations: BTreeSet<Generation>,
+    progress: Vec<String>,
+}
+
+impl Read {
+    /// Notes `records`, replayed; with `progress`, prints a line each time the count passes a
+    /// multiple of [`fbx_budget::START_PROGRESS_ROWS`].
+    fn took(&mut self, records: impl Iterator<Item = Record>, progress: bool) {
+        let before = self.records;
+        let mut last = None;
+        for r in records {
+            self.generations.insert(r.position.generation());
+            self.records = self.records.saturating_add(1);
+            last = Some(r.position);
+        }
+        let every = fbx_budget::START_PROGRESS_ROWS;
+        if progress
+            && let Some(at) = last
+            && before / every < self.records / every
+        {
+            let line = format!("replay: {} records replayed, at {at}", self.records);
+            eprintln!("{line}");
+            self.progress.push(line);
+        }
+    }
+
+    fn start(self, held_max: usize) -> StartReplay {
+        StartReplay {
+            rows: self.records,
+            held_max,
+            progress: self.progress,
+            snapshot: None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn replay(
     records: &[Record],
     pace: &mut impl Pace,
@@ -273,6 +398,7 @@ fn launch_state(records: &[Record]) -> Result<(Chain, Book, BTreeSet<Generation>
 /// before each; a snapshot record ends its chunk, so no check is followed by more than one
 /// bounded operation (spec 1e). `used` holds the generations the journal holds before
 /// `records`; a recovery or upgrade into one of them is refused (record format 2, section 1).
+#[cfg(test)]
 pub(crate) async fn replay_after(
     chain: Chain,
     book: Book,

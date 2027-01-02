@@ -30,7 +30,7 @@ use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, LimitsUsage, RailState, Watch,
     WithdrawalState, WithdrawalView, rail_asset,
 };
-use crate::replay::{Lease, replay};
+use crate::replay::StartReplay;
 use crate::snapshot;
 
 use self::stop::Stop;
@@ -202,6 +202,7 @@ pub struct Writer {
     pruned_snapshots: bool,
     format_switch: FormatSwitch,
     format_step: FormatStep,
+    start_replay: StartReplay,
 }
 
 enum StartupAudit {
@@ -918,11 +919,17 @@ impl Writer {
         };
         let passed_over = restored.passed_over;
         let mut launched = false;
-        let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
-            (Some(at), chain, book)
+        let (restored_from, chain, book, read) = if let Some((at, chain, book, read)) =
+            restored.from
+        {
+            (Some(at), chain, book, read)
         } else {
-            let records = crate::replay::tail_from(&mut db, 1).await?;
-            if records.is_empty() {
+            let replayed = crate::replay::start_from_launch(&mut db)
+                .await
+                .map_err(|e| e.noting(&passed(&passed_over)))?;
+            if let Some((chain, book, read)) = replayed {
+                (None, chain, book, read)
+            } else {
                 if let Some(terms) = &custody {
                     pilot_launch_refusal(terms)?;
                 }
@@ -940,12 +947,7 @@ impl Writer {
                 db.append(&[launch.clone(), listed]).await?;
                 launched = true;
                 book.launched(launch.time);
-                (None, chain, book)
-            } else {
-                let (chain, book) = replay(&records, &mut Lease(&mut db))
-                    .await
-                    .map_err(|e| e.noting(&passed(&passed_over)))?;
-                (None, chain, book)
+                (None, chain, book, StartReplay::default())
             }
         };
         let mut book = book;
@@ -988,6 +990,7 @@ impl Writer {
             pruned_snapshots: false,
             format_switch: FormatSwitch::Off,
             format_step: FormatStep::Off,
+            start_replay: read,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -1015,6 +1018,50 @@ impl Writer {
         }
         writer.recover_options(now).await?;
         Ok(writer)
+    }
+
+    /// Writes a snapshot at `now` after a start that replayed more than
+    /// [`fbx_budget::START_SNAPSHOT_ROWS`] records, so the next start replays a short tail.
+    ///
+    /// The exchange calls it once it has set the snapshot settings and before it serves, so the
+    /// object is written as the hourly snapshot's is: compressed with
+    /// [`Writer::set_compressed_snapshots`] (plan 1zzp). It does nothing after a shorter start,
+    /// after a start whose format-2 step or format switch wrote one, or a second time. A storage
+    /// error leaves the writer running and changes nothing: it prints why and answers `Ok`, and
+    /// the hourly snapshot tries again.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with the writer stopped, on any failure but a storage error.
+    pub async fn snapshot_after_a_long_start(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+        let rows = self.start_replay.rows;
+        let wrote = matches!(self.format_step, FormatStep::Stepped { .. })
+            || matches!(self.format_switch, FormatSwitch::Switched);
+        if rows <= fbx_budget::START_SNAPSHOT_ROWS || wrote || self.start_replay.snapshot.is_some()
+        {
+            return Ok(());
+        }
+        match self.snapshot(now).await {
+            Ok(at) => {
+                eprintln!("replay: snapshot at {at} after {rows} records");
+                self.start_replay.snapshot = Some(at);
+                Ok(())
+            }
+            Err(e) if !self.stop.is_stopped() => {
+                eprintln!(
+                    "replay: no snapshot after {rows} records: {e}; the hourly snapshot tries again"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What this start replayed, the most records it held at once, the progress lines it
+    /// printed and the snapshot it wrote after a long replay (plan 1zzp).
+    #[must_use]
+    pub const fn start_replay(&self) -> &StartReplay {
+        &self.start_replay
     }
 
     /// Writes every later snapshot compressed at its `.z` key, or at the old key without

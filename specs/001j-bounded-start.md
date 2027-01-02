@@ -679,6 +679,7 @@ Draft 5 section 3, unchanged: `snapshot_records()` reads every `snapshot` record
    It covers the lease wait (`LEASE_CONNECT_BOUND` 15 s), the clock wait, the probe, the snapshot
    and up to an hour of replay. The number is set after slice 3 measures it. **Recommended target:
    60 s.** **Approved by the owner, 2026-11-28: 60 s.** `START_BOUND` lands in slice 1 (below).
+   A start from the launch is a recovery, outside the bound; it prints its progress (plan 1zzp).
 3. **A breach the walk finds is recorded**, the writer stops, and every later start refuses until
    the on-call clears it (a recorded operator event, as spec 1 Records 3's breach handling).
    **Recommended: yes.** On certification, a breach proven to be the bucket's lifecycle expiry is

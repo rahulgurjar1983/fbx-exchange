@@ -42,6 +42,8 @@ than that is a page for the operator, not a refusal.
 - A restore checks the lease before it decodes a snapshot object and notes the decode as an
   operation.
 - `check/timing_literals.py` still holds: the two bounds and the chunk size live in `fbx-budget`.
+- The replay reads the journal through a window, one page at a time with a check before each
+  page, and never holds the whole tail (plan 1zzp).
 
 ## Done when
 

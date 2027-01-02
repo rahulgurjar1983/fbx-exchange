@@ -42,8 +42,20 @@ pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
 /// From the server's start to its first `/v1/markets` 200, after any uptime.
 ///
 /// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
-/// of replay (plan 1j owner decision 2, approved 2026-11-28).
+/// of replay (plan 1j owner decision 2, approved 2026-11-28). A start from the launch, or over a
+/// tail far past the snapshot interval, is a recovery and outside this bound: it replays through
+/// a window, prints its progress each [`START_PROGRESS_ROWS`] records and writes a snapshot
+/// once past [`START_SNAPSHOT_ROWS`] (plan 1zzp).
 pub const START_BOUND: Duration = ms(60_000);
+/// A start that replays more than this many records writes a snapshot before it serves.
+///
+/// The count runs from the launch or after the snapshot's record, so the next start replays a
+/// short tail again (plan 1zzp). It is more than one replay window, and about four hours of the
+/// pilot's records.
+pub const START_SNAPSHOT_ROWS: u64 = 50_000;
+/// A start prints a progress line each time its replay passes a multiple of this many records
+/// (plan 1zzp).
+pub const START_PROGRESS_ROWS: u64 = 20_000;
 /// From a standby's take of the lease to an order accepted on its own listener (plan 1zg
 /// section 5.5): the re-run checks, the archive probe, the snapshot and the replay after it.
 ///
