@@ -1,9 +1,14 @@
+import contextlib
+import functools
 import hashlib
+import http.client
+import http.server
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -11,7 +16,9 @@ SCRIPT = ROOT / "deploy" / "front" / "fingerprint.sh"
 SITE = ROOT / "deploy" / "front" / "site"
 TOOLS = ("sh", "sha256sum", "find", "sed", "grep", "sort", "cut")
 HEADER = re.compile(r"<header\b[^>]*>.*?</header>", re.S | re.I)
+SCRIPT_TEXT = re.compile(r"<script\b[^>]*>.*?</script>", re.S | re.I)
 VERSION = re.compile(r"\?v=[0-9a-f]{64}")
+AGENT_TELL = "Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only)."
 
 
 def fail(message):
@@ -58,7 +65,11 @@ REFUSED = {
     "xlink:href": (replaced("index.html", '<p role="status"', '<svg><use xlink:href="/logo.svg"/></svg><p role="status"'), 'xlink:href="/logo.svg"'),
     "an outside URL": (replaced("index.html", 'src="/vendor/qrcode.js"', 'src="https://example.test/qrcode.js"'), 'src="https://example.test/qrcode.js"'),
     "a missing file": (replaced("index.html", 'src="/app.js"', 'src="/gone.js"'), "/gone.js, which the site does not hold"),
-    "a site file named in index.html text": (replaced("index.html", "<main id=\"app\"></main>", "<main id=\"app\">logo-dark.svg</main>"), "index.html names logo-dark.svg"),
+    "a site file named in index.html text": (replaced("index.html", '<main id="app">', '<main id="app">logo-dark.svg'), "index.html names logo-dark.svg"),
+    "an unfingerprinted link rel for skill.md": (appended("index.html", '\n<link rel="prefetch" href="https://pilot.fbatchex.com/skill.md">\n'), 'href="https://pilot.fbatchex.com/skill.md"'),
+    "an unfingerprinted script load of skill.md": (appended("index.html", '\n<script src="https://pilot.fbatchex.com/skill.md"></script>\n'), 'src="https://pilot.fbatchex.com/skill.md"'),
+    "an inline fetch of skill.md": (appended("index.html", '\n<script>fetch("/skill.md");</script>\n'), 'index.html names skill.md'),
+    "a near match for the displayed sentence": (appended("index.html", f'\n<code id="front-agent-text">{AGENT_TELL[:-1]} now.</code>\n'), 'index.html names skill.md'),
     "url() in app.css": (appended("app.css", "\n.x { background: url(/icon.svg); }\n"), "url(/icon.svg)"),
     "url() to an outside file in app.css": (appended("app.css", "\n.x { background: URL(\"https://example.test/a.png\"); }\n"), 'URL("https://example.test/a.png")'),
     "@import in app.css": (appended("app.css", '\n@import "/vendor/x.css";\n'), '@import "/vendor/x.css"'),
@@ -84,6 +95,25 @@ def fresh(tmp, name):
     site = Path(tmp) / name
     shutil.copytree(SITE, site)
     return site
+
+
+def plain_get(site):
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=site)
+    with http.server.HTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=10)) as client:
+                client.request("GET", "/")
+                response = client.getresponse()
+                page = response.read().decode()
+        finally:
+            server.shutdown()
+            worker.join()
+    tell = rf'Tell your agent:\s*<code id="front-agent-text">{re.escape(AGENT_TELL)}</code>'
+    if response.status != 200 or not re.search(tell, SCRIPT_TEXT.sub("", page)):
+        fail("a plain GET / does not show the agent instruction in the HTML")
+    print("PASS: a plain GET / shows the agent instruction in the HTML")
 
 
 def accepted(tmp):
@@ -116,6 +146,7 @@ def accepted(tmp):
         if (site / name).read_bytes() != (SITE / name).read_bytes():
             fail(f"fingerprint.sh changed {name}")
     print(f"PASS: the real site's {len(refs)} references each gain ?v=<the file's sha256> and nothing else changes: {plain}")
+    plain_get(site)
 
 
 MARKED = {
