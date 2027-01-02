@@ -2179,7 +2179,9 @@ read back from the running container into the result):
    database when no snapshot survives. A start from the launch is a recovery outside the 60 s
    start bound, so this stage passes when the start serves at all inside 2 CPUs and 2 GiB, without
    a restart. It records the time to serving, rows a second, peak memory and whether the writer
-   wrote a snapshot before serving; stage a must then start from that snapshot, within 60 s. A hung
+   wrote a snapshot before serving. The result records the snapshot's size in the throwaway bucket,
+   the time from the end of replay to the snapshot log line, and the time from the end of replay to
+   serving. Stage a must then start from that snapshot within 60 s. A hung
    start still ends: the cap is four times the `a0_cold_replay` time, at least 15 minutes and at
    most 8 hours (`COLD_START_HEADROOM`, `COLD_START_FLOOR_S`, `COLD_START_CEILING_S`). The four
    times leave room for the snapshot the start writes and for a busier machine than the replay saw.
@@ -2191,11 +2193,15 @@ read back from the running container into the result):
    result plainly.
 5. a: the release starts on the restored format-1 journal. It measures restart to serving, replay
    time and peak memory, gives every account a read key and records every balance, every open order
-   in priority order, the book and the leaderboard. The verifier (`fbx-exchange restore replay`)
-   replays the whole journal.
+   in priority order, the first page of fills, the book and the leaderboard. Before taking state,
+   the rehearsal waits for `/v1/status` to say `serving`, for the archive to acknowledge the
+   captured journal head, for the book to publish `as_of`, and for the leaderboard to finish warming.
+   The verifier (`fbx-exchange restore replay`) replays the whole journal.
 6. Planted breaks, each on a restart that must serve on format 1, write no step record and change no
    state: no step file (`format-2 step refused: step-file: no file at ...`) and a bad signature
-   (`format-2 step refused: funding: funding record 1 is refused: ...`).
+   (`format-2 step refused: funding: funding record 1 is refused: ...`). A bad state reply fails the
+   stage and names the route and whether it was taking the before or after state. Stage b starts
+   afresh after these plants. A failed prerequisite names the stages that depend on it as skipped.
 7. b: a pending seal is planted (the outcome held back, the exchange stopped), then the step runs. The
    journal must gain exactly the seal's outcome, the `format_upgrade` of format 2, each funding
    `house_adjusted` with its house `balance` and the snapshot, beside heartbeat records. It measures

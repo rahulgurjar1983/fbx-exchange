@@ -26,6 +26,7 @@ sys.path.insert(0, str(HERE / "page_e2e"))
 import fbx_request
 import format2_step
 import journal_dump as jd
+from kratos_flows import Client
 import upgrade_rehearsal as ur
 
 USAGE = ("journal_rehearsal.py run (--backup <archive or directory> [--backup ...] | --dump <name>.copy.gz [--dump-manifest <file>])"
@@ -57,6 +58,9 @@ COLD_START_HEADROOM = 4
 COLD_START_CEILING_S = 8 * 3600
 SEED_SNAPSHOT_WAIT_S = 75 * 60
 RESTORE_INDEX_MEMORY = "512MB"
+STATE_WAIT_S = 300
+BALANCE_FIELDS = ("btc_available", "btc_reserved", "btc_held", "usdt_available", "usdt_reserved", "usdt_held", "fee_reserved")
+BOARD_GROUPS = ("ranked", "unranked", "operator")
 STAGES = ("plant_restart_reason", "a0_cold_replay", "a0_cold_start", "a0_seed_snapshot", "a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
           "e_previous_release_on_format2", "plant_switch_without_floor", "c_reader_release", "plant_switch_without_grant", "d_format3_switch",
           "d_restart_from_encoding6", "e_previous_release_refused_after_floor")
@@ -78,6 +82,10 @@ OUTCOME_UNBLOCK = "DROP TRIGGER rehearsal_hold_outcome ON public.journal; DROP F
 
 
 class Refused(Exception):
+    pass
+
+
+class StateReadError(Refused):
     pass
 
 
@@ -270,7 +278,7 @@ def judge_new_rows(rows, required, allowed_accounts=()):
     return problems
 
 
-def compare_states(before, after, expired=()):
+def compare_states(before, after, expired=(), *, accounts_only=False):
     problems = []
     gone = set(before["accounts"]) - set(after["accounts"])
     if gone:
@@ -284,9 +292,12 @@ def compare_states(before, after, expired=()):
             problems.append(f"{account}: open orders in priority {kept[:3]} -> {a['orders'][:3]}")
         if not ur.fits(b["balance"], a["balance"]):
             problems.append(f"{account}: balance {b['balance']} -> {a['balance']}")
-    for key in ("book", "leaderboard"):
-        if not ur.fits(before[key], after[key]):
-            problems.append(f"{key}: {json.dumps(before[key])[:300]} -> {json.dumps(after[key])[:300]}")
+        if not accounts_only and "fills" in b and not ur.fits(b["fills"], a["fills"]):
+            problems.append(f"{account}: fills {b['fills'][:3]} -> {a['fills'][:3]}")
+    if not accounts_only:
+        for key in ("book", "leaderboard"):
+            if not ur.fits(before[key], after[key]):
+                problems.append(f"{key}: {json.dumps(before[key])[:300]} -> {json.dumps(after[key])[:300]}")
     return problems
 
 
@@ -431,6 +442,19 @@ def start_snapshot_line(said):
     return next((s for s in reversed(said or []) if s.startswith(START_SNAPSHOT_SAID)), None)
 
 
+def replay_timing(lines, started_at, served_at):
+    replay_end, snapshot_end = None, None
+    for line in lines:
+        stamp, _, said = line.partition(" ")
+        if said.startswith("start: "):
+            replay_end, snapshot_end = stamp_ns(stamp), None
+        elif said.startswith(START_SNAPSHOT_SAID[0]):
+            snapshot_end = stamp_ns(stamp)
+    return {"replay_s": round(replay_end / 10**9 - started_at, 2) if replay_end is not None else None,
+            "snapshot_write_s": round((snapshot_end - replay_end) / 10**9, 3) if snapshot_end is not None and replay_end is not None else None,
+            "replay_end_to_serving_s": round(served_at - replay_end / 10**9, 3) if served_at is not None and replay_end is not None else None}
+
+
 def pilot_compressed_snapshots():
     settings = json.loads((ROOT / "deploy" / "aws" / "pilot-settings.json").read_text())
     return "true" if settings.get("compressed_snapshots") is True else "false"
@@ -487,6 +511,9 @@ def cold_start_line(result):
     if served is not None:
         m = start["measured"]
         snap = {True: "yes", False: "no"}.get(m.get("snapshot_before_serving"), "not read")
+        snapshot_bytes = m.get("snapshot_bytes")
+        if snapshot_bytes is not None:
+            snap += f" ({snapshot_bytes} bytes, {m.get('snapshot_write_s')} s from replay to snapshot, {m.get('replay_end_to_serving_s')} s from replay to serving)"
         return (f"cold start from the first record: served {served} s after its process started ({m.get('rows_per_s')} rows/s), "
                 f"peak {mib(m.get('peak_memory_bytes'))}, snapshot written before serving: {snap}{windowed}")
     kills = [a["reason"] for a in start.get("attempts") or []]
@@ -678,11 +705,11 @@ class Stack:
         deadline = time.monotonic() + within
         cid = ur.docker("inspect", "-f", "{{.Id}}", self.exchange).stdout.strip() or self.exchange
         since = getattr(self, "up_at", int(time.time()) - 1)
-        served, seen, found = None, 0, []
+        served_at, seen, found = None, 0, []
         while time.monotonic() < deadline:
             status = fbx_request_status(self.base)
             if status == 200:
-                served = time.time() - self.started_at()
+                served_at = time.time()
                 break
             state = ur.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.OOMKilled}}", self.exchange).stdout.split()
             if state and (state[1] != "0" or state[2] == "true") and not expect_serving:
@@ -700,13 +727,9 @@ class Stack:
         inspect = ur.docker("inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.RestartCount}} {{.State.OOMKilled}}", self.exchange).stdout.split()
         lines = self.logs()
         start_line = next((ln for ln in reversed(lines) if ln.split(" ", 1)[-1].startswith("start: ")), None)
-        replay_s = None
-        if start_line:
-            stamp = start_line.split(" ", 1)[0]
-            m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", stamp)
-            if m:
-                at = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp() + float("0." + (m.group(2) or "0"))
-                replay_s = round(at - self.started_at(), 2)
+        started_at = self.started_at() if start_line or served_at is not None else None
+        served = served_at - started_at if served_at is not None else None
+        timing = replay_timing(lines, started_at, served_at)
         peak = None
         if served is not None:
             r = ur.docker("exec", self.exchange, "cat", "/sys/fs/cgroup/memory.peak")
@@ -714,12 +737,12 @@ class Stack:
                 raise Refused(f"{label}: the exchange's cgroup gives no memory.peak (cgroup v2 on kernel 5.19 or later is required): {r.stderr.strip()}")
             peak = int(r.stdout.strip())
         said = [ln.split(" ", 1)[-1] for ln in lines]
-        facts = {"served_s": round(served, 2) if served is not None else None, "replay_s": replay_s, "peak_memory_bytes": peak,
+        facts = {"served_s": round(served, 2) if served is not None else None, **timing, "peak_memory_bytes": peak,
                  "nano_cpus": int(inspect[0]) if inspect else None, "memory_limit_bytes": int(inspect[1]) if inspect else None,
                  "memory_swap_bytes": int(inspect[2]) if inspect else None, "restarts": inspect[3] if inspect else None,
                  "oom_killed": inspect[4] == "true" if inspect else None, "start_line": start_line.split(" ", 1)[-1] if start_line else None,
                  "said": said, "attempts": found, "attempts_seen": len(seen_all), "within": within}
-        say(f"{label}: served {facts['served_s']} s, replay {replay_s} s, peak {peak} bytes; {facts['start_line']}")
+        say(f"{label}: served {facts['served_s']} s, replay {facts['replay_s']} s, peak {peak} bytes; {facts['start_line']}")
         return facts
 
     def bound_problems(self, facts, serving=True):
@@ -755,8 +778,8 @@ class Stack:
                 over.append(line[-300:])
         return worst, over
 
-    def head(self):
-        row = self.psql("journal", "SELECT seq || '|' || (line::jsonb->>'fmt') FROM journal ORDER BY seq DESC LIMIT 1")
+    def head(self, *, timeout=3600):
+        row = self.psql("journal", "SELECT seq || '|' || (line::jsonb->>'fmt') FROM journal ORDER BY seq DESC LIMIT 1", timeout=timeout)
         seq, fmt = row.split("|")
         return int(seq), int(fmt or 1)
 
@@ -808,28 +831,89 @@ class Stack:
         status, answer = fbx_request.call(self.base, "GET", "/v1/markets")
         return status, answer
 
-    def state(self):
+    def ready_for_state(self, phase, *, accounts_only=False):
+        deadline = time.monotonic() + STATE_WAIT_S
+        client = Client(self.base)
+        try:
+            head, _ = self.head(timeout=STATE_WAIT_S)
+        except (Refused, subprocess.TimeoutExpired) as e:
+            raise StateReadError(f"could not read the journal head while taking the {phase} state: {e}") from e
+
+        def probe(route, shape):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None
+            status, answer = state_response(client, route, timeout=min(5, remaining))
+            if status == 200 and (not isinstance(answer, dict) or not shape(answer)):
+                raise StateReadError(state_read_problem(route, status, phase) + " with an unexpected response shape")
+            if status not in (200, 429, 502, 503, 504, None):
+                raise StateReadError(state_read_problem(route, status, phase))
+            return status, answer
+
+        probes = [
+            ("/v1/status", lambda body: isinstance(body.get("state"), str), lambda body: body["state"] == "serving", "writer lease and service loop"),
+            ("/v1/markets", lambda body: isinstance(body.get("generation"), str) and position_seq(body.get("watermark")) is not None,
+             lambda body: position_seq(body["watermark"]) >= head, f"archive acknowledgement of journal row {head}"),
+        ]
+        if not accounts_only:
+            probes.extend([
+                ("/v1/book?depth=3", lambda body: "as_of" in body and rows_shape(body, "bids", "asks"),
+                 lambda book: bool(book.get("as_of")), "the book's first confirmed outcome"),
+                ("/v1/leaderboard", lambda body: type(body.get("warming")) is bool and rows_shape(body, *BOARD_GROUPS),
+                 lambda body: not body["warming"], "leaderboard warm-up"),
+            ])
+        while True:
+            views = {}
+            for route, shape, ready, waiting in probes:
+                status, answer = probe(route, shape)
+                if status != 200 or not ready(answer):
+                    break
+                views[route] = answer
+            else:
+                return views["/v1/markets"]["generation"], views.get("/v1/book?depth=3"), views.get("/v1/leaderboard")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StateReadError(f"{state_read_problem(route, status, phase)}; timed out after {STATE_WAIT_S} s waiting for {waiting}")
+            time.sleep(min(0.25 if route != "/v1/leaderboard" else 2, remaining))
+
+    def state(self, phase="before", *, accounts_only=False):
+        generation, book, board = self.ready_for_state(phase, accounts_only=accounts_only)
+        book = steady(book)
+
         def one(item):
             account, key = item
-            s1, bal = ur_signed(self.base, key, "/v1/balance")
-            s2, orders = ur_signed(self.base, key, "/v1/orders/open")
-            return account, {"balance": ur.bare(bal) if s1 == 200 else {"status": s1},
-                             "orders": ur.bare(orders).get("orders", []) if s2 == 200 and isinstance(orders, dict) else [{"status": s2}]}
+            balance = self.state_balance(key, generation, phase)
+            orders = self.account_state(key, generation, phase, "/v1/orders/open",
+                                        lambda body: rows_shape(body, "orders") and all(type(row.get("id")) is int for row in body["orders"]))
+            read = {"balance": ur.bare(balance), "orders": ur.bare(orders["orders"])}
+            if not accounts_only:
+                fills = self.account_state(key, generation, phase, "/v1/fills",
+                                           lambda body: rows_shape(body, "fills") and all(position_seq(row.get("position")) is not None for row in body["fills"]))
+                read["fills"] = ur.bare(fills["fills"])
+            return account, read
+
         with ThreadPoolExecutor(max_workers=8) as pool:
             accounts = dict(pool.map(one, self.accounts))
-        deadline = time.monotonic() + 300
-        status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
-        while not (status == 200 and isinstance(book, dict) and book.get("as_of")) and time.monotonic() < deadline:
-            time.sleep(0.25)
-            status, book = fbx_request.call(self.base, "GET", "/v1/book?depth=3")
-        book = steady(book)
-        board = None
-        while time.monotonic() < deadline:
-            status, board = fbx_request.call(self.base, "GET", "/v1/leaderboard")
-            if status == 200:
-                break
-            time.sleep(2)
         return {"accounts": accounts, "book": book, "leaderboard": board_totals(steady(board))}
+
+    def account_state(self, key, generation, phase, route, shape):
+        key_id, secret = fbx_request.read_key(key)
+        nonce = time.time_ns() // 1000
+        timestamp = nonce // 1000
+        signature = fbx_request.sign(secret, generation, timestamp, nonce, "GET", route, b"")
+        headers = {"fbx-key": key_id, "fbx-generation": generation, "fbx-timestamp": str(timestamp), "fbx-nonce": str(nonce), "fbx-signature": signature}
+        status, answer = state_response(Client(self.base), route, headers=headers)
+        if status != 200:
+            raise StateReadError(state_read_problem(route, status, phase))
+        if not isinstance(answer, dict) or not shape(answer):
+            raise StateReadError(state_read_problem(route, status, phase) + " with an unexpected response shape")
+        return answer
+
+    def state_balance(self, key, generation, phase):
+        def shape(body):
+            return all(isinstance(body.get(field), str) and (body[field].isdecimal() or field.endswith("_held")) for field in BALANCE_FIELDS)
+
+        return self.account_state(key, generation, phase, "/v1/balance", shape)
 
     def read_keys(self):
         listed = self.psql("journal", "SELECT DISTINCT line::jsonb->>'account' FROM journal WHERE kind = 'account_opened'").split()
@@ -902,11 +986,33 @@ def steady(view):
     return view
 
 
+def rows_shape(body, *fields):
+    return all(isinstance(body.get(field), list) and all(isinstance(row, dict) for row in body[field]) for field in fields)
+
+
+def position_seq(position):
+    seq = position.get("seq") if isinstance(position, dict) else None
+    return seq if type(seq) is int else None
+
+
+def state_response(client, route, *, headers=None, timeout=30):
+    try:
+        return client.call("GET", route, extra=headers, timeout=timeout)
+    except (OSError, UnicodeError):
+        return None, None
+
+
+def state_read_problem(route, status, phase):
+    if status is None:
+        return f"{route} did not answer while taking the {phase} state"
+    return f"{route} answered {status} while taking the {phase} state"
+
+
 def board_totals(board):
     if not isinstance(board, dict) or not any(isinstance(board.get(k), list) for k in ("ranked", "unranked", "operator")):
         return board
     out = {}
-    for section in ("ranked", "unranked", "operator"):
+    for section in BOARD_GROUPS:
         rows = [r for r in board.get(section) or [] if isinstance(r, dict)]
         sums = {}
         for field in ("fills", "days", "fees", "pnl", "not_counted"):
@@ -916,15 +1022,8 @@ def board_totals(board):
 
 
 def fbx_request_status(base):
-    try:
-        return fbx_request.call(base, "GET", "/v1/markets", timeout=5)[0]
-    except OSError:
-        return None
-
-
-def ur_signed(base, key, target):
-    import pilot_identity_local as pil
-    return pil.signed_ready(base, str(key), "GET", target)
+    status, body = state_response(Client(base), "/v1/markets", timeout=5)
+    return status if isinstance(body, dict) else None
 
 
 COMPOSE_FILES = ("deploy/compose.yaml", "deploy/compose.identity.yaml", "deploy/compose.invites.yaml", "check/smoke.compose.yaml",
@@ -1092,7 +1191,6 @@ def put_segments(stack):
 class Run:
     def __init__(self, stack, result):
         self.stack, self.result = stack, result
-        self.fatal = False
 
     def stage(self, name, problems, measured=None, **extra):
         self.result["stages"][name] = {"problems": problems, "measured": measured or {}, **extra}
@@ -1102,6 +1200,22 @@ class Run:
     def skip(self, name, why):
         self.result["stages"][name] = {"skipped": why, "problems": []}
         say(f"SKIP {name}: {why}")
+
+    def skip_after(self, failed, *, until=None):
+        end = STAGES.index(until) if until else len(STAGES)
+        for name in STAGES[STAGES.index(failed) + 1:end]:
+            if name not in self.result["stages"]:
+                self.skip(name, f"{failed} failed")
+
+    def read_state(self, problems, phase, *, baseline=None, accounts_only=False):
+        try:
+            state = self.stack.state(phase, accounts_only=accounts_only)
+        except StateReadError as e:
+            problems.append(str(e))
+            return None
+        if baseline is not None:
+            problems.extend(compare_states(baseline, state, accounts_only=accounts_only))
+        return state
 
     def started(self, label, env, serving=True):
         since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1122,7 +1236,7 @@ class Run:
         if not any(s == line or prefix and s.startswith(line) for s in said):
             problems.append(f"the start did not say {line!r}; it said {[s for s in said if 'format' in s][-3:]}")
         if facts["served_s"] is not None:
-            problems += compare_states(baseline, self.stack.state())
+            self.read_state(problems, "after", baseline=baseline)
         self.stack.compose("stop", "exchange", "front", timeout=900)
         problems += judge_new_rows(self.stack.rows_after(h0), [])
         if self.stack.head()[1] != fmt0:
@@ -1155,18 +1269,20 @@ class Run:
             problems.append(f"the start said {facts['start_line']!r}, not a start from the launch: the throwaway bucket should hold no snapshot yet")
         worst, over = s.slow_statements(since)
         problems += [f"a writer statement reached the {s.bounds['writer_transaction_s']:g} s limit: {o}" for o in over]
-        before = None
+        before, snapshot_bytes = None, None
         if facts["served_s"] is not None:
             served_at = s.started_at() + facts["served_s"]
             snap = s.psql("journal", f"SELECT line FROM journal WHERE seq > {int(h0)} AND kind = 'snapshot' ORDER BY seq LIMIT 1")
             before = bool(snap) and record_time(snap) <= served_at
             if before:
                 body = json.loads(snap)["body"]
-                if s.object_size(f"snapshots/{body['covers_gen']}/{int(body['covers_seq']):020}") is not None:
+                snapshot_bytes = s.object_size(f"snapshots/{body['covers_gen']}/{int(body['covers_seq']):020}")
+                if snapshot_bytes is not None:
                     self.seeded = f"{body['covers_gen']}:{body['covers_seq']}"
         measured = {"served_s": facts["served_s"], "replay_s": facts["replay_s"], "rows": h0,
                     "rows_per_s": round(h0 / facts["served_s"], 1) if facts["served_s"] else None, "peak_memory_bytes": facts["peak_memory_bytes"],
-                    "snapshot_before_serving": before, "writer_statement_max_ms": worst, "cap_s": facts["within"]}
+                    "snapshot_before_serving": before, "snapshot_bytes": snapshot_bytes, "snapshot_write_s": facts["snapshot_write_s"],
+                    "replay_end_to_serving_s": facts["replay_end_to_serving_s"], "writer_statement_max_ms": worst, "cap_s": facts["within"]}
         said = start_snapshot_line(facts["said"])
         self.stage("a0_cold_start", problems, measured, start_line=facts["start_line"], attempts=facts["attempts"],
                    snapshot_line=said or "the exchange printed no line about a snapshot after its start")
@@ -1222,13 +1338,14 @@ class Run:
         return self.stage("a0_seed_snapshot", problems, {**self.measured(facts, replay_s=facts["replay_s"]), **more}, start_line=facts["start_line"])
 
     def go(self, doc, images, trees, args):
-        s, res = self.stack, self.result
+        s = self.stack
         release, previous = images["release"], images["previous"]
         s.tag(release)
         self.seeded = None
         self.short = False
         self.restart_plant()
         if not self.a0(release):
+            self.skip_after("a0_seed_snapshot")
             return
         facts, problems = self.started("a: format-1 start", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
         if not self.seeded and not self.short:
@@ -1237,12 +1354,14 @@ class Run:
             problems.append(f"the start said {facts['start_line']!r}, not 'start: from the snapshot at {self.seeded}, ...'")
         if facts["served_s"] is None:
             self.stage("a_format1_start", problems, attempts=facts["attempts"])
+            self.skip_after("a_format1_start")
             return
         missing = s.read_keys()
         if missing:
             problems.append(f"{len(missing)} accounts took no read key: {missing[:5]}")
-        baseline = s.state()
-        s.trade_key(baseline)
+        baseline = self.read_state(problems, "before")
+        if baseline is not None:
+            s.trade_key(baseline)
         s.compose("stop", "exchange", "front", timeout=900)
         head, fmt = s.head()
         if fmt != 1:
@@ -1252,6 +1371,7 @@ class Run:
             problems.append(f"the verifier said {v['verifier_said']!r} over {v['rows']} rows")
         ok = self.stage("a_format1_start", problems, self.measured(facts, accounts=len(s.accounts), **v), start_line=facts["start_line"])
         if not ok:
+            self.skip_after("a_format1_start")
             return
         s.remove_step_file()
         self.refused_plant("plant_no_funding_file", {"FBX_FORMAT2_STEP": "true"}, LINES["no_file"], baseline)
@@ -1274,8 +1394,17 @@ class Run:
     def b(self, doc, baseline, release):
         s = self.stack
         s.tag(release)
-        s.restart("b: before the pending seal", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
-        sealed = s.pending_seal(900001)
+        facts, problems = self.started("b: before the pending seal", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
+        try:
+            if not problems:
+                s.ready_for_state("before", accounts_only=True)
+                sealed = s.pending_seal(900001)
+        except Refused as e:
+            problems.append(str(e))
+        if problems:
+            self.stage("b_format2_step", problems, self.measured(facts), start_line=facts["start_line"])
+            self.skip_after("b_format2_step")
+            return None
         h0, _ = s.head()
         s.place_step_file(doc)
         facts, problems = self.started("b: format-2 step", {"FBX_FORMAT2_STEP": "true", "FBX_FORMAT3_SWITCH": "false"})
@@ -1301,13 +1430,15 @@ class Run:
             if body["format"] != 4:
                 problems.append(f"the step's snapshot is encoding {body['format']}, not 4")
             self.step_snapshot = f"{body['covers_gen']}:{body['covers_seq']}"
-        problems += compare_states(baseline, s.state())
+        if facts["served_s"] is not None:
+            self.read_state(problems, "after", baseline=baseline)
         s.compose("stop", "exchange", "front", timeout=900)
         v = s.verifier(release["fbx-exchange"])
         if not v["verifier_ok"]:
             problems.append(f"the verifier said {v['verifier_said']!r}")
         ok = self.stage("b_format2_step", problems, self.measured(facts, **more, **v), start_line=facts["start_line"])
         if not ok:
+            self.skip_after("b_format2_step")
             return None
         h1, _ = s.head()
         facts, problems = self.started("b: restart from the step's snapshot", {"FBX_FORMAT2_STEP": "true"})
@@ -1316,27 +1447,33 @@ class Run:
             problems.append(f"the start said {facts['start_line']!r}, not {want!r}")
         if LINES["again"] not in facts["said"]:
             problems.append(f"the start did not say {LINES['again']!r}")
-        problems += compare_states(baseline, s.state())
+        if facts["served_s"] is not None:
+            self.read_state(problems, "after", baseline=baseline)
         self.stage("b_restart_from_step_snapshot", problems, self.measured(facts))
-        status, key = fbx_request.call(s.base, "POST", "/v1/guest")
+        if facts["served_s"] is None:
+            self.skip_after("b_restart_from_step_snapshot")
+            return None
         problems = []
-        if status != 200 or not isinstance(key, dict):
-            problems.append(f"POST /v1/guest answered {status} {key}")
-        else:
-            path = s.keys / "guest.json"
-            path.write_text(json.dumps({"account": None, "id": key.get("id"), "scope": "trade", "secret": key.get("secret")}) + "\n")
-            os.chmod(path, 0o600)
-            st, bal = ur_signed(s.base, path, "/v1/balance")
-            paid = st == 200 and isinstance(bal, dict) and (int(bal.get("usdt_available", "0")) > 0 or int(bal.get("btc_available", "0")) > 0)
-            if not paid:
-                problems.append(f"the new guest's balance answered {st} {bal}")
+        try:
+            s.ready_for_state("before", accounts_only=True)
+            status, key = fbx_request.call(s.base, "POST", "/v1/guest")
+            if status != 200 or not isinstance(key, dict) or not all(isinstance(key.get(k), str) for k in ("id", "secret")):
+                problems.append(f"POST /v1/guest answered {status} without a guest key")
+            else:
+                path = write_private(s.keys / "guest.json", {"account": None, "id": key["id"], "scope": "trade", "secret": key["secret"]})
+                generation, _, _ = s.ready_for_state("after", accounts_only=True)
+                balance = s.state_balance(path, generation, "after")
+                if int(balance["usdt_available"]) <= 0 and int(balance["btc_available"]) <= 0:
+                    problems.append("the new guest has no available BTC or USDT")
+        except StateReadError as e:
+            problems.append(str(e))
         rows_of = lambda board: sum(v["rows"] for v in board.values()) if isinstance(board, dict) and "unranked" in board else None
         want, deadline = (rows_of(baseline["leaderboard"]) or 0) + 1, time.monotonic() + 180
-        with_guest = s.state()
-        while rows_of(with_guest["leaderboard"]) != want and time.monotonic() < deadline:
+        with_guest = self.read_state(problems, "after")
+        while with_guest is not None and not problems and rows_of(with_guest["leaderboard"]) != want and time.monotonic() < deadline:
             time.sleep(5)
-            with_guest = s.state()
-        if rows_of(baseline["leaderboard"]) is not None and rows_of(with_guest["leaderboard"]) != want:
+            with_guest = self.read_state(problems, "after")
+        if with_guest is not None and rows_of(baseline["leaderboard"]) is not None and rows_of(with_guest["leaderboard"]) != want:
             problems.append(f"the leaderboard lists {rows_of(with_guest['leaderboard'])} rows after the guest, not {want}")
         s.compose("stop", "exchange", "front", timeout=900)
         rows = s.rows_after(h1)
@@ -1345,6 +1482,9 @@ class Run:
             problems.append(f"the guest opened {len(opened)} accounts, not one: {sorted(opened)}")
         problems += judge_new_rows(rows, [], allowed_accounts=opened | houses)
         self.stage("b_faucet_pays_a_guest", problems)
+        if with_guest is None:
+            self.skip_after("b_faucet_pays_a_guest")
+            return None
         return {**with_guest, "accounts": baseline["accounts"]}
 
     def e_before(self, previous, baseline, release):
@@ -1352,12 +1492,11 @@ class Run:
         s.tag(previous)
         facts, problems = self.started("e: previous release on format 2", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
         if facts["served_s"] is not None:
-            found = s.state()
-            problems += compare_states(baseline, {**found, "book": baseline["book"], "leaderboard": baseline["leaderboard"]})
+            self.read_state(problems, "after", baseline=baseline, accounts_only=True)
         if s.head()[1] != 2:
             problems.append("the head is not record format 2 after the previous release ran")
         self.stage("e_previous_release_on_format2", problems, self.measured(facts), start_line=facts["start_line"],
-                   compared="every account's balance and open orders; the book and leaderboard routes are compared on the release alone, as an older release may not serve them")
+                   compared="every account's balance and open orders")
         s.compose("stop", "exchange", "front", timeout=900)
         s.tag(release)
 
@@ -1369,8 +1508,10 @@ class Run:
             problems.append("the reader release left no schema_floor row above 27")
         if s.psql("journal", "SELECT has_function_privilege('fbx_writer', 'public.fbx_append_format_3_s1(bigint,text[])', 'EXECUTE')") != "t":
             problems.append("the writer may not execute fbx_append_format_3_s1")
-        problems += compare_states(baseline, s.state())
+        if facts["served_s"] is not None:
+            self.read_state(problems, "after", baseline=baseline)
         if not self.stage("c_reader_release", problems, self.measured(facts)):
+            self.skip_after("c_reader_release")
             return
         s.compose("stop", "exchange", "front", timeout=900)
         s.psql("journal", "REVOKE EXECUTE ON FUNCTION public.fbx_append_format_3_s1(bigint, text[]) FROM fbx_writer")
@@ -1424,11 +1565,14 @@ class Run:
         v = s.verifier(images["reader"]["fbx-exchange"])
         if not v["verifier_ok"]:
             problems.append(f"the verifier said {v['verifier_said']!r}")
-        self.stage("d_format3_switch", problems, self.measured(facts, **more, **v))
+        if not self.stage("d_format3_switch", problems, self.measured(facts, **more, **v)):
+            self.skip_after("d_format3_switch", until="e_previous_release_refused_after_floor")
+            return
         facts, problems = self.started("d: restart from encoding 6", {"FBX_FORMAT3_SWITCH": "true"})
         if snap and not (facts["start_line"] or "").startswith(f"start: from the snapshot at {at}, 0 passed over"):
             problems.append(f"the start said {facts['start_line']!r}")
-        problems += compare_states(baseline, s.state(), )
+        if facts["served_s"] is not None:
+            self.read_state(problems, "after", baseline=baseline)
         self.stage("d_restart_from_encoding6", problems, self.measured(facts))
         s.compose("stop", "exchange", "front", timeout=900)
 
