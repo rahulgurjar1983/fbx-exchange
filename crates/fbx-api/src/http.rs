@@ -5378,6 +5378,7 @@ struct ApiError {
     message: String,
     extra: Vec<(&'static str, Value)>,
     unavailable: Option<Unavailable>,
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -5388,6 +5389,7 @@ impl ApiError {
             message: message.into(),
             extra: Vec::new(),
             unavailable: None,
+            retry_after: None,
         }
     }
 
@@ -5543,6 +5545,7 @@ impl AppState {
             message,
             extra,
             unavailable,
+            retry_after,
         } = e;
         let answer_code = code.to_owned();
         let mut body = json!({
@@ -5557,6 +5560,9 @@ impl AppState {
                     .into_iter()
                     .map(|(name, value)| (name.to_owned(), value)),
             );
+            if let Some(wait) = retry_after {
+                map.insert("retry_after".into(), Value::from(wait));
+            }
         }
         if let (Some(why), Value::Object(map)) = (unavailable, &mut body) {
             map.insert("outcome".into(), Value::from(why.outcome().name()));
@@ -5564,6 +5570,11 @@ impl AppState {
         let mut response = (status, Json(body)).into_response();
         if let Some(why) = unavailable {
             why.mark(&mut response);
+        }
+        if let Some(wait) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, axum::http::HeaderValue::from(wait));
         }
         response.extensions_mut().insert(AnswerCode(answer_code));
         response
@@ -7978,13 +7989,6 @@ async fn claim_faucet(
     if guest.is_some() {
         st.guest_claim_available(account).await?;
     }
-    if !api_guest && st.config.open_registration && !st.feedback.take_faucet(client) {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "faucet_rate",
-            "too many faucet claims from your network; try again tomorrow",
-        ));
-    }
     if st
         .competition_pending
         .load(std::sync::atomic::Ordering::Acquire)
@@ -7996,7 +8000,29 @@ async fn claim_faucet(
     let quota = if api_guest {
         None
     } else {
-        Some(reserve_faucet_quota(st, account, client).await?)
+        let network_exempt = st
+            .bounded(STORE, st.keys.faucet_network_exempt(account.get()))
+            .await?;
+        if !network_exempt
+            && st.config.open_registration
+            && let Err(wait) = st.feedback.take_faucet(client)
+        {
+            let retry_after = wait.map(|wait| {
+                let round_up = u64::from(wait.subsec_nanos() != 0);
+                wait.as_secs().saturating_add(round_up)
+            });
+            let message = retry_after.map_or_else(
+                || "too many faucet claims from your network; try again later".to_owned(),
+                |wait| {
+                    format!("too many faucet claims from your network; try again in {wait} seconds")
+                },
+            );
+            return Err(ApiError {
+                retry_after,
+                ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "faucet_rate", message)
+            });
+        }
+        Some(reserve_faucet_quota(st, account, client, network_exempt).await?)
     };
     if guest.is_some()
         && let Err(error) = st.guest_claim_reserve(account).await
@@ -8031,15 +8057,20 @@ async fn reserve_faucet_quota(
     st: &Arc<AppState>,
     account: AccountId,
     client: IpAddr,
+    network_exempt: bool,
 ) -> Result<crate::competition::FaucetQuota, ApiError> {
     let quota = st
-        .bounded(STORE, st.keys.take_faucet_quota(account.get(), client))
+        .bounded(
+            STORE,
+            st.keys
+                .take_faucet_quota(account.get(), client, network_exempt),
+        )
         .await?
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "faucet_rate",
-                "too many faucet claims from your network or sign-in address; try again tomorrow",
+                "too many faucet claims from your network or sign-in address; try again later",
             )
         })?;
     match st

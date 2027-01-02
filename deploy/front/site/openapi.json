@@ -945,7 +945,7 @@
       "post": {
         "operationId": "claimFaucet",
         "summary": "Claim the day's test money",
-        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for the whole exchange at its daily limit (`faucet_paused`), and, while sign-up is open to anyone, for a network that claims too often (`faucet_rate`). Only present when `faucet` is true in `GET /v1/markets`. Guests receive one claim on creation. Use this once a day on a normal account. A guest already had its one claim and gets `faucet_used`; carry on trading.",
+        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet stops for the whole exchange at its daily limit (`faucet_paused`). Network and wide IPv6 quotas apply to ordinary accounts. Operator-marked and release-smoke accounts share the exchange daily limit and follow the same per-account rule. With open sign-up, a rolling network bucket can also refuse a claim. A `faucet_rate` refusal includes `retry_after` and `Retry-After` in seconds when the bucket can estimate a wait. Only present when `faucet` is true in `GET /v1/markets`. Guests receive one claim on creation. Use this once a day on a normal account. A guest already had its one claim and gets `faucet_used`; carry on trading.",
         "tags": [
           "Account"
         ],
@@ -1621,7 +1621,7 @@
       "post": {
         "operationId": "createBrowserGuest",
         "summary": "Create a funded guest browser session",
-        "description": "For the page on a test-money exchange. Send the page's Origin and no body. The reply sets an HttpOnly guest cookie. GET /v1/session returns the CSRF token and account. A 429 with code `faucet_rate` includes `signup` with the normal sign-up route.",
+        "description": "For the page on a test-money exchange. Send the page's Origin and no body. The reply sets an HttpOnly guest cookie. GET /v1/session returns the CSRF token and account. A 429 with code `faucet_rate` includes `signup` with the normal sign-up route. A rolling-bucket refusal includes `retry_after` and `Retry-After` when the bucket can estimate a wait.",
         "tags": [
           "Keys and session"
         ],
@@ -2922,7 +2922,16 @@
         }
       },
       "TooManyRequests": {
-        "description": "`rate`: over the account's or the address's request limit. Wait and send again.",
+        "description": "A request or quota limit refused the call. See the refusal code in the body.",
+        "headers": {
+          "Retry-After": {
+            "description": "Whole seconds until the refusing faucet bucket can next admit a claim, when known.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
@@ -3464,6 +3473,11 @@
             "type": "string",
             "format": "date-time",
             "description": "Next UTC midnight for an exhausted API guest daily quota."
+          },
+          "retry_after": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "On a rolling-bucket faucet_rate refusal, the same whole seconds as Retry-After."
           }
         },
         "required": [
@@ -6012,7 +6026,7 @@
       "status": [
         429
       ],
-      "meaning": "Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow."
+      "meaning": "The faucet limit for your network or sign-in address was reached. If the rolling bucket knows the wait, retry after the number of seconds in retry_after and Retry-After. Otherwise try again later."
     },
     "faucet_used": {
       "status": [

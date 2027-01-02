@@ -653,6 +653,21 @@ impl Server {
         body: &Value,
         extra: &[(&str, String)],
     ) -> (u16, Value) {
+        let (status, _, body) = self
+            .signed_with_headers(key, nonce, method, target, body, extra)
+            .await;
+        (status, body)
+    }
+
+    async fn signed_with_headers(
+        &self,
+        key: &Key,
+        nonce: u64,
+        method: &str,
+        target: &str,
+        body: &Value,
+        extra: &[(&str, String)],
+    ) -> (u16, axum::http::HeaderMap, Value) {
         let body = if body.is_null() {
             Vec::new()
         } else {
@@ -677,16 +692,16 @@ impl Server {
             ("content-type", "application/json".to_owned()),
         ];
         headers.extend(extra.iter().cloned());
-        let (status, bytes) = self
+        let (status, headers, bytes) = self
             .http
-            .send(self.addr, method, target, &headers, body)
+            .send_with_headers(self.addr, method, target, &headers, body)
             .await;
         let v = if bytes.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&bytes).expect("a JSON answer")
         };
-        (status, v)
+        (status, headers, v)
     }
 
     async fn call_headers(
@@ -23167,6 +23182,238 @@ async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
     let extra = [("x-forwarded-for", from.to_owned())];
     s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
         .await
+}
+
+async fn faucet_network_server(daily: fbx_api::sign_up::Daily) -> Server {
+    serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            open_registration: true,
+            daily,
+            ..config()
+        },
+    )
+    .await
+}
+
+async fn faucet_network_key(s: &Server, account: u128) -> Key {
+    let account = AccountId::new(account);
+    s.app.open_account(account).await.expect("provisioned");
+    s.key(account, Scope::Trade, &[]).await
+}
+
+async fn mark_faucet_operator(db: &Client, account: u128) {
+    db.execute(
+        "INSERT INTO leaderboard_profile (account, operator) VALUES ($1, true)",
+        &[&account.to_be_bytes().as_slice()],
+    )
+    .await
+    .expect("mark the operator");
+}
+
+async fn link_faucet_smoke_mailbox(db: &Client, account: u128, side: char) {
+    let identity = format!("00000000-0000-4000-8000-{account:012x}");
+    let mailbox = format!(
+        "smoke-20270102t000000z-{account:08x}-{side}@{}",
+        "pilot.fbatchex.com"
+    );
+    db.execute(
+        "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'open')",
+        &[&identity, &account.to_be_bytes().as_slice()],
+    )
+    .await
+    .expect("account mapping");
+    db.execute(
+        "INSERT INTO competition_mail (mailbox, identity) VALUES ($1, $2)",
+        &[&mailbox, &identity],
+    )
+    .await
+    .expect("link the stored mailbox");
+}
+
+async fn seeded_faucet_wide_quota(db: &Client) {
+    db.execute(
+        "INSERT INTO competition_faucet (day, kind, subject, n) \
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 'wide', '2001:db8:1::', $1) \
+         ON CONFLICT (day, kind, subject) DO UPDATE SET n = EXCLUDED.n",
+        &[&i32::try_from(fbx_budget::FAUCET_PER_WIDE).expect("faucet limit")],
+    )
+    .await
+    .expect("the wide unit has reached its daily faucet limit");
+}
+
+async fn faucet_claim_with_headers(
+    s: &Server,
+    key: &Key,
+    from: &str,
+) -> (u16, axum::http::HeaderMap, Value) {
+    let nonce = s.nonce.fetch_add(1, Ordering::SeqCst);
+    let extra = [("x-forwarded-for", from.to_owned())];
+    s.signed_with_headers(key, nonce, "POST", "/v1/faucet", &Value::Null, &extra)
+        .await
+}
+
+#[tokio::test]
+async fn faucet_network_exhaustion_still_allows_operator_and_smoke_claims() {
+    let s = faucet_network_server(fbx_api::sign_up::Daily::default()).await;
+    let db = connect(&s.parts.identity_admin).await;
+    let from = "2001:db8:1:1::1";
+    for n in 1..=fbx_budget::FAUCET_PER_UNIT {
+        let key = faucet_network_key(&s, u128::from(n)).await;
+        let (status, body) = claim(&s, &key, from).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    seeded_faucet_wide_quota(&db).await;
+
+    let next = u128::from(fbx_budget::FAUCET_PER_UNIT) + 1;
+    let operator = faucet_network_key(&s, next).await;
+    mark_faucet_operator(&db, next).await;
+    let smoke = faucet_network_key(&s, next + 1).await;
+    link_faucet_smoke_mailbox(&db, next + 1, 'b').await;
+    let ordinary = faucet_network_key(&s, next + 2).await;
+    link_faucet_smoke_mailbox(&db, next + 2, 'c').await;
+
+    let (status, body) = claim(&s, &ordinary, from).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{body}"
+    );
+    let operator_paid = claim(&s, &operator, from).await;
+    let smoke_paid = claim(&s, &smoke, from).await;
+    assert_eq!(
+        (operator_paid.0, smoke_paid.0),
+        (200, 200),
+        "operator: {operator_paid:?}, smoke: {smoke_paid:?}"
+    );
+    for key in [&operator, &smoke] {
+        let (status, body) = claim(&s, key, from).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("faucet_used")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn faucet_network_operator_claims_leave_the_full_allowance_for_ordinary_accounts() {
+    let s = faucet_network_server(fbx_api::sign_up::Daily::default()).await;
+    let db = connect(&s.parts.identity_admin).await;
+    let from = "2001:db8:1:1::1";
+    let limit = u128::from(fbx_budget::FAUCET_PER_UNIT);
+    for account in 1..=limit {
+        let key = faucet_network_key(&s, account).await;
+        mark_faucet_operator(&db, account).await;
+        let (status, body) = claim(&s, &key, from).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let smoke = faucet_network_key(&s, limit + 1).await;
+    link_faucet_smoke_mailbox(&db, limit + 1, 'a').await;
+    let smoke_paid = claim(&s, &smoke, from).await;
+    let wide: i64 = db
+        .query_one(
+            "SELECT count(*) FROM competition_faucet WHERE kind = 'wide' AND n > 0",
+            &[],
+        )
+        .await
+        .expect("count wide reservations")
+        .get(0);
+    for account in limit + 2..=limit * 2 + 1 {
+        let key = faucet_network_key(&s, account).await;
+        let (status, body) = claim(&s, &key, from).await;
+        assert_eq!(status, 200, "ordinary claim {account}: {body}");
+    }
+    assert_eq!(smoke_paid.0, 200, "{smoke_paid:?}");
+    assert_eq!(wide, 0, "our claims left no wide reservation");
+    let extra = faucet_network_key(&s, limit * 2 + 2).await;
+    let (status, body) = claim(&s, &extra, from).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn faucet_network_exempt_claims_pay_into_and_are_bound_by_the_exchange_cap() {
+    let s = faucet_network_server(fbx_api::sign_up::Daily {
+        faucet_claims: 2,
+        ..fbx_api::sign_up::Daily::default()
+    })
+    .await;
+    let db = connect(&s.parts.identity_admin).await;
+    let operator = faucet_network_key(&s, 1).await;
+    mark_faucet_operator(&db, 1).await;
+    let smoke = faucet_network_key(&s, 2).await;
+    link_faucet_smoke_mailbox(&db, 2, 'a').await;
+    let from = "2001:db8:1:1::1";
+    seeded_faucet_wide_quota(&db).await;
+    let operator_paid = claim(&s, &operator, from).await;
+    let smoke_paid = claim(&s, &smoke, from).await;
+    assert_eq!(
+        (operator_paid.0, smoke_paid.0),
+        (200, 200),
+        "operator: {operator_paid:?}, smoke: {smoke_paid:?}"
+    );
+
+    let operator = faucet_network_key(&s, 3).await;
+    mark_faucet_operator(&db, 3).await;
+    let smoke = faucet_network_key(&s, 4).await;
+    link_faucet_smoke_mailbox(&db, 4, 'b').await;
+    let ordinary = faucet_network_key(&s, 5).await;
+    for key in [&operator, &smoke, &ordinary] {
+        let (status, body) = claim(&s, key, "2001:db8:2:1::1").await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (429, Some("faucet_paused")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn faucet_network_retry_headers_report_the_rolling_wait_when_available() {
+    let s = faucet_network_server(fbx_api::sign_up::Daily::default()).await;
+    let from = "198.51.100.7";
+    for n in 1..=fbx_budget::FAUCET_PER_UNIT {
+        let key = faucet_network_key(&s, u128::from(n)).await;
+        let (status, body) = claim(&s, &key, from).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let extra = faucet_network_key(&s, u128::from(fbx_budget::FAUCET_PER_UNIT) + 1).await;
+    let (status, headers, body) = faucet_claim_with_headers(&s, &extra, from).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{body}"
+    );
+    let wait = body["retry_after"]
+        .as_u64()
+        .expect("a rolling wait in seconds");
+    let refill = fbx_budget::FAUCET_WINDOW / fbx_budget::FAUCET_PER_UNIT;
+    assert!((1..=refill.as_secs()).contains(&wait), "{body}");
+    assert_eq!(headers["retry-after"], wait.to_string());
+    assert_eq!(
+        body["message"],
+        format!("too many faucet claims from your network; try again in {wait} seconds"),
+    );
+
+    let db = connect(&s.parts.identity_admin).await;
+    seeded_faucet_wide_quota(&db).await;
+    let (status, headers, body) = faucet_claim_with_headers(&s, &extra, "2001:db8:1:1::1").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{body}"
+    );
+    assert!(!headers.contains_key("retry-after"), "{headers:?}");
+    assert!(body.get("retry_after").is_none(), "{body}");
+    assert_eq!(
+        body["message"],
+        "too many faucet claims from your network or sign-in address; try again later"
+    );
 }
 
 #[tokio::test]

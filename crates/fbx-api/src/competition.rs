@@ -10,6 +10,7 @@ use crate::http::{address_unit, wide_unit};
 use crate::keys::{KeyError, Keys};
 
 const TODAY: &str = "(now() AT TIME ZONE 'UTC')::date";
+const SMOKE_ADDRESS: &str = r"^smoke-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}-[ab]@pilot\.fbatchex\.com$";
 const DOMAINS: &str = include_str!("../vendor/disposable-email-domains/domains.txt");
 static DISPOSABLE: LazyLock<HashSet<&'static str>> = LazyLock::new(|| DOMAINS.lines().collect());
 
@@ -140,21 +141,40 @@ impl Keys {
         Ok(())
     }
 
+    pub(crate) async fn faucet_network_exempt(&self, account: u128) -> Result<bool, KeyError> {
+        let row = self
+            .store()
+            .lock()
+            .await
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM leaderboard_profile WHERE account = $1 AND operator) \
+                 OR EXISTS (SELECT 1 FROM competition_mail JOIN account USING (identity) \
+                            WHERE account = $1 AND mailbox ~ $2)",
+                &[&account.to_be_bytes().as_slice(), &SMOKE_ADDRESS],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     pub(crate) async fn take_faucet_quota(
         &self,
         account: u128,
         client: IpAddr,
+        network_exempt: bool,
     ) -> Result<Option<FaucetQuota>, KeyError> {
         let mut db = self.store().lock().await;
         let tx = db.transaction().await?;
         let account = account.to_be_bytes().to_vec();
-        let mut places = vec![(
-            "network",
-            address_unit(client).to_string(),
-            fbx_budget::FAUCET_PER_UNIT,
-        )];
-        if let Some(wide) = wide_unit(client) {
-            places.push(("wide", wide.to_string(), fbx_budget::FAUCET_PER_WIDE));
+        let mut places = Vec::new();
+        if !network_exempt {
+            places.push((
+                "network",
+                address_unit(client).to_string(),
+                fbx_budget::FAUCET_PER_UNIT,
+            ));
+            if let Some(wide) = wide_unit(client) {
+                places.push(("wide", wide.to_string(), fbx_budget::FAUCET_PER_WIDE));
+            }
         }
         for row in tx.query(
             "SELECT mailbox FROM competition_mail JOIN account USING (identity) WHERE account = $1 ORDER BY mailbox",

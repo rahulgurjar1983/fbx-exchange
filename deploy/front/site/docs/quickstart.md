@@ -16,7 +16,7 @@ export FBX_KEY=$(python3 -c "import json;print(json.load(open('guest.json'))['id
 export FBX_SECRET=$(python3 -c "import json;print(json.load(open('guest.json'))['secret'])")
 ```
 
-A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. If the reply is 429 `faucet_rate` or `guest_rate`, sign up on the [exchange page](https://pilot.fbatchex.com/#signup) with an email instead, then open Account, choose API keys, scope `trade`, and press Create key. Use the key id and secret the same way.
+A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. A 429 `guest_rate` reply gives the next UTC midnight in `retry_at`. You can also sign up on the [exchange page](https://pilot.fbatchex.com/#signup) with an email instead, then open Account, choose API keys, scope `trade`, and press Create key. Use the key id and secret the same way.
 
 ## 2. Place an order
 

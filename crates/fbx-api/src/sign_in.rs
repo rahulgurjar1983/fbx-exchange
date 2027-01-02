@@ -212,13 +212,20 @@ pub(crate) fn admitted<K: Clone + Eq + std::hash::Hash, C: governor::clock::Cloc
     limiter: &RateLimiter<K, HashMapStateStore<K>, C, NoOpMiddleware<C::Instant>>,
     key: &K,
 ) -> bool {
+    bucket_admission(limiter, key).is_ok()
+}
+
+pub(crate) fn bucket_admission<K: Clone + Eq + std::hash::Hash, C: governor::clock::Clock>(
+    limiter: &RateLimiter<K, HashMapStateStore<K>, C, NoOpMiddleware<C::Instant>>,
+    key: &K,
+) -> Result<(), Option<governor::NotUntil<C::Instant>>> {
     if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
         limiter.retain_recent();
         if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
-            return false;
+            return Err(None);
         }
     }
-    limiter.check_key(key).is_ok()
+    limiter.check_key(key).map_err(Some)
 }
 
 impl Buckets {

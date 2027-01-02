@@ -122,6 +122,22 @@ age in operator settings. Existing verified-email and second-factor gates would 
 This requires a provider app and a recovery and unlink flow. Account age raises the cost of
 entry without establishing one real person.
 
+### Faucet network allowance for operator accounts
+
+Status: plan, 2027-01-02. Class B. A claim from an account marked
+`leaderboard_profile.operator` or linked to a release-smoke mailbox by the
+`smoke_address` rule in `deploy/aws/pilot-kratos-admin.sh` uses no address-unit or
+wide-unit place in either the rolling bucket or the persisted UTC-day quota.
+The mailbox, per-account and whole-exchange daily limits still apply. A
+full ordinary network can refuse another ordinary account while either of
+these accounts claims from it. Filling the usual network allowance with
+operator claims leaves the full allowance for ordinary accounts.
+
+A rolling-bucket `faucet_rate` refusal uses governor's next-admission wait
+(`NotUntil::wait_time_from`), rounded up to whole seconds, in the message,
+`retry_after` and `Retry-After`. A refusal without a bucket estimate says
+“try again later.” Check with `cargo +1.96.0 test --locked -p fbx-api --test http faucet_network_`.
+
 ### Checks
 
 Add red cases for mailbox aliases and disposable domains, persistent faucet quotas, transitive

@@ -41,7 +41,7 @@ To read the market or trade test money from an AI agent, run the [FbatchEx MCP s
 - **Price band.** The exchange refuses an order priced too far from the reference price. `GET /v1/markets` gives the `reference`, the `collar_percent` and the band `accepted` (`buy_max`, `sell_min`) as USDT decimal strings. Convert them to ticks. With no reference, the exchange refuses every order.
 - **Time in force.** `gtc` rests until it fills or you cancel it. `ioc` takes part in the next batch only. The exchange then cancels any unfilled part.
 - **Fee.** The exchange charges `taker_fee_micros` (micro-USDT) once to an order that arrives in a batch and fills in that same batch. An order that was already resting pays nothing. A buy reserves the fee with its funds.
-- **Test money.** `POST /v1/faucet` gives 10,000 USDT and 0.1 BTC a day, when `faucet` is true in `GET /v1/markets`.
+- **Test money.** `POST /v1/faucet` gives 10,000 USDT and 0.1 BTC a day, when `faucet` is true in `GET /v1/markets`. Operator-marked and release-smoke accounts use no network allowance and share the exchange-wide daily cap.
 
 ### Limits
 
@@ -382,7 +382,7 @@ The `code` of every refusal, with its HTTP status and what it means.
 | `faucet_closed` | 409 | The faucet has nothing to pay out on this exchange. |
 | `faucet_empty` | 409 | The faucet's test money is used up until the operators fund it. Nothing was credited; try again later. POST /v1/guest answers it too, before it makes a guest. |
 | `faucet_paused` | 429 | The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC). |
-| `faucet_rate` | 429 | Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow. |
+| `faucet_rate` | 429 | The faucet limit for your network or sign-in address was reached. If the rolling bucket knows the wait, retry after the number of seconds in retry_after and Retry-After. Otherwise try again later. |
 | `faucet_used` | 409 | This account already claimed today or has received its one guest claim. |
 | `feedback` | 400, 415 | 400: the feedback is empty, over 2,000 characters, holds `<`, `>` or control characters, or the body or page view is not the one described. 415: the body is not JSON. |
 | `feedback_paused` | 429 | The exchange paused signed-out feedback for today. Try again tomorrow (UTC), or sign in. |

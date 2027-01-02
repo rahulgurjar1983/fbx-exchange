@@ -308,9 +308,9 @@ pub const GUEST_SWEEP_BATCH: i64 = 32;
 pub const FAUCET_CLAIMS_PER_DAY: u32 = 500;
 /// The window of the faucet's per-network limit.
 pub const FAUCET_WINDOW: Duration = ms(86_400_000);
-/// Faucet claims per address unit in `FAUCET_WINDOW`, whatever the accounts.
+/// Ordinary faucet claims per address unit in `FAUCET_WINDOW`.
 pub const FAUCET_PER_UNIT: u32 = 20;
-/// Faucet claims per IPv6 /48 in `FAUCET_WINDOW`.
+/// Ordinary faucet claims per IPv6 /48 in `FAUCET_WINDOW`.
 pub const FAUCET_PER_WIDE: u32 = 80;
 /// Feedback messages one signed-in identity may send in `OPEN_WINDOW`.
 pub const FEEDBACK_PER_IDENTITY: u32 = 10;
