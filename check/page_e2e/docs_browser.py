@@ -196,6 +196,5 @@ def checks(run, page):
     desc = served(run)
     described_routes_exist(run, desc)
     live_shapes(run, desc)
-    quickstart_runs(run)
     links(run, page)
     rendered(run, desc)

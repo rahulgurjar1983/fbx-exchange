@@ -4263,6 +4263,7 @@ def main():
         if os.environ.get("FBX_PAGE_ONLY") == "docs":
             ctx, page, *_ = main_flow(run)
             docs_browser.checks(run, page)
+            docs_browser.quickstart_runs(run)
             origins(run)
             no_csp_violation(run)
             browser.close()
@@ -4342,6 +4343,7 @@ def main():
         unverified_sign_in(run)
         text_only(run)
         password_change_stale(run, held)
+        docs_browser.quickstart_runs(run)
         origins(run)
         headers(run)
         no_csp_violation(run)
