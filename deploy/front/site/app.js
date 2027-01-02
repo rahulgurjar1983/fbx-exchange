@@ -1159,7 +1159,6 @@
     chrome(false);
     const front = firstFront?.isConnected ? firstFront : frontTemplate.cloneNode(true);
     firstFront = null;
-    front.querySelector("#front-sign-in").inert = false;
     front.querySelector("form").addEventListener("submit", (event) => {
       event.preventDefault();
       if (!s.leaving) signIn();
@@ -1182,6 +1181,9 @@
     copy.addEventListener("click", () => copyText(copy, agentText.textContent));
     if (!front.isConnected) app.replaceChildren(front);
     watchFront(front);
+    const signInPanel = front.querySelector("#front-sign-in");
+    signInPanel.inert = false;
+    signInPanel.removeAttribute("aria-hidden");
   }
 
   const agentTest = () => MODE === null || certification();
