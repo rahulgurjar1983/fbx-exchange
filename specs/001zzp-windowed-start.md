@@ -35,9 +35,15 @@ snapshot. `fbx-exchange restore replay` already replays through a window
    holds no lease and keeps its `Unleased` pace: it checks nothing, as today.
 4. **The snapshot.** A start that replayed more than `fbx_budget::START_SNAPSHOT_ROWS` records
    (50,000: more than one window, about four hours of the pilot's records), from the launch or
-   after its snapshot's record, writes a snapshot before it serves. It is the start's last step, under the lease:
-   after the pending seal's outcome, the format-2 step, the format switch and the options
-   recovery. The writer takes it as its hourly snapshot does (`Writer::snapshot`), so a failure
+   after its snapshot's record, writes a snapshot before it serves. The exchange asks for it
+   (`Writer::snapshot_after_a_long_start`) right after the start, under the same lease, once it
+   has set the snapshot settings (`FBX_COMPRESSED_SNAPSHOTS`, `FBX_PRUNED_SNAPSHOTS`): the
+   object is then compressed as the hourly one is. Written inside the start, before those
+   settings, it was the pilot's whole uncompressed encoding-3 object (77.5 MB on 2026-12-11,
+   growing 6.4 MB a day, against a 1.875 s bucket attempt at the 15 s lease), and the
+   2027-01-02 rehearsal's cold start served with no snapshot. It comes after the pending
+   seal's outcome, the format-2 step, the format switch and the options recovery. The writer
+   takes it as its hourly snapshot does (`Writer::snapshot`), so a failure
    follows the same rule: a storage error changes nothing and leaves the writer running, so the
    start prints why and serves, and the hourly snapshot tries again; any other failure stops the
    writer and fails the start. A step or switch that took its own snapshot in this start already

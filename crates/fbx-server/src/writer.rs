@@ -1017,22 +1017,28 @@ impl Writer {
                 .await?;
         }
         writer.recover_options(now).await?;
-        if use_snapshots {
-            writer.snapshot_after_a_long_replay(now).await?;
-        }
         Ok(writer)
     }
 
-    /// Writes a snapshot at the end of a start that replayed more than
-    /// [`fbx_budget::START_SNAPSHOT_ROWS`] records, unless its format-2 step or format switch
-    /// wrote one, so the next start replays a short tail (plan 1zzp). A storage error leaves the
-    /// writer running and changes nothing: the start says why and serves, and the hourly
-    /// snapshot tries again. Any other failure stops the writer and fails the start.
-    async fn snapshot_after_a_long_replay(&mut self, now: UtcMicros) -> Result<(), WriterError> {
+    /// Writes a snapshot at `now` after a start that replayed more than
+    /// [`fbx_budget::START_SNAPSHOT_ROWS`] records, so the next start replays a short tail.
+    ///
+    /// The exchange calls it once it has set the snapshot settings and before it serves, so the
+    /// object is written as the hourly snapshot's is: compressed with
+    /// [`Writer::set_compressed_snapshots`] (plan 1zzp). It does nothing after a shorter start,
+    /// after a start whose format-2 step or format switch wrote one, or a second time. A storage
+    /// error leaves the writer running and changes nothing: it prints why and answers `Ok`, and
+    /// the hourly snapshot tries again.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with the writer stopped, on any failure but a storage error.
+    pub async fn snapshot_after_a_long_start(&mut self, now: UtcMicros) -> Result<(), WriterError> {
         let rows = self.start_replay.rows;
         let wrote = matches!(self.format_step, FormatStep::Stepped { .. })
             || matches!(self.format_switch, FormatSwitch::Switched);
-        if rows <= fbx_budget::START_SNAPSHOT_ROWS || wrote {
+        if rows <= fbx_budget::START_SNAPSHOT_ROWS || wrote || self.start_replay.snapshot.is_some()
+        {
             return Ok(());
         }
         match self.snapshot(now).await {

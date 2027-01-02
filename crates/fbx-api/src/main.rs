@@ -2525,6 +2525,11 @@ async fn run() -> Result<ExitCode, String> {
         .with_archive_breach_marker(&s.data_dir)
         .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;
     started(&mut writer, &s);
+    let (now, _) = clock.reading();
+    writer
+        .snapshot_after_a_long_start(now)
+        .await
+        .map_err(|e| format!("the writer: {e}"))?;
     let recovery = Recovery::of(&s, &writer);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
