@@ -25,7 +25,41 @@
 <p class="whatsnew" id="whatsnew" hidden></p>
 <p id="connection"></p>
 <div class="message"><p role="status" id="status"></p><span id="actions"></span></div>
-<main id="app"></main>
+<main id="app">
+<div class="front">
+<div class="front-about">
+<h2>Everyone in a batch gets one price</h2>
+<p id="front-pitch">FbatchEx collects BTC/USDT orders and matches them together in batches.</p>
+<section class="front-market" aria-label="Market now">
+<div class="card-head"><h3>BTC/USDT</h3><p class="live" id="front-state" data-state="stale"><span>Reading prices</span></p></div>
+<p class="ref-price" id="front-price">—</p>
+<p id="front-note">Reference price: not read yet.</p>
+<p id="p-outside">Outside price not current.</p>
+</section>
+</div>
+<section id="front-sign-in" inert>
+<h2>Sign in</h2>
+<form>
+<p><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required></p>
+<p><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required></p>
+<div role="alert" id="alert"></div>
+<button type="submit">Sign in</button>
+</form>
+<button type="button" id="front-sign-up">Create an account</button>
+<button type="button" id="try-guest">Try it now, no sign-up</button>
+</section>
+<ul id="front-facts" aria-label="Good to know"></ul>
+<p class="foot"><button type="button" class="linkbutton" id="front-feedback" disabled>Send feedback</button> <a class="touch" id="front-terms" href="/terms/index.html">About this test</a></p>
+<div class="front-agent" role="group" aria-label="For bots and AI agents">
+<p id="front-agent-promise">Your bot or AI agent gets a funded key with one call and trades BTC/USDT. Pilot, test money only.</p>
+<p>Tell your agent:
+<code id="front-agent-text">Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only).</code>
+<button type="button" id="front-agent-copy" aria-label="Copy the text for your agent" disabled>Copy</button></p>
+<p>Or run it yourself: <code id="front-agent-curl">curl -fsS -X POST https://pilot.fbatchex.com/v1/guest</code></p>
+<p><a class="touch" id="front-agent-guide" href="/agents/index.html" data-to="/agents/?ref=front-agent">Guide for agents</a></p>
+</div>
+</div>
+</main>
 <nav class="tabs" id="tabs" aria-label="Views" hidden></nav>
 <noscript>
 <div class="no-script">

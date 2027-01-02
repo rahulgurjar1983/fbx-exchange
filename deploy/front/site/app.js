@@ -220,6 +220,9 @@
   const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
   const app = document.getElementById("app");
+  let firstFront = app.firstElementChild;
+  const frontTemplate = firstFront.cloneNode(true);
+  const agentTell = frontTemplate.querySelector("#front-agent-text").textContent;
   app.setAttribute("aria-busy", "false");
   const showBusy = () => app.setAttribute("aria-busy", String(Boolean(s.writing || s.leaving)));
   const statusLine = document.getElementById("status");
@@ -1084,14 +1087,6 @@
     return ms === 1000 ? "once a second" : `every ${seconds(ms)}`;
   }
 
-  function frontMarket() {
-    return el("section", { class: "front-market", "aria-label": "Market now" },
-      el("div", { class: "card-head" }, el("h3", { text: "BTC/USDT" }), el("p", { class: "live", id: "front-state" }, el("span", {}))),
-      el("p", { class: "ref-price", id: "front-price" }),
-      el("p", { id: "front-note" }),
-      el("p", { id: "p-outside" }));
-  }
-
   function renderFacts() {
     const list = document.getElementById("front-facts");
     const faucetOpen = certification() && Boolean(s.market) && s.market.faucet === true;
@@ -1151,46 +1146,49 @@
     if (!continueSignup) abandonSignup();
     stop();
     forgetView();
-    screen("Sign in",
-      form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
-        field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
-        alertBox(), el("button", { type: "submit", text: "Sign in" })),
-      s.upgrading
-        ? el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } })
-        : el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
-      ...(!s.upgrading && certification() && s.market && s.market.guest === true && s.market.faucet === true
-        ? [el("button", { type: "button", id: "try-guest", text: "Try it now, no sign-up", on: { click: () => once(startGuest) } })] : []));
-    if (s.upgrading) return;
-    const front = el("div", { class: "front" },
-      el("div", { class: "front-about" }, el("h2", { text: "Everyone in a batch gets one price" }), el("p", { id: "front-pitch" }), frontMarket()),
-      app.firstChild,
-      window.fbxChallenge?.front() || "",
-      el("ul", { id: "front-facts", "aria-label": "Good to know" }),
-      el("p", { class: "foot" },
-        el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
-        " ",
-        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
-      frontAgent());
-    app.replaceChildren(front);
+    if (s.upgrading) {
+      screen("Sign in",
+        form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
+          field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
+          alertBox(), el("button", { type: "submit", text: "Sign in" })),
+        el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } }));
+      return;
+    }
+    trading = null;
+    shownView = "";
+    chrome(false);
+    const front = firstFront?.isConnected ? firstFront : frontTemplate.cloneNode(true);
+    firstFront = null;
+    front.querySelector("#front-sign-in").inert = false;
+    front.querySelector("form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!s.leaving) signIn();
+    });
+    front.querySelector("#front-sign-up").addEventListener("click", () => { say(""); showSignUp(); });
+    const guest = front.querySelector("#try-guest");
+    guest.hidden = !(certification() && s.market?.guest === true && s.market.faucet === true);
+    guest.addEventListener("click", () => once(startGuest));
+    const feedback = front.querySelector("#front-feedback");
+    feedback.disabled = false;
+    feedback.addEventListener("click", () => showFeedback("sign-in"));
+    front.querySelector("#front-terms").href = TERMS_PATH;
+    const challenge = window.fbxChallenge?.front();
+    if (challenge) front.querySelector("#front-facts").before(challenge);
+    const guide = front.querySelector("#front-agent-guide");
+    guide.href = guide.dataset.to;
+    const copy = front.querySelector("#front-agent-copy");
+    const agentText = front.querySelector("#front-agent-text");
+    copy.disabled = false;
+    copy.addEventListener("click", () => copyText(copy, agentText.textContent));
+    if (!front.isConnected) app.replaceChildren(front);
     watchFront(front);
   }
 
   const agentTest = () => MODE === null || certification();
   const agentPromise = () => `Your bot or AI agent gets a funded key with one call and trades BTC/USDT. ${agentTest() ? "Pilot, test money only." : "Pilot."}`;
-  const agentTell = () => `Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx${agentTest() ? " (test money only)." : "."}`;
-
   function renderAgent() {
     setText("front-agent-promise", agentPromise());
-    setText("front-agent-text", agentTell());
-  }
-
-  function frontAgent() {
-    return el("div", { class: "front-agent", role: "group", "aria-label": "For bots and AI agents" },
-      el("p", { id: "front-agent-promise", text: agentPromise() }),
-      el("p", {}, "Tell your agent: ", el("code", { id: "front-agent-text", text: agentTell() }), " ",
-        el("button", { type: "button", id: "front-agent-copy", text: "Copy", "aria-label": "Copy the text for your agent", on: { click: (e) => copyText(e.currentTarget, document.getElementById("front-agent-text").textContent) } })),
-      el("p", {}, "Or run it yourself: ", el("code", { id: "front-agent-curl", text: "curl -fsS -X POST https://pilot.fbatchex.com/v1/guest" })),
-      el("p", {}, el("a", { class: "touch", href: "/agents/?ref=front-agent", text: "Guide for agents" })));
+    setText("front-agent-text", agentTest() ? agentTell : agentTell.replace(" (test money only)", ""));
   }
 
   async function startGuest() {

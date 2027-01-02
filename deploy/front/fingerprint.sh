@@ -38,7 +38,8 @@ fi
 displayed='Read https://pilot\.fbatchex\.com/skill\.md and trade on FbatchEx'
 scanned_css="$(cat "$site/app.css")"
 scanned_js="$(sed "s#$displayed##g" "$site/app.js")"
-rest="$(sed -E 's#(href|src)="/[A-Za-z0-9._/-]+"##g' "$page")"
+rest="$(sed -E -e 's#(href|src)="/[A-Za-z0-9._/-]+"##g' \
+  -e "\|^<code id=\"front-agent-text\">$displayed \(test money only\)\.</code>\$|d" "$page")"
 for file in $files; do
   name="${file##*/}"
   for where in app.css app.js; do
