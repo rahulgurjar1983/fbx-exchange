@@ -1388,10 +1388,15 @@ def front_sign_in_waits_for_session(run):
         page.goto("/#account")
     expect(page.locator("#front-agent-text")).to_have_text(AGENT_TELL)
     exposed = page.get_by_role("heading", name="Sign in", exact=True).count()
+    panel = page.locator("#front-sign-in")
+    visible = panel.is_visible()
+    has_sign_in_heading = panel.locator("h2").inner_text().strip() == "Sign in"
     for route in held:
         route.continue_()
     if exposed:
         b.fail("Sign in is exposed while the session check is pending and the form is inert")
+    if visible or has_sign_in_heading:
+        b.fail("The front page shows the sign-in form or emits its heading while the session check is pending")
     b.heading(page, "Sign in")
     if page.url != b.BASE + "/":
         b.fail(f"the ready sign-in form still has {page.url}")
