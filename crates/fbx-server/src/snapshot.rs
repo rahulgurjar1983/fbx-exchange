@@ -5,7 +5,7 @@ use fbx_core::PriceRule;
 use fbx_core::engine::Engine;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, ETH_BOOK, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2,
+    Body, Chain, Checkpoint, ETH_BOOK, MAX_JSON_INT, Position, SNAPSHOT_FORMAT_2,
     SNAPSHOT_FORMAT_5, SNAPSHOT_FORMATS, option_snapshot_encoding,
 };
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use crate::book::options::Options;
 use crate::encoding3;
 use crate::encoding4;
 use crate::error::WriterError;
-use crate::replay::{Lease, replay_after};
+use crate::replay::{StartReplay, Window, start_after};
 use crate::restore4;
 
 /// The snapshot encoding this writer makes and can check (record format 1, section 8).
@@ -443,7 +443,7 @@ fn compressed_passed_over(covers: Position, why: &str) -> String {
 /// What a restart found: the snapshot it started from, if any, and the named snapshots it
 /// passed over, newest first, with the reason.
 pub(crate) struct Restored {
-    pub(crate) from: Option<(Position, Chain, Book)>,
+    pub(crate) from: Option<(Position, Chain, Book, StartReplay)>,
     pub(crate) passed_over: Vec<(Position, String)>,
 }
 
@@ -569,7 +569,7 @@ async fn load(
     named: [u8; 32],
     format: u32,
     passed_over: &mut Vec<(Position, String)>,
-) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+) -> Result<Result<(Position, Chain, Book, StartReplay), String>, WriterError> {
     let bytes = match Box::pin(named_bytes(db, store, covers, named, passed_over)).await? {
         Ok(bytes) => bytes,
         Err(why) => return Ok(Err(why)),
@@ -642,26 +642,28 @@ async fn load(
         Ok(parts) => parts,
         Err(why) => return Ok(Err(why)),
     };
-    let records = crate::replay::tail_from(db, covers.seq()).await?;
-    let Some(first) = records.first().filter(|r| r.position == covers) else {
+    let mut tail = Window::leased(covers.seq());
+    tail.fill(db).await?;
+    let Some(first) = tail.front().filter(|r| r.position == covers) else {
         return Ok(Err("its position is not in the journal".to_owned()));
     };
     let hash = first.hash()?;
+    let first_format = first.format;
     if let Err(why) = placed(head, covers, hash) {
         return Ok(Err(why));
     }
-    let after: &[Record] = records.get(1..).unwrap_or_default();
+    tail.skip_front();
     crate::writer::check(db, Threshold::Unit).await?;
     let used = db.generations_through(covers.seq()).await?;
-    let (chain, book) = replay_after(
-        Chain::resume(head, first.format, Some(format)),
+    let (chain, book, read) = start_after(
+        db,
+        tail,
+        Chain::resume(head, first_format, Some(format)),
         book,
-        after,
-        &mut Lease(db),
         used,
     )
     .await?;
-    Ok(Ok((covers, chain, book)))
+    Ok(Ok((covers, chain, book, read)))
 }
 
 /// Whether an object naming `head` is the snapshot of the record at `covers` whose hash is
