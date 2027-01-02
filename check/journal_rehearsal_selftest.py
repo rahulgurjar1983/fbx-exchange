@@ -494,6 +494,35 @@ def the_cold_start_stages():
     need('"a0_seed_snapshot"' in tail, "the small rehearsal requires the seed to be skipped by name")
 
 
+def the_cold_start_is_recorded_not_bounded():
+    b = {"memory_bytes": 2 * 1024**3, "cpus": 2, "start_bound_s": 60.0}
+    base = {"nano_cpus": 2 * 10**9, "memory_limit_bytes": b["memory_bytes"], "memory_swap_bytes": b["memory_bytes"], "oom_killed": False,
+            "served_s": 1500.0, "peak_memory_bytes": 900 * 2**20, "restarts": "0", "attempts": [], "said": [], "within": 7200}
+    need(jr.cold_start_problems(base, b) == [], f"a start from row 1 that serves within the container's limits passes, however long past the 60 s start bound: {jr.cold_start_problems(base, b)}")
+    killed = {**base, "served_s": None, "oom_killed": True,
+              "attempts": [{"exit": 137, "oom": True, "reason": jr.kill_reason(137, True), "last_error": None, "last_line": "listening FBX_LISTEN 127.0.0.1:8080"}]}
+    got = jr.cold_start_problems(killed, b)
+    need(any("exit 137" in p and "killed for memory" in p for p in got), f"a release without the bounded replay is a named FAIL with the kill reason: {got}")
+    need(any("peak memory" in p for p in jr.cold_start_problems({**base, "peak_memory_bytes": b["memory_bytes"]}, b)), "a cold start at the memory limit fails")
+    need(any("NanoCpus" in p for p in jr.cold_start_problems({**base, "memory_limit_bytes": 1}, b)), "a cold start outside the pilot's size fails")
+    hung = {**base, "served_s": None}
+    need(any("no attempt ended" in p for p in jr.cold_start_problems(hung, b)), "a cold start that never served by the cap fails, saying it was still running")
+    need(jr.cold_start_within(300.0) == max(jr.COLD_START_FLOOR_S, 300.0 * jr.COLD_START_HEADROOM), "the cold start's cap is the windowed replay's time with headroom")
+    need(jr.cold_start_within(1.0) == jr.COLD_START_FLOOR_S, "a tiny journal's cap is the floor")
+    need(jr.cold_start_within(None) == jr.COLD_START_CEILING_S and jr.cold_start_within(10**9) == jr.COLD_START_CEILING_S, "with no replay measure, or a huge one, the cap is the ceiling")
+    need(jr.COLD_START_HEADROOM >= 3 and jr.COLD_START_CEILING_S >= 4 * 3600, "the cap leaves room for the writer's snapshot and a loaded host")
+    line = jr.cold_start_line({"budgets": b, "stages": {"a0_cold_start": {"problems": [], "measured": {"served_s": 1500.0, "rows_per_s": 7688.9, "peak_memory_bytes": 900 * 2**20,
+                                                                                                        "snapshot_before_serving": True}}}})
+    need("served 1500.0 s" in line and "7688.9 rows/s" in line and "snapshot written before serving: yes" in line, f"the cold start line records rate and snapshot: {line}")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    a0 = text[text.index("    def a0(self"):text.index("    def seed(self")]
+    need("cold_start_problems(facts, s.bounds)" in a0 and "self.started(" not in a0 and "within=cold_start_within(" in a0,
+         "the cold start is judged by the container's limits and its cap, not by the 60 s start bound")
+    need('"snapshot_before_serving"' in a0 and '"rows_per_s"' in a0, "the cold start records its rate and whether a snapshot was written before serving")
+    go = text[text.index("    def go(self"):text.index("    def b(self")]
+    need('self.started("a: format-1 start"' in go, "stage a, which starts from the snapshot, keeps the 60 s start bound")
+
+
 def the_restore_is_fast():
     text = (HERE / "journal_rehearsal.py").read_text()
     body = text[text.index("def restore(stack"):text.index("def put_segments(")]
@@ -535,7 +564,7 @@ def the_wiring():
 def main():
     for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_pending_seal_holds_only_its_own_outcome, the_segment_objects, the_row_judge, the_state_compare,
                  the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_restart_reasons,
-                 the_cold_start_stages, the_restore_is_fast, the_wiring):
+                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_restore_is_fast, the_wiring):
         case()
     if FAILS:
         sys.exit(f"FAIL: {len(FAILS)} of {CASES[0]} journal rehearsal cases")
