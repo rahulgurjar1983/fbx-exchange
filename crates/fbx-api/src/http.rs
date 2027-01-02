@@ -8007,7 +8007,10 @@ async fn claim_faucet(
             && st.config.open_registration
             && let Err(wait) = st.feedback.take_faucet(client)
         {
-            let retry_after = wait.map(|wait| wait.as_secs() + u64::from(wait.subsec_nanos() != 0));
+            let retry_after = wait.map(|wait| {
+                let round_up = u64::from(wait.subsec_nanos() != 0);
+                wait.as_secs().saturating_add(round_up)
+            });
             let message = retry_after.map_or_else(
                 || "too many faucet claims from your network; try again later".to_owned(),
                 |wait| {
