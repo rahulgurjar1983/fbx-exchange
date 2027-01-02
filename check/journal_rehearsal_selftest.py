@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import gzip
 import hashlib
 import io
@@ -397,6 +398,147 @@ def the_work_directory_and_keys():
     need("~/.ssh" not in text and "~/.config/fbx" not in text and ".aws/credentials" not in text, "the tool reads no private key outside its work directory")
 
 
+def event(action, at_s, code=None):
+    attrs = {"name": "fbx-jr-x-exchange-1"}
+    if code is not None:
+        attrs["exitCode"] = str(code)
+    return {"Type": "container", "Action": action, "status": action, "timeNano": int(at_s * 10**9), "time": int(at_s), "Actor": {"ID": "c0ffee", "Attributes": attrs}}
+
+
+def stamp(at_s, text):
+    whole = int(at_s)
+    frac = round((at_s - whole) * 10**9)
+    return datetime.datetime.fromtimestamp(whole, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{frac:09d}Z {text}"
+
+
+def the_restart_reasons():
+    t = 1_798_844_472.0
+    need(jr.stamp_ns("2027-01-01T23:01:12.646100081Z") == 1_798_844_472 * 10**9 + 646_100_081, f"a log stamp reads to the nanosecond: {jr.stamp_ns('2027-01-01T23:01:12.646100081Z')}")
+    need(jr.stamp_ns("not a stamp") is None, "a line without a stamp has no time")
+    lines = [stamp(t + 0.6, "listening FBX_LISTEN 127.0.0.1:8080"),
+             stamp(t + 172.0, "listening FBX_LISTEN 127.0.0.1:8080"),
+             stamp(t + 172.2, "standby: holder fbx-exchange-1-887182f0 waits for the writer lease"),
+             stamp(t + 184.5, "takeover: epoch 3352 from fbx-exchange-1-69174bbe by fbx-exchange-1-887182f0 after 12321 ms"),
+             stamp(t + 400.0, "fbx-exchange: FBX_SEAL_INTERVAL_MS is not a number: \"x\"")]
+    events = [event("oom", t + 169.9), event("die", t + 170.0, 137), event("oom", t + 350.0), event("die", t + 350.1, 137), event("die", t + 400.1, 1)]
+    got = jr.attempts(events, lines)
+    need([a["exit"] for a in got] == [137, 137, 1], f"each ended attempt carries its exit code: {got}")
+    need(got[0]["oom"] and got[1]["oom"] and not got[2]["oom"], f"a kernel memory kill is told from another exit: {got}")
+    need("killed for memory" in got[0]["reason"] and "killed for memory" not in got[2]["reason"], f"the kill reason is named: {got}")
+    need(got[0]["last_error"] is None and got[0]["last_line"] == "listening FBX_LISTEN 127.0.0.1:8080", f"an attempt that printed only its listening line has no error line: {got[0]}")
+    need(got[1]["last_error"] is None and got[1]["last_line"].startswith("takeover: epoch 3352"), f"lease lines are not taken as an attempt's error: {got[1]}")
+    need(got[2]["last_error"] == "fbx-exchange: FBX_SEAL_INTERVAL_MS is not a number: \"x\"", f"an attempt's last error line is its own: {got[2]}")
+    need(jr.kill_reason(137, False) == "killed by SIGKILL" and jr.kill_reason(143, False) == "killed by SIGTERM" and jr.kill_reason(2, False) == "exited 2",
+         "an exit code without a memory kill names its signal or its code")
+    need(jr.give_up(got[:1]), "a memory kill ends the stage at once: the next attempt replays the same rows into the same limit")
+    one = [{"exit": 1, "oom": False, "reason": "exited 1", "last_error": "x", "last_line": "x"}]
+    need(jr.MAX_ATTEMPTS <= 3 and not jr.give_up(one) and jr.give_up(one * jr.MAX_ATTEMPTS), f"attempts are capped at {jr.MAX_ATTEMPTS}")
+    problem = jr.never_served({"attempts": got, "said": [ln.split(" ", 1)[1] for ln in lines], "within": 1200})
+    need("3 attempts ended" in problem and "exit 137" in problem and "killed for memory" in problem and "exit 1" in problem
+         and "FBX_SEAL_INTERVAL_MS is not a number" in problem and "printed no error line" in problem, f"the failure line carries each attempt's exit, reason and last error line: {problem}")
+    quiet = jr.never_served({"attempts": [], "said": ["listening FBX_LISTEN 127.0.0.1:8080", "start: from the launch"], "within": 1200})
+    need("no attempt ended" in quiet and "1200" in quiet and "start: from the launch" in quiet, f"a start still running at the deadline says so: {quiet}")
+    plant = {"served_s": None, "attempts": [{"exit": 1, "oom": False, "reason": "exited 1", "last_error": jr.RESTART_PLANT_LINE + "\"rehearsal\"", "last_line": ""}] * 3,
+             "said": [], "within": 900}
+    need(jr.restart_plant_problems(plant, 20.0) == [], f"the planted bad setting ends in capped attempts, each naming its error: {jr.restart_plant_problems(plant, 20.0)}")
+    need(any("gave up only after" in p for p in jr.restart_plant_problems(plant, 900.0)), "a plant that took the whole deadline did not fail fast")
+    need(any("no attempt" in p for p in jr.restart_plant_problems({**plant, "attempts": []}, 20.0)), "a plant with no ended attempt is a failure")
+    need(any("served" in p for p in jr.restart_plant_problems({**plant, "served_s": 3.0}, 20.0)), "a plant that served is a failure")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    need("give_up(found)" in text and "self.attempts(" in text and "never_served(facts)" in text and '"--filter", "event=die", "--filter", "event=oom"' in text,
+         "a start watches the container's die and memory events, gives up by the cap and fails with each attempt's reason")
+    need('"FBX_SEAL_INTERVAL_MS": RESTART_PLANT_VALUE' in text, "the restart plant sets a seal interval the exchange refuses")
+    api = (ROOT / "crates" / "fbx-api" / "src" / "main.rs").read_text()
+    need('format!("{name} is not a number: {value:?}")' in api and 'number("FBX_SEAL_INTERVAL_MS", &interval)' in api and 'eprintln!("fbx-exchange: {e}");' in api,
+         "the plant's error line is the one the exchange prints for a seal interval that is not a number")
+    need(jr.RESTART_PLANT_LINE == "fbx-exchange: FBX_SEAL_INTERVAL_MS is not a number: ", "the plant expects the exchange's own words")
+
+
+def the_cold_start_stages():
+    need(jr.STAGES[:5] == ("plant_restart_reason", "a0_cold_replay", "a0_cold_start", "a0_seed_snapshot", "a_format1_start"),
+         f"the cold start from the first record is measured before stage a, which then starts from a snapshot: {jr.STAGES[:5]}")
+    b = {"memory_bytes": 2 * 1024**3, "cpus": 2, "start_bound_s": 60.0}
+    good = {"verifier_ok": True, "verifier_said": "REPLAY ok records=1000 generations=1", "rows": 1000, "verifier_s": 10.0, "verifier_exit": 0,
+            "verifier_peak_memory_bytes": 300 * 2**20}
+    need(jr.cold_replay_problems(good, b) == [], f"a windowed replay that ends under the memory limit passes: {jr.cold_replay_problems(good, b)}")
+    need(jr.rows_per_s(good) == 100.0, f"the replay's rate is rows over seconds: {jr.rows_per_s(good)}")
+    killed = {**good, "verifier_ok": False, "verifier_exit": 137, "verifier_said": "memory.peak 2147483648"}
+    need(any("exit 137" in p and "killed" in p for p in jr.cold_replay_problems(killed, b)), f"a killed replay names its kill: {jr.cold_replay_problems(killed, b)}")
+    fat = {**good, "verifier_peak_memory_bytes": 2 * 1024**3}
+    need(any("peak memory" in p for p in jr.cold_replay_problems(fat, b)), "a replay at the memory limit fails")
+    need(jr.host_memory_bytes("MemTotal:       148000000 kB\nMemFree: 1 kB\n") == 148000000 * 1024, "the host's memory is read from /proc/meminfo")
+    lifted = jr.seed_env(b, "MemTotal:       148000000 kB\n")
+    need(lifted == {"FBX_MEMORY": f"{148000000 * 1024}b"}, f"the seed start lifts only the memory limit, to the host's: {lifted}")
+    need(jr.seed_env(b, "MemTotal:       1000 kB\n") is None, "a host no bigger than the pilot cannot seed a snapshot the pilot's size cannot")
+    served = {"budgets": b, "stages": {"a0_cold_replay": {"problems": [], "measured": {"rows": 11533562, "replay_s": 1800.0, "rows_per_s": 6407.5, "peak_memory_bytes": 400 * 2**20}},
+                                       "a0_cold_start": {"problems": [], "measured": {"served_s": 12.5, "peak_memory_bytes": 90 * 2**20}}}}
+    line = jr.cold_start_line(served)
+    need("served 12.5 s" in line and "1800" in line and "11533562" in line, f"a cold start that served states its time: {line}")
+    oom = {"budgets": b, "stages": {"a0_cold_replay": served["stages"]["a0_cold_replay"],
+                                    "a0_cold_start": {"problems": ["the exchange never served: 1 attempts ended"], "measured": {"served_s": None},
+                                                      "attempts": [{"exit": 137, "oom": True, "reason": "killed for memory (OOM)", "last_error": None, "last_line": "listening"}]},
+                                    "a0_seed_snapshot": {"problems": [], "measured": {"served_s": 2400.0, "peak_memory_bytes": 9 * 2**30}}}}
+    line = jr.cold_start_line(oom)
+    need("cannot finish in 2048 MiB" in line and "2400" in line and "9216 MiB" in line and "restore replay" in line and "1800" in line,
+         f"a cold start the pilot's memory cannot finish says so, with the lifted start's time and memory and the windowed replay's time: {line}")
+    need("not reached" in jr.cold_start_line({"budgets": b, "stages": {}}), "no cold start measured says so")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    need("cold_start_line(result)" in text[text.index("def summary("):text.index("class Stack")], "the printed summary states the cold start time")
+    go = text[text.index("    def go(self"):text.index("    def b(self")]
+    need(go.index("self.restart_plant(") < go.index("self.a0(") < go.index('"a: format-1 start"'), "the restart plant and the cold start run before stage a")
+    need("start: from the snapshot at {self.seeded}" in text, "stage a after a seed must start from the seeded snapshot")
+    need('self.skip("a0_seed_snapshot"' in text, "a cold start that served needs no seed, and says so by name")
+    need('s.env["FBX_MEMORY"] = f"{s.bounds' in text, "the seed's lifted memory is put back before stage a")
+    tail = text[text.index("def selftest("):]
+    need('"plant_restart_reason", "a0_cold_replay", "a0_cold_start"' in tail, "the small rehearsal requires the restart plant, the cold replay and the cold start to pass")
+    need('"a0_seed_snapshot"' in tail, "the small rehearsal requires the seed to be skipped by name")
+
+
+def the_cold_start_is_recorded_not_bounded():
+    b = {"memory_bytes": 2 * 1024**3, "cpus": 2, "start_bound_s": 60.0}
+    base = {"nano_cpus": 2 * 10**9, "memory_limit_bytes": b["memory_bytes"], "memory_swap_bytes": b["memory_bytes"], "oom_killed": False,
+            "served_s": 1500.0, "peak_memory_bytes": 900 * 2**20, "restarts": "0", "attempts": [], "said": [], "within": 7200}
+    need(jr.cold_start_problems(base, b) == [], f"a start from row 1 that serves within the container's limits passes, however long past the 60 s start bound: {jr.cold_start_problems(base, b)}")
+    killed = {**base, "served_s": None, "oom_killed": True,
+              "attempts": [{"exit": 137, "oom": True, "reason": jr.kill_reason(137, True), "last_error": None, "last_line": "listening FBX_LISTEN 127.0.0.1:8080"}]}
+    got = jr.cold_start_problems(killed, b)
+    need(any("exit 137" in p and "killed for memory" in p for p in got), f"a release without the bounded replay is a named FAIL with the kill reason: {got}")
+    need(any("peak memory" in p for p in jr.cold_start_problems({**base, "peak_memory_bytes": b["memory_bytes"]}, b)), "a cold start at the memory limit fails")
+    need(any("NanoCpus" in p for p in jr.cold_start_problems({**base, "memory_limit_bytes": 1}, b)), "a cold start outside the pilot's size fails")
+    hung = {**base, "served_s": None}
+    need(any("no attempt ended" in p for p in jr.cold_start_problems(hung, b)), "a cold start that never served by the cap fails, saying it was still running")
+    need(jr.cold_start_within(300.0) == max(jr.COLD_START_FLOOR_S, 300.0 * jr.COLD_START_HEADROOM), "the cold start's cap is the windowed replay's time with headroom")
+    need(jr.cold_start_within(1.0) == jr.COLD_START_FLOOR_S, "a tiny journal's cap is the floor")
+    need(jr.cold_start_within(None) == jr.COLD_START_CEILING_S and jr.cold_start_within(10**9) == jr.COLD_START_CEILING_S, "with no replay measure, or a huge one, the cap is the ceiling")
+    need(jr.COLD_START_HEADROOM >= 3 and jr.COLD_START_CEILING_S >= 4 * 3600, "the cap leaves room for the writer's snapshot and a loaded host")
+    line = jr.cold_start_line({"budgets": b, "stages": {"a0_cold_start": {"problems": [], "measured": {"served_s": 1500.0, "rows_per_s": 7688.9, "peak_memory_bytes": 900 * 2**20,
+                                                                                                        "snapshot_before_serving": True}}}})
+    need("served 1500.0 s" in line and "7688.9 rows/s" in line and "snapshot written before serving: yes" in line, f"the cold start line records rate and snapshot: {line}")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    a0 = text[text.index("    def a0(self"):text.index("    def seed(self")]
+    need("cold_start_problems(facts, s.bounds)" in a0 and "self.started(" not in a0 and "within=cold_start_within(" in a0,
+         "the cold start is judged by the container's limits and its cap, not by the 60 s start bound")
+    need('"snapshot_before_serving"' in a0 and '"rows_per_s"' in a0, "the cold start records its rate and whether a snapshot was written before serving")
+    go = text[text.index("    def go(self"):text.index("    def b(self")]
+    need('self.started("a: format-1 start"' in go, "stage a, which starts from the snapshot, keeps the 60 s start bound")
+
+
+def the_restore_is_fast():
+    text = (HERE / "journal_rehearsal.py").read_text()
+    body = text[text.index("def restore(stack"):text.index("def put_segments(")]
+    need('"--section=pre-data", "--section=data"' in body and '"--section=post-data"' in body, "the journal's schema loads without its indexes, constraints and triggers; they come after the rows")
+    need(body.index('"--section=pre-data", "--section=data"') < body.index("COPY public.journal") < body.index('"--section=post-data"'), "the rows load between the two sections")
+    need("maintenance_work_mem=" in body and "max_wal_size" in body and "ALTER SYSTEM RESET max_wal_size" in body and "ALTER SYSTEM RESET checkpoint_timeout" in body,
+         "the index builds get memory and the load is not cut by WAL checkpoints; the settings are put back before the stages measure anything")
+    need("SELECT count(*) FROM journal" not in body and "coalesce(max(seq), 0)" not in body and 'chain["count"]' in body and 'chain["max"]' in body,
+         "the row count and the head come from the one chain check, not two more scans of the table")
+    need("parts[" in body and '"restore_parts"' in text, "each part of the restore is timed and kept in the result")
+    runbook = (ROOT / "docs" / "pilot-runbook.md").read_text()
+    section = runbook[runbook.index("## Rehearsing the upgrades on a copy of the real journal"):runbook.index("## A Bitcoin payment the node dropped")]
+    need("about 30 minutes" not in section and "8,135 s" in section and "7,422 s" in section, "the runbook gives the measured restore, not the old guess")
+    need("a0_cold_replay" in section and "a0_cold_start" in section and "a0_seed_snapshot" in section and "plant_restart_reason" in section, "the runbook lists the cold start stages")
+
+
 def the_wiring():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     up = (ROOT / ".github" / "workflows" / "upgrade-snapshots.yml").read_text()
@@ -421,7 +563,8 @@ def the_wiring():
 
 def main():
     for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_pending_seal_holds_only_its_own_outcome, the_segment_objects, the_row_judge, the_state_compare,
-                 the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_wiring):
+                 the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_restart_reasons,
+                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_restore_is_fast, the_wiring):
         case()
     if FAILS:
         sys.exit(f"FAIL: {len(FAILS)} of {CASES[0]} journal rehearsal cases")

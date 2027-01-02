@@ -44,7 +44,20 @@ STEP_FILE_IN = "/var/lib/fbx/" + format2_step.FILE
 EXPIRY_DAYS = 1
 SEGMENT_KEEP_DAYS = 3
 SETTLEMENT_HOUSE = b"fbx-settle-house".hex()
-STAGES = ("a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
+MAX_ATTEMPTS = 3
+SIGNALS = {134: "SIGABRT", 137: "SIGKILL", 139: "SIGSEGV", 143: "SIGTERM"}
+LEASE_OR_LISTEN = re.compile(r"^(standby: |takeover: |listening )")
+RESTART_PLANT_VALUE = "rehearsal-not-a-number"
+RESTART_PLANT_LINE = "fbx-exchange: FBX_SEAL_INTERVAL_MS is not a number: "
+RESTART_PLANT_FAST_S = 300
+COLD_REPLAY_TIMEOUT_S = 6 * 3600
+SEED_WITHIN_S = 6 * 3600
+COLD_START_FLOOR_S = 900
+COLD_START_HEADROOM = 4
+COLD_START_CEILING_S = 8 * 3600
+SEED_SNAPSHOT_WAIT_S = 75 * 60
+RESTORE_INDEX_MEMORY = "512MB"
+STAGES = ("plant_restart_reason", "a0_cold_replay", "a0_cold_start", "a0_seed_snapshot", "a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
           "e_previous_release_on_format2", "plant_switch_without_floor", "c_reader_release", "plant_switch_without_grant", "d_format3_switch",
           "d_restart_from_encoding6", "e_previous_release_refused_after_floor")
 LINES = {
@@ -300,6 +313,168 @@ def budgets():
             "memory_bytes": size["memory_mib"] * 1024 * 1024, "cpus": size["cpus"], "instance": size["instance"]}
 
 
+def stamp_ns(stamp):
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", stamp)
+    if not m:
+        return None
+    whole = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    return int(whole.timestamp()) * 10**9 + int((m.group(2) or "0").ljust(9, "0")[:9])
+
+
+def kill_reason(code, oom):
+    if oom:
+        return "killed for memory (the kernel's OOM killer at the container's memory limit)"
+    if code in SIGNALS:
+        return f"killed by {SIGNALS[code]}"
+    return f"exited {code}"
+
+
+def attempts(events, lines):
+    dies, ooms = [], []
+    for e in events:
+        action = e.get("Action") or e.get("status") or ""
+        at = int(e.get("timeNano") or int(e.get("time") or 0) * 10**9)
+        if action == "oom":
+            ooms.append(at)
+        elif action == "die":
+            code = ((e.get("Actor") or {}).get("Attributes") or {}).get("exitCode", "-1")
+            dies.append((at, int(code) if str(code).lstrip("-").isdigit() else -1))
+    stamped = []
+    for ln in lines:
+        head, _, text = ln.partition(" ")
+        ns = stamp_ns(head)
+        if ns is not None:
+            stamped.append((ns, text))
+    out, begin = [], None
+    for at, code in sorted(dies):
+        mine = [text for ns, text in stamped if (begin is None or ns > begin) and ns <= at]
+        errors = [text for text in mine if text.strip() and not LEASE_OR_LISTEN.match(text)]
+        oom = any((begin is None or o > begin) and o <= at for o in ooms)
+        out.append({"exit": code, "oom": oom, "reason": kill_reason(code, oom), "last_error": errors[-1] if errors else None,
+                    "last_line": mine[-1] if mine else None})
+        begin = at
+    return out
+
+
+def give_up(found):
+    return any(a["oom"] for a in found) or len(found) >= MAX_ATTEMPTS
+
+
+def describe_attempts(found):
+    out = []
+    for i, a in enumerate(found, 1):
+        said = (f"last error line {a['last_error']!r}" if a["last_error"]
+                else f"printed no error line (its last line {a['last_line']!r})")
+        out.append(f"attempt {i}: exit {a['exit']}, {a['reason']}, {said}")
+    return "; ".join(out)
+
+
+def never_served(facts):
+    found = facts.get("attempts") or []
+    if not found:
+        return f"the exchange never served in {facts['within']:g} s and no attempt ended; its last lines: {facts['said'][-4:]}"
+    why = "a memory kill repeats on every attempt" if any(a["oom"] for a in found) else f"the cap of {MAX_ATTEMPTS} attempts"
+    return f"the exchange never served: {len(found)} attempts ended (gave up on {why}): {describe_attempts(found)}"
+
+
+def restart_plant_problems(facts, elapsed):
+    out = []
+    if facts["served_s"] is not None:
+        out.append(f"the exchange served in {facts['served_s']} s with a seal interval it must refuse")
+    found = facts.get("attempts") or []
+    if not found:
+        out.append("no attempt ended, so no restart reason could be read")
+    if len(found) > MAX_ATTEMPTS:
+        out.append(f"{len(found)} attempts were watched, over the cap of {MAX_ATTEMPTS}")
+    for i, a in enumerate(found, 1):
+        if a["exit"] != 1 or not (a["last_error"] or "").startswith(RESTART_PLANT_LINE):
+            out.append(f"attempt {i} ended with exit {a['exit']} and last error line {a['last_error']!r}, not exit 1 and {RESTART_PLANT_LINE!r}")
+    if found:
+        line = never_served(facts)
+        if "exit 1" not in line or RESTART_PLANT_LINE not in line:
+            out.append(f"the failure line does not carry the exit code and the error line: {line}")
+    if elapsed >= RESTART_PLANT_FAST_S:
+        out.append(f"the stage gave up only after {elapsed:.0f} s, not within {RESTART_PLANT_FAST_S} s")
+    return out
+
+
+def rows_per_s(v):
+    return round(v["rows"] / v["verifier_s"], 1) if v.get("verifier_s") else None
+
+
+def cold_replay_problems(v, bounds):
+    out = []
+    code = v.get("verifier_exit")
+    if not v.get("verifier_ok"):
+        how = kill_reason(code, code == 137) if code not in (0, None) else "ended"
+        out.append(f"the windowed replay (restore replay) did not finish: exit {code}, {how}; it said {v.get('verifier_said')!r} over {v.get('rows')} rows")
+    peak = v.get("verifier_peak_memory_bytes")
+    if peak is not None and not peak < bounds["memory_bytes"]:
+        out.append(f"peak memory {peak} bytes is not under {bounds['memory_bytes']}")
+    return out
+
+
+def cold_start_within(replay_s):
+    if replay_s is None:
+        return COLD_START_CEILING_S
+    return min(COLD_START_CEILING_S, max(COLD_START_FLOOR_S, replay_s * COLD_START_HEADROOM))
+
+
+def cold_start_problems(facts, bounds):
+    out = []
+    if facts["nano_cpus"] != bounds["cpus"] * 10**9 or facts["memory_limit_bytes"] != bounds["memory_bytes"] or facts["memory_swap_bytes"] != bounds["memory_bytes"]:
+        out.append(f"the exchange ran with NanoCpus {facts['nano_cpus']}, Memory {facts['memory_limit_bytes']}, MemorySwap {facts['memory_swap_bytes']}, "
+                   f"not the pilot's {bounds['cpus']} CPUs and {bounds['memory_bytes']} bytes")
+    if facts["oom_killed"] or any(a["oom"] for a in facts.get("attempts") or []):
+        out.append("the exchange was killed for memory")
+    if facts["served_s"] is None:
+        out.append(never_served(facts))
+        return out
+    if facts["peak_memory_bytes"] is not None and not facts["peak_memory_bytes"] < bounds["memory_bytes"]:
+        out.append(f"peak memory {facts['peak_memory_bytes']} bytes is not under {bounds['memory_bytes']}")
+    if facts["restarts"] != "0":
+        out.append(f"RestartCount {facts['restarts']}: {describe_attempts(facts.get('attempts') or [])}")
+    return out
+
+
+def host_memory_bytes(meminfo):
+    m = re.search(r"^MemTotal:\s+(\d+) kB$", meminfo, re.M)
+    return int(m.group(1)) * 1024 if m else None
+
+
+def seed_env(bounds, meminfo):
+    host = host_memory_bytes(meminfo)
+    if host is None or host <= bounds["memory_bytes"]:
+        return None
+    return {"FBX_MEMORY": f"{host}b"}
+
+
+def mib(n):
+    return f"{n // 2**20} MiB" if isinstance(n, int) else "an unmeasured amount"
+
+
+def cold_start_line(result):
+    st, b = result.get("stages", {}), result["budgets"]
+    replay = st.get("a0_cold_replay", {}).get("measured") or {}
+    start = st.get("a0_cold_start")
+    if start is None:
+        return "cold start from the first record: not reached"
+    windowed = (f"; the windowed replay (restore replay) of {replay.get('rows')} rows took {replay.get('replay_s')} s ({replay.get('rows_per_s')} rows/s, "
+                f"peak {mib(replay.get('peak_memory_bytes'))}) in {b['cpus']} CPUs and {b['memory_bytes'] // 2**20} MiB") if replay else ""
+    served = (start.get("measured") or {}).get("served_s")
+    if served is not None:
+        m = start["measured"]
+        snap = {True: "yes", False: "no"}.get(m.get("snapshot_before_serving"), "not read")
+        return (f"cold start from the first record: served {served} s after its process started ({m.get('rows_per_s')} rows/s), "
+                f"peak {mib(m.get('peak_memory_bytes'))}, snapshot written before serving: {snap}{windowed}")
+    kills = [a["reason"] for a in start.get("attempts") or []]
+    seed = (st.get("a0_seed_snapshot") or {}).get("measured") or {}
+    lifted = (f"; with the memory limit lifted it served in {seed['served_s']} s and peaked at {mib(seed.get('peak_memory_bytes'))}"
+              if seed.get("served_s") is not None else "; with the memory limit lifted it did not serve either")
+    return (f"cold start from the first record: the writer's start cannot finish in {b['memory_bytes'] // 2**20} MiB "
+            f"({kills[0] if kills else 'it never served'}){lifted}{windowed}")
+
+
 def reader_release_present(tree):
     migrations = Path(tree) / "crates" / "fbx-io" / "migrations"
     for path in sorted(migrations.glob("V*__*.sql")):
@@ -367,6 +542,7 @@ def summary(result):
     out = [f"journal rehearsal {result['verdict']}: release {result['release'][:12]}, previous {result['previous'][:12]}, rows {result.get('rows_restored')}"]
     b = result["budgets"]
     out.append(f"bounds from the code: start {b['start_bound_s']:g} s, writer transaction {b['writer_transaction_s']:g} s, memory {b['memory_bytes'] // 2**20} MiB, {b['cpus']} CPUs ({b['instance']})")
+    out.append(cold_start_line(result))
     for name in STAGES:
         s = result["stages"].get(name)
         if s is None:
@@ -377,7 +553,7 @@ def summary(result):
             m = s.get("measured", {})
             facts = ", ".join(f"{k} {v}" for k, v in m.items())
             out.append(f"  {'FAIL' if s['problems'] else 'PASS'} {name}{': ' + facts if facts else ''}")
-            out += [f"       {p[:300]}" for p in s["problems"][:5]]
+            out += [f"       {p[:1200]}" for p in s["problems"][:5]]
     out.append(f"result {result['path']} sha256 {result.get('sha256', '?')}: cite this hash as the approval entry's rehearsal")
     return "\n".join(out)
 
@@ -447,8 +623,13 @@ class Stack:
         self.compose("stop", "exchange", "front", timeout=900)
         self.env.update(env or {})
         self.must(self.compose("run", "--rm", "--no-deps", "install", timeout=1800), f"{label}: install")
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
+        self.up_at = int(time.time()) - 1
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
         self.must(r, f"{label}: recreating the exchange")
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "front", timeout=900)
+        state = ur.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", self.exchange).stdout.split()
+        if r.returncode != 0 and state == ["running", "0"]:
+            self.must(r, f"{label}: recreating the front")
         return self.observe(label, expect_serving, within)
 
     def started_at(self):
@@ -458,10 +639,24 @@ class Stack:
         r = ur.docker("logs", "--timestamps", self.exchange)
         return (r.stdout + r.stderr).splitlines()
 
+    def attempts(self, cid, since):
+        r = ur.docker("events", "--since", str(since), "--until", str(int(time.time()) + 1), "--filter", f"container={cid}",
+                      "--filter", "event=die", "--filter", "event=oom", "--format", "{{json .}}", timeout=120)
+        events = []
+        for ln in r.stdout.splitlines():
+            try:
+                events.append(json.loads(ln))
+            except ValueError:
+                continue
+        return attempts(events, self.logs())
+
     def observe(self, label, expect_serving, within):
         bound = self.bounds["start_bound_s"]
-        deadline = time.monotonic() + (within or max(900, bound * 20))
-        served = None
+        within = within or max(900, bound * 20)
+        deadline = time.monotonic() + within
+        cid = ur.docker("inspect", "-f", "{{.Id}}", self.exchange).stdout.strip() or self.exchange
+        since = getattr(self, "up_at", int(time.time()) - 1)
+        served, seen, found = None, 0, []
         while time.monotonic() < deadline:
             status = fbx_request_status(self.base)
             if status == 200:
@@ -470,7 +665,16 @@ class Stack:
             state = ur.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}} {{.State.OOMKilled}}", self.exchange).stdout.split()
             if state and (state[1] != "0" or state[2] == "true") and not expect_serving:
                 break
+            if state and (int(state[1]) > seen or state[0] in ("exited", "dead") or state[2] == "true"):
+                seen = int(state[1])
+                found = self.attempts(cid, since)
+                if give_up(found) or state[0] in ("exited", "dead"):
+                    ur.docker("update", "--restart", "no", cid)
+                    ur.docker("kill", cid)
+                    break
             time.sleep(0.25)
+        seen_all = self.attempts(cid, since)
+        found = seen_all[:MAX_ATTEMPTS] if give_up(seen_all) else seen_all
         inspect = ur.docker("inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.RestartCount}} {{.State.OOMKilled}}", self.exchange).stdout.split()
         lines = self.logs()
         start_line = next((ln for ln in reversed(lines) if ln.split(" ", 1)[-1].startswith("start: ")), None)
@@ -492,7 +696,7 @@ class Stack:
                  "nano_cpus": int(inspect[0]) if inspect else None, "memory_limit_bytes": int(inspect[1]) if inspect else None,
                  "memory_swap_bytes": int(inspect[2]) if inspect else None, "restarts": inspect[3] if inspect else None,
                  "oom_killed": inspect[4] == "true" if inspect else None, "start_line": start_line.split(" ", 1)[-1] if start_line else None,
-                 "said": said}
+                 "said": said, "attempts": found, "attempts_seen": len(seen_all), "within": within}
         say(f"{label}: served {facts['served_s']} s, replay {replay_s} s, peak {peak} bytes; {facts['start_line']}")
         return facts
 
@@ -500,19 +704,19 @@ class Stack:
         b, out = self.bounds, []
         if facts["nano_cpus"] != b["cpus"] * 10**9 or facts["memory_limit_bytes"] != b["memory_bytes"] or facts["memory_swap_bytes"] != b["memory_bytes"]:
             out.append(f"the exchange ran with NanoCpus {facts['nano_cpus']}, Memory {facts['memory_limit_bytes']}, MemorySwap {facts['memory_swap_bytes']}, not the pilot's {b['cpus']} CPUs and {b['memory_bytes']} bytes")
-        if facts["oom_killed"]:
+        if facts["oom_killed"] or any(a["oom"] for a in facts.get("attempts") or []):
             out.append("the exchange was killed for memory")
         if not serving:
             return out
         if facts["served_s"] is None:
-            out.append(f"the exchange never served; its last lines: {facts['said'][-4:]}")
+            out.append(never_served(facts))
             return out
         if not facts["served_s"] < b["start_bound_s"]:
             out.append(f"served {facts['served_s']} s after its process started, over the start bound {b['start_bound_s']:g} s")
         if facts["peak_memory_bytes"] is not None and not facts["peak_memory_bytes"] < b["memory_bytes"]:
             out.append(f"peak memory {facts['peak_memory_bytes']} bytes is not under {b['memory_bytes']}")
         if facts["restarts"] != "0":
-            out.append(f"RestartCount {facts['restarts']}")
+            out.append(f"RestartCount {facts['restarts']}: {describe_attempts(facts.get('attempts') or [])}")
         return out
 
     def slow_statements(self, since):
@@ -538,19 +742,23 @@ class Stack:
         out = self.psql("journal", f"SELECT seq || E'\\t' || kind || E'\\t' || line FROM journal WHERE seq > {int(seq)} ORDER BY seq")
         return [tuple([int(p[0]), p[1], p[2]]) for p in (ln.split("\t", 2) for ln in out.splitlines() if ln)]
 
-    def verifier(self, image):
+    def verifier(self, image, timeout=7200):
         pw = (self.work / "secrets" / "postgres.env").read_text().split("=", 1)[1].strip()
         url = f"postgres://postgres:{pw}@postgres:5432/journal?options=-c%20default_transaction_read_only%3Don"
+        script = 'fbx-exchange restore replay; rc=$?; echo "memory.peak $(cat /sys/fs/cgroup/memory.peak)"; exit $rc'
         t0 = time.monotonic()
         r = ur.docker("run", "--rm", "--pull", "never", "--network", f"{self.project}_default", "--cpus", str(self.bounds["cpus"]),
                       "--memory", f"{self.bounds['memory_bytes']}b", "--memory-swap", f"{self.bounds['memory_bytes']}b", "--read-only", "--cap-drop", "ALL",
-                      "-e", f"FBX_JOURNAL_URL={url}", image, "restore", "replay", timeout=7200)
-        said = (r.stdout + r.stderr).strip().splitlines()
-        last = (said[-1] if said else "").replace(pw, "[password]")
+                      "-e", f"FBX_JOURNAL_URL={url}", "--entrypoint", "/bin/sh", image, "-c", script, timeout=timeout)
+        took = round(time.monotonic() - t0, 1)
+        said = [ln.replace(pw, "[password]") for ln in (r.stdout + r.stderr).strip().splitlines()]
+        peak = next((int(ln.split()[1]) for ln in reversed(said) if re.fullmatch(r"memory\.peak \d+", ln)), None)
+        told = [ln for ln in said if not ln.startswith("memory.peak")]
+        last = told[-1] if told else ""
         rows = int(self.psql("journal", "SELECT count(*) FROM journal"))
         m = re.fullmatch(r"REPLAY ok records=(\d+) generations=(\d+)", last)
         ok = r.returncode == 0 and m is not None and int(m.group(1)) == rows
-        return {"verifier_s": round(time.monotonic() - t0, 1), "verifier_said": last, "verifier_ok": ok, "rows": rows}
+        return {"verifier_s": took, "verifier_said": last, "verifier_ok": ok, "rows": rows, "verifier_exit": r.returncode, "verifier_peak_memory_bytes": peak}
 
     def mc(self, *args, timeout=3600):
         pw = (self.work / "secrets" / "minio.env").read_text().split("=", 1)[1].strip()
@@ -778,16 +986,29 @@ def restore(stack, copies, head, newest, images, shared):
     stack.must(stack.compose("run", "--rm", "--no-deps", "databases", timeout=600), "the databases service")
     stack.must(stack.compose("run", "--rm", "--no-deps", "kratos-database", timeout=600), "the kratos-database service")
     t0 = time.monotonic()
-    for db, dump, role, privileges in (("journal", "journal-except-journal-rows.dump", None, True), ("identity", "identity.dump", "fbx_keys", False),
-                                       ("kratos", "kratos.dump", "kratos", False)):
-        cmd = ["exec", "-i", "-u", "postgres", stack.postgres, "pg_restore", "--no-owner", "-d", db]
+    parts, mark = {}, [time.monotonic()]
+
+    def part(name):
+        now = time.monotonic()
+        parts[name] = round(now - mark[0], 1)
+        mark[0] = now
+
+    def pg_restore(db, dump, role, privileges, sections):
+        cmd = ["exec", "-i", "-u", "postgres", "-e", f"PGOPTIONS=-c maintenance_work_mem={RESTORE_INDEX_MEMORY}", stack.postgres, "pg_restore", "--no-owner", *sections, "-d", db]
         cmd += [] if privileges else ["--no-privileges"]
         cmd += [f"--role={role}"] if role else []
         with open(newest / dump, "rb") as f:
             r = subprocess.run(["docker", *cmd], stdin=f, capture_output=True, text=True, timeout=7200, check=False)
         errors = [ln for ln in r.stderr.splitlines() if "error:" in ln.lower() and not re.search(r'role "fbx_[a-z_]+" does not exist', ln)]
         if r.returncode != 0 and (errors or "errors ignored on restore" not in r.stderr):
-            raise Refused(f"pg_restore {dump}: {r.stderr[-1200:]}")
+            raise Refused(f"pg_restore {dump} {' '.join(sections)}: {r.stderr[-1200:]}")
+
+    for sql in ("ALTER SYSTEM SET max_wal_size = '16GB'", "ALTER SYSTEM SET checkpoint_timeout = '30min'", "SELECT pg_reload_conf()"):
+        stack.psql("postgres", sql)
+    pg_restore("journal", "journal-except-journal-rows.dump", None, True, ["--section=pre-data", "--section=data"])
+    for db, dump, role in (("identity", "identity.dump", "fbx_keys"), ("kratos", "kratos.dump", "kratos")):
+        pg_restore(db, dump, role, False, [])
+    part("schema_and_other_tables_s")
     for c in sorted(copies, key=lambda c: c["from"]):
         with open(c["path"], "rb") as f:
             r = subprocess.run(["docker", "exec", "-i", "-u", "postgres", stack.postgres, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "journal", "-c",
@@ -795,18 +1016,27 @@ def restore(stack, copies, head, newest, images, shared):
                                stdin=f, capture_output=True, text=True, timeout=14400, check=False)
         if r.returncode != 0:
             raise Refused(f"copying {c['path']} into the journal: {r.stderr[-800:]}")
-    rows = int(stack.psql("journal", "SELECT count(*) FROM journal"))
-    top = int(stack.psql("journal", "SELECT coalesce(max(seq), 0) FROM journal"))
+    part("journal_rows_s")
+    pg_restore("journal", "journal-except-journal-rows.dump", None, True, ["--section=post-data"])
+    part("indexes_constraints_triggers_s")
+    chain = ur.parse_chain(stack.psql("journal", ur.CHAIN_SQL, timeout=14400))
+    part("chain_check_s")
+    for sql in ("ALTER SYSTEM RESET max_wal_size", "ALTER SYSTEM RESET checkpoint_timeout", "SELECT pg_reload_conf()", "CHECKPOINT"):
+        stack.psql("postgres", sql)
+    part("settings_back_and_checkpoint_s")
+    rows, top = int(chain["count"]), int(chain["max"] or 0)
     if rows != head or top != head:
         raise Refused(f"the restored journal holds {rows} rows up to {top}, the backups {head}")
-    chain = ur.parse_chain(stack.psql("journal", ur.CHAIN_SQL, timeout=14400))
     if chain["gaps"] != "0" or chain["bad_hash"] != "0" or chain["bad_prev"] != "0":
         raise Refused(f"the restored chain is broken: {chain}")
-    say(f"restored {rows} rows in {time.monotonic() - t0:.0f} s; chain {chain}")
+    say(f"restored {rows} rows in {time.monotonic() - t0:.0f} s ({', '.join(f'{k[:-2]} {v} s' for k, v in parts.items())}); chain {chain}")
     stack.must(stack.compose("run", "--rm", "--no-deps", "install", timeout=1800), "install on the restored journal")
     stack.must(stack.compose("run", "--rm", "--no-deps", "storage", timeout=600), "the storage setup")
+    mark[0] = time.monotonic()
     put_segments(stack)
+    part("segments_s")
     stack.must(stack.compose("up", "-d", "--wait", "--no-build", "page-feed", "kratos", "mailpit", timeout=1800), "the feed, Kratos and Mailpit")
+    stack.restore_parts = parts
     return rows, round(time.monotonic() - t0, 1)
 
 
@@ -877,13 +1107,101 @@ class Run:
             problems.append(f"the head left record format {fmt0}")
         return self.stage(name, problems, self.measured(facts), start_line=facts["start_line"])
 
+    def restart_plant(self):
+        s = self.stack
+        t0 = time.monotonic()
+        facts = s.restart("plant: a setting the exchange refuses", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false",
+                                                                     "FBX_SEAL_INTERVAL_MS": RESTART_PLANT_VALUE}, within=RESTART_PLANT_FAST_S)
+        elapsed = time.monotonic() - t0
+        s.compose("stop", "exchange", "front", timeout=900)
+        s.env.pop("FBX_SEAL_INTERVAL_MS", None)
+        self.stage("plant_restart_reason", restart_plant_problems(facts, elapsed), {"gave_up_after_s": round(elapsed, 1), "attempts": len(facts["attempts"])},
+                   failure_line=never_served(facts), attempts=facts["attempts"])
+
+    def a0(self, release):
+        s = self.stack
+        v = s.verifier(release["fbx-exchange"], timeout=COLD_REPLAY_TIMEOUT_S)
+        self.stage("a0_cold_replay", cold_replay_problems(v, s.bounds), {"rows": v["rows"], "replay_s": v["verifier_s"], "rows_per_s": rows_per_s(v),
+                                                                      "peak_memory_bytes": v["verifier_peak_memory_bytes"], "exit": v["verifier_exit"]},
+                   said=v["verifier_said"])
+        h0, _ = s.head()
+        since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        facts = s.restart("a0: cold start from the first record", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"},
+                          within=cold_start_within(v["verifier_s"] if v["verifier_ok"] else None))
+        problems = cold_start_problems(facts, s.bounds)
+        if facts["start_line"] and not facts["start_line"].startswith("start: from the launch"):
+            problems.append(f"the start said {facts['start_line']!r}, not a start from the launch: the throwaway bucket should hold no snapshot yet")
+        worst, over = s.slow_statements(since)
+        problems += [f"a writer statement reached the {s.bounds['writer_transaction_s']:g} s limit: {o}" for o in over]
+        before = None
+        if facts["served_s"] is not None:
+            served_at = s.started_at() + facts["served_s"]
+            snap = s.psql("journal", f"SELECT line FROM journal WHERE seq > {int(h0)} AND kind = 'snapshot' ORDER BY seq LIMIT 1")
+            before = bool(snap) and record_time(snap) <= served_at
+            if before:
+                body = json.loads(snap)["body"]
+                if s.object_size(f"snapshots/{body['covers_gen']}/{int(body['covers_seq']):020}") is not None:
+                    self.seeded = f"{body['covers_gen']}:{body['covers_seq']}"
+        measured = {"served_s": facts["served_s"], "replay_s": facts["replay_s"], "rows": h0,
+                    "rows_per_s": round(h0 / facts["served_s"], 1) if facts["served_s"] else None, "peak_memory_bytes": facts["peak_memory_bytes"],
+                    "snapshot_before_serving": before, "writer_statement_max_ms": worst, "cap_s": facts["within"]}
+        self.stage("a0_cold_start", problems, measured, start_line=facts["start_line"], attempts=facts["attempts"])
+        s.compose("stop", "exchange", "front", timeout=900)
+        if facts["served_s"] is not None:
+            self.skip("a0_seed_snapshot", "the cold start served in the pilot's size, so stage a starts the same way")
+            return True
+        return self.seed()
+
+    def seed(self):
+        s = self.stack
+        try:
+            meminfo = Path("/proc/meminfo").read_text()
+        except OSError:
+            meminfo = ""
+        env = seed_env(s.bounds, meminfo)
+        if env is None:
+            self.stage("a0_seed_snapshot", [f"this machine has no more memory than the pilot's {s.bounds['memory_bytes']} bytes, so it cannot seed a snapshot"])
+            return False
+        h0, _ = s.head()
+        try:
+            facts = s.restart("a0: seed start with the memory limit lifted", {**env, "FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"}, within=SEED_WITHIN_S)
+        finally:
+            s.env["FBX_MEMORY"] = f"{s.bounds['memory_bytes']}b"
+        problems, more = [], {"memory_limit_bytes": facts["memory_limit_bytes"], "cpus": facts["nano_cpus"] / 10**9 if facts["nano_cpus"] else None}
+        if facts["served_s"] is None:
+            problems.append(never_served(facts))
+        else:
+            t0, snap = time.monotonic(), ""
+            while not snap and time.monotonic() < t0 + SEED_SNAPSHOT_WAIT_S:
+                snap = s.psql("journal", f"SELECT line FROM journal WHERE seq > {int(h0)} AND kind = 'snapshot' ORDER BY seq LIMIT 1")
+                if not snap:
+                    time.sleep(10)
+            more["snapshot_wait_s"] = round(time.monotonic() - t0, 1)
+            if not snap:
+                problems.append(f"no snapshot record was written within {SEED_SNAPSHOT_WAIT_S} s of serving (the writer snapshots on the hour)")
+            else:
+                body = json.loads(snap)["body"]
+                self.seeded = f"{body['covers_gen']}:{body['covers_seq']}"
+                size = s.object_size(f"snapshots/{body['covers_gen']}/{int(body['covers_seq']):020}")
+                more.update(snapshot_at=self.seeded, snapshot_encoding=body["format"], snapshot_bytes=size)
+                if size is None:
+                    problems.append(f"the snapshot record at {self.seeded} has no object in the throwaway bucket")
+        s.compose("stop", "exchange", "front", timeout=900)
+        return self.stage("a0_seed_snapshot", problems, {**self.measured(facts, replay_s=facts["replay_s"]), **more}, start_line=facts["start_line"])
+
     def go(self, doc, images, trees, args):
         s, res = self.stack, self.result
         release, previous = images["release"], images["previous"]
         s.tag(release)
+        self.seeded = None
+        self.restart_plant()
+        if not self.a0(release):
+            return
         facts, problems = self.started("a: format-1 start", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
+        if self.seeded and not (facts["start_line"] or "").startswith(f"start: from the snapshot at {self.seeded}"):
+            problems.append(f"the start said {facts['start_line']!r}, not 'start: from the snapshot at {self.seeded}, ...'")
         if facts["served_s"] is None:
-            self.stage("a_format1_start", problems)
+            self.stage("a_format1_start", problems, attempts=facts["attempts"])
             return
         missing = s.read_keys()
         if missing:
@@ -1122,6 +1440,7 @@ def run(args, built=None, stages=True, keep_images=False):
     result["project"], result["guarded_services"] = stack.project, stack.guarded
     try:
         result["rows_restored"], result["restore_s"] = restore(stack, copies, head, newest, images, shared)
+        result["restore_parts"] = stack.restore_parts
         if stages:
             Run(stack, result).go(doc, images, trees, args)
     except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as e:
@@ -1298,14 +1617,15 @@ def selftest(args):
                             funding_file=None, reader_release=None, format3=False)
     rc = run(ns, built)
     result = json.loads((work / "run" / "result.json").read_text())
-    must_pass = ("a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
+    must_pass = ("plant_restart_reason", "a0_cold_replay", "a0_cold_start", "a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
                  "e_previous_release_on_format2", "plant_switch_without_floor")
     missing = [n for n in must_pass if n not in result["stages"] or result["stages"][n]["problems"] or result["stages"][n].get("skipped")]
-    skipped = [n for n in ("c_reader_release", "d_format3_switch") if not result["stages"].get(n, {}).get("skipped")]
+    skipped = [n for n in ("a0_seed_snapshot", "c_reader_release", "d_format3_switch") if not result["stages"].get(n, {}).get("skipped")]
     if rc != 0 or missing or skipped or result.get("rows_restored", 0) < 2000:
         sys.exit(f"FAIL: the small rehearsal on {rows} rows: rc {rc}, stages not green {missing}, reader stages not skipped {skipped}, rows {result.get('rows_restored')}")
-    print(f"PASS: the journal rehearsal restored a {rows}-row format-1 journal from a checked archive and passed every stage and planted break; "
-          f"the reader stages were skipped by name; {(time.monotonic() - t0) / 60:.1f} min", flush=True)
+    print(f"PASS: the journal rehearsal restored a {rows}-row format-1 journal from a checked archive and passed every stage and planted break, "
+          f"the cold start from the first record with no snapshot and the restart reasons among them; the seed and reader stages were skipped by name; "
+          f"{cold_start_line(result)}; {(time.monotonic() - t0) / 60:.1f} min", flush=True)
     return 0
 
 
