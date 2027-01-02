@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use governor::clock::Clock as _;
 use rand::Rng;
 
 use crate::http::{MonoClock, address_unit, wide_unit};
-use crate::sign_in::{Keyed, admitted, quota};
+use crate::sign_in::{Keyed, admitted, bucket_admission, quota};
 
 /// What a daily ceiling counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -572,8 +573,13 @@ impl EndpointLimits {
 }
 
 impl EndpointLimits {
-    pub(crate) fn take_faucet(&self, client: IpAddr) -> bool {
-        admitted(&self.faucet_units, &address_unit(client))
-            && wide_unit(client).is_none_or(|wide| admitted(&self.faucet_wides, &wide))
+    pub(crate) fn take_faucet(&self, client: IpAddr) -> Result<(), Option<Duration>> {
+        let admission =
+            bucket_admission(&self.faucet_units, &address_unit(client)).and_then(|()| {
+                wide_unit(client).map_or(Ok(()), |wide| bucket_admission(&self.faucet_wides, &wide))
+            });
+        admission.map_err(|refused| {
+            refused.map(|until| until.wait_time_from(self.faucet_units.clock().now()))
+        })
     }
 }

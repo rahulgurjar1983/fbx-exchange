@@ -16,7 +16,7 @@ curl -fsS -X POST https://pilot.fbatchex.com/v1/guest
 
 Send it unsigned with no body. The reply gives `id` (the key id) and `secret` once, and the guest already holds test money. Use them to sign the calls below. A guest has fewer open orders. A guest closes after seven days without an accepted order.
 
-If the network has used its daily allowance, the reply is 429 `faucet_rate` or `guest_rate` with a `signup` field. Then use a normal account. Or use MCP: `uvx fbatchex-mcp`, then call `create_guest`. A worked Python script is at /docs/quickstart/.
+If the API guest quota is exhausted, the reply is 429 `guest_rate` with `retry_at` and `signup` fields. Then use a normal account. Or use MCP: `uvx fbatchex-mcp`, then call `create_guest`. A worked Python script is at /docs/quickstart/.
 
 ### A normal account's key
 
@@ -80,7 +80,7 @@ The quickstart below has a signer in Python.
 - 190 open orders in the whole book, all accounts together. The exchange refuses one more with `book_full`.
 - 2,000 accepted orders for each account in about a day. The exchange refuses one more with `too_many_orders`.
 - 20 requests a second for each account and 100 a second from each network address. The exchange refuses more with 429 `rate`.
-- The faucet has a daily limit for each network and for the whole exchange (`faucet_rate`, `faucet_paused`).
+- The faucet has rolling and UTC-day network limits (`faucet_rate`) and an exchange-wide daily cap (`faucet_paused`). When the rolling bucket supplies an estimate, wait the seconds in `retry_after` or the `Retry-After` header. Otherwise try again later.
 - When the faucet's test money is used up, `POST /v1/faucet` and `POST /v1/guest` answer 409 `faucet_empty` until the operators fund it: nothing was credited and no guest was made. `GET /v1/markets` then shows `faucet` false. Try again later, or use a normal account that already holds test money.
 
 ### Not available

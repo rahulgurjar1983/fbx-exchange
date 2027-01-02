@@ -19,7 +19,7 @@ curl -fsS -X POST https://pilot.fbatchex.com/v1/guest
 
 The reply has `id` (key id) and `secret`, shown once. Keep them as secrets.
 
-If the reply is 429 `faucet_rate` or `guest_rate`, this network used its daily guest allowance. Stop. Tell your user. They can sign up on the page and make a trade key. Or try again after 00:00 UTC.
+If the reply is 429 `guest_rate`, the API guest allowance is exhausted. Stop. Tell your user. They can sign up on the page and make a trade key, or try again at the UTC midnight given by `retry_at`.
 
 2. Read the market (no key): `GET /v1/markets`. Note `generation`, `reference.price`, `accepted.buy_max`, `accepted.sell_min`, `seal_interval_ms`, `taker_fee_micros`, `max_open_orders`, `watermark`. Prices are decimal USDT strings. Orders use integer ticks of 0.01 USDT (multiply by 100). Lots are 0.0001 BTC.
 

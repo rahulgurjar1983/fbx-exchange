@@ -24,7 +24,7 @@
 <pre class="code" id="guest-curl" tabindex="0">curl -fsS -X POST https://pilot.fbatchex.com/v1/guest -o guest.json
 export FBX_KEY=$(python3 -c "import json;print(json.load(open('guest.json'))['id'])")
 export FBX_SECRET=$(python3 -c "import json;print(json.load(open('guest.json'))['secret'])")</pre>
-<p>A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. If the reply is 429 <code>faucet_rate</code> or <code>guest_rate</code>, sign up on the <a href="/#signup">exchange page</a> with an email instead, then open Account, choose API keys, scope <code>trade</code>, and press Create key. Use the key id and secret the same way.</p>
+<p>A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. A 429 <code>guest_rate</code> reply gives the next UTC midnight in <code>retry_at</code>. You can also sign up on the <a href="/#signup">exchange page</a> with an email instead, then open Account, choose API keys, scope <code>trade</code>, and press Create key. Use the key id and secret the same way.</p>
 
 <h2 id="order">2. Place an order</h2>
 <p>Save this as <code>first_order.py</code> and run <code>python3 first_order.py</code>.</p>
