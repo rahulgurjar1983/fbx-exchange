@@ -22,6 +22,7 @@ FILES = {
     "mcp": "mcp/src/fbatchex_mcp.py",
     "docs": f"{SITE}/docs/index.html",
     "quickstart": f"{SITE}/docs/quickstart/index.html",
+    "skill": f"{SITE}/skill.md",
 }
 METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 STATUS = {
@@ -462,6 +463,35 @@ def sign(secret, generation, timestamp, nonce, method, target, body):
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
+def problems_of_skill(text):
+    label = "skill.md's worked signing example"
+    example = re.search(
+        r"^### Fake signing example\n\n"
+        r"Fake key ID `([0-9a-f]{32})` and fake secret `([0-9a-f]{64})`\.\n\n"
+        r"Request \(body has no trailing newline\):\n\n```\n([A-Z]+) (/v1/\S+)\n([^\n]+)\n```\n\n"
+        r"Exact signed text \(no trailing newline\):\n\n```\n([^`]+)\n```\n\n"
+        r"Resulting headers:\n\n```\n([^`]+)\n```",
+        text, re.M,
+    )
+    if not example:
+        return [f"{label} is missing or incomplete"]
+    key, secret, method, target, body, signed, headers = example.groups()
+    fields = signed.splitlines()
+    if len(fields) != 6 or not re.fullmatch(r"[0-9a-f]{32}\n[0-9]{13}\n[0-9]{16}", "\n".join(fields[:3])):
+        return [f"{label} must show the six signed fields in order"]
+    generation, timestamp, nonce = fields[:3]
+    body = body.encode()
+    if fields[3:] != [method, target, hashlib.sha256(body).hexdigest()]:
+        return [f"{label} signs the wrong method, target or body hash"]
+    signature = sign(bytes.fromhex(secret), generation, timestamp, nonce, method, target, body)
+    expected = "\n".join(f"{name}: {value}" for name, value in zip(
+        SIGNED_HEADERS, (key, generation, timestamp, nonce, signature), strict=True,
+    ))
+    if headers != expected:
+        return [f"{label} shows headers that differ from the signed request"]
+    return []
+
+
 def problems_of_docs(t, desc, router, code):
     problems = []
     page = t["docs"]
@@ -617,6 +647,7 @@ def check(t):
     problems += problems_of_numbers(t, desc)
     problems += problems_of_tables(t, desc)
     problems += problems_of_docs(t, desc, router, code)
+    problems += problems_of_skill(t["skill"])
     problems += problems_of_llms(t, desc)
     problems += problems_of_discovery(t, desc)
     problems += problems_of_liquidity(t)
@@ -648,6 +679,7 @@ def main():
     print(f"PASS: openapi.json describes the {len(router)} paths and {operations} operations of the router, each with the scope and security its handler takes and the request fields its parser reads")
     print(f"PASS: openapi.json describes the {len(code)} refusal codes the code can answer, each with its status, and no other")
     print("PASS: docs/index.html shows every route and code, and each signed example request carries the signature the scheme gives")
+    print("PASS: skill.md's worked example shows the exact signed text and matching request headers")
     print("PASS: llms.txt follows llmstxt.org, links the description and the docs, and rules out real money")
     print("PASS: llms.txt lists every route group and public route, the MCP tools and what the server leaves out, and api-index.json lists the same groups and routes as openapi.json")
     print("PASS: llms.txt and the quickstart say the operator runs a bot that quotes both sides on test funds, and liquidity is never guaranteed")

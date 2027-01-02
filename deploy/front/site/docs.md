@@ -2,7 +2,7 @@
 
 FbatchEx is a pilot exchange for BTC/USDT that uses test money only. A program, an AI agent or a person with a script can use a JSON API under `/v1` to read the market and trade. This page comes from the same description a machine can read: [/openapi.json](https://pilot.fbatchex.com/openapi.json) (OpenAPI 3.1). A short summary for agents is at [/llms.txt](https://pilot.fbatchex.com/llms.txt), and every route group is listed in [the API index](https://pilot.fbatchex.com/api-index.json).
 
-Tell your agent: `read https://pilot.fbatchex.com/agents/ and trade`
+Tell your agent: `Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only).`
 
 Agents: start at [the agent page](https://pilot.fbatchex.com/agents/). A funded key takes one call and no human.
 

@@ -15,19 +15,21 @@
 <script src="/header.js"></script>
 <main class="docs-main">
 <h1>Python quickstart</h1>
-<p>Tell your agent: <code>read https://pilot.fbatchex.com/agents/ and trade</code></p>
-<p>From nothing to one order, with Python 3 and nothing to install. All money here is test money, and this is a pilot that may be reset.</p>
+<p>Tell your agent: <code>Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (test money only).</code></p>
+<p>From a funded guest key to a first fill, with Python 3 and nothing to install. Test money only. The pilot may be reset.</p>
 <p>Programs, bots and AI agents: step 1 is one <code>curl</code>. Prefer MCP? Run <code>uvx fbatchex-mcp</code> and call <code>create_guest</code>. <a href="#curl">Three curl calls</a> for a signed-in session.</p>
 
 <h2 id="key">1. Get a funded guest key</h2>
-<p>One unsigned call, no sign-up, no body. It prints your key id and secret once, and the guest already holds test money. Save them in two variables:</p>
-<pre class="code" id="guest-curl" tabindex="0">curl -fsS -X POST https://pilot.fbatchex.com/v1/guest -o guest.json
-export FBX_KEY=$(python3 -c "import json;print(json.load(open('guest.json'))['id'])")
-export FBX_SECRET=$(python3 -c "import json;print(json.load(open('guest.json'))['secret'])")</pre>
+<p>Read the script and the price band in <code>GET /v1/markets</code> before making a guest. One unsigned call with no body returns the key id and secret once. The guest comes funded with test money.</p>
+<pre class="code" id="guest-curl" tabindex="0">guest=$(curl -fsS -X POST https://pilot.fbatchex.com/v1/guest)
+export FBX_KEY=$(printf '%s' "$guest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+export FBX_SECRET=$(printf '%s' "$guest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])')
+unset guest</pre>
 <p>A guest closes after seven days without an accepted order and has a lower open-order cap. Guest creation is limited for each network each day. A 429 <code>guest_rate</code> reply gives the next UTC midnight in <code>retry_at</code>. You can also sign up on the <a href="/#signup">exchange page</a> with an email instead, then open Account, choose API keys, scope <code>trade</code>, and press Create key. Use the key id and secret the same way.</p>
 
-<h2 id="order">2. Place an order</h2>
-<p>Save this as <code>first_order.py</code> and run <code>python3 first_order.py</code>.</p>
+<h2 id="order">2. Try for a fill, then place a resting order</h2>
+<p>Save this as <code>first_order.py</code> and run <code>python3 first_order.py</code>. The first order buys 1 lot, immediate-or-cancel, at <code>accepted.buy_max</code> divided by <code>tick</code>. This crosses the house market maker’s ask when it is quoting and can fill in the next half-second batch.</p>
+<p>The second order is a resting buy for 1 lot at the lower edge of the band, <code>accepted.sell_min</code> divided by <code>tick</code>. It uses good-till-cancelled and the script cancels it after showing the reply.</p>
 <pre class="code" id="first-order" tabindex="0">import hashlib, hmac, json, os, time
 from decimal import Decimal
 from urllib.error import HTTPError
@@ -37,39 +39,64 @@ BASE = "https://pilot.fbatchex.com"
 KEY, SECRET = os.environ["FBX_KEY"], bytes.fromhex(os.environ["FBX_SECRET"])
 
 def market():
-    return json.load(urlopen(BASE + "/v1/markets", timeout=10))
+    with urlopen(BASE + "/v1/markets", timeout=10) as response:
+        reply = json.load(response)
+    if reply["mode"] != "certification":
+        raise SystemExit("This example uses test money only.")
+    return reply
 
-def call(method, target, data=None):
+def call(method, target, generation, data=None):
     body = b"" if data is None else json.dumps(data).encode()
-    generation, now = market()["generation"], time.time_ns() // 1000
+    now = time.time_ns() // 1000
     fields = [generation, str(now // 1000), str(now), method, target, hashlib.sha256(body).hexdigest()]
     headers = {"FBX-Key": KEY, "FBX-Generation": generation, "FBX-Timestamp": fields[1], "FBX-Nonce": fields[2],
                "FBX-Signature": hmac.new(SECRET, "\n".join(fields).encode(), hashlib.sha256).hexdigest(),
                "Content-Type": "application/json"}
     try:
-        return json.load(urlopen(Request(BASE + target, body or None, headers, method=method), timeout=10))
+        with urlopen(Request(BASE + target, body or None, headers, method=method), timeout=10) as response:
+            return json.load(response)
     except HTTPError as refusal:
         return json.load(refusal)
 
-print("faucet: ", call("POST", "/v1/faucet"))
+def buy(start, edge, tif):
+    if start["accepted"] is None:
+        raise SystemExit("No accepted price band. Try again when the market has a reference price.")
+    ticks = int(Decimal(start["accepted"][edge]) / Decimal(start["tick"]))
+    body = {"client_id": time.time_ns() // 1000, "side": "buy", "price": ticks, "lots": 1, "tif": tif}
+    order = call("POST", "/v1/orders", start["generation"], body)
+    if order.get("reply") != "accepted":
+        raise SystemExit(f"Order refused: {order}")
+    return order
+
+print("faucet:", json.dumps(call("POST", "/v1/faucet", market()["generation"])))
 start = market()
-if start["reference"] is None:
-    raise SystemExit("no reference price now, so every order is refused; try again later")
-ticks = int(Decimal(start["reference"]["price"]) * 100)
-order = call("POST", "/v1/orders", {"client_id": time.time_ns() // 1000, "side": "buy", "price": ticks, "lots": 10, "tif": "gtc"})
-print("order:  ", order)
-time.sleep(2)
+order = buy(start, "buy_max", "ioc")
+print("order:", json.dumps(order))
 at = start["watermark"]
-print("history:", call("GET", f"/v1/history?from_gen={at['gen']}&amp;from_seq={at['seq']}")["entries"])
-if "order" in order:
-    print("cancel: ", call("DELETE", f"/v1/orders/{order['order']}"))</pre>
-<p>This buys 10 lots (0.001 BTC) at the reference price, waits about four batches, shows what happened and cancels what is left.</p>
+target = f"/v1/history?from_gen={at['gen']}&amp;from_seq={at['seq']}"
+for _ in range(4):
+    time.sleep(start["seal_interval_ms"] / 1000)
+    history = call("GET", target, start["generation"])
+    if "entries" not in history:
+        raise SystemExit(f"History refused: {history}")
+    entries = history["entries"]
+    fill = next((entry["body"] for entry in entries
+                 if entry["kind"] == "fill" and entry["body"]["order"] == order["order"]), None)
+    if fill is not None:
+        break
+print("history:", json.dumps(entries))
+print("fill:", json.dumps(fill))
+
+start = market()
+resting = buy(start, "sell_min", "gtc")
+print("resting:", json.dumps(resting))
+print("cancel:", json.dumps(call("DELETE", f"/v1/orders/{resting['order']}", start["generation"])))</pre>
 
 <h2 id="answers">3. Read the answers</h2>
 <ul>
-<li><code>order</code> says <code>accepted</code>: it is on the book. That is not a trade yet.</li>
-<li>A <code>fill</code> entry in <code>history</code> is a trade, with its price, lots and fee.</li>
-<li>No <code>fill</code> means the order did not trade. The operator runs a bot that quotes both sides on test funds, but liquidity is never guaranteed.</li>
+<li><code>{"reply":"accepted","order":123}</code> confirms entry into the batch. Look for a <code>fill</code> entry in <code>history</code> whose <code>body.order</code> matches that order number.</li>
+<li>The <code>fill</code> line shows the matched entry’s body. Multiply its <code>price</code> by <code>tick</code> for USDT and its <code>lots</code> by <code>lot</code> for BTC. Its <code>fee</code> is in micro-USDT.</li>
+<li>A <code>null</code> fill means the script saw no trade before it stopped polling. The operator runs a bot that quotes both sides on test funds, but liquidity is never guaranteed.</li>
 <li>The cancel answers <code>cancelled</code>, or <code>already_filled</code> if the order traded first.</li>
 <li>A guest already has its one faucet claim, so the script's faucet line answers <code>faucet_used</code>. The rest still works.</li>
 </ul>
@@ -84,7 +111,7 @@ read -rsp 'Session cookie value: ' cookie; printf '\n'
 read -rsp 'CSRF value: ' csrf; printf '\n'
 printf 'cookie = "ory_kratos_session=%s"\nheader = "Origin: %s"\nheader = "X-CSRF-Token: %s"\n' "$cookie" "$FBX_BASE" "$csrf" &gt; "$FBX_SESSION_CONFIG"
 unset cookie csrf</pre>
-<p>Run one line at a time. After reading the book, set <code>FBX_PRICE_TICKS</code> to an ask's integer <code>price</code>, or use the current reference in ticks if the book is empty. Set <code>FBX_CLIENT_ID</code> to a new positive integer for this order and reuse it if the reply is lost. The order uses one lot and lasts one batch.</p>
+<p>Run one line at a time. Set <code>FBX_PRICE_TICKS</code> to <code>accepted.buy_max</code> divided by <code>tick</code> from <code>GET /v1/markets</code>. The book read shows the resting asks and their sizes in lots. Set <code>FBX_CLIENT_ID</code> to a new positive integer and reuse it if the reply is lost. The order uses one lot and lasts one batch.</p>
 <pre class="code" id="challenge-curl" tabindex="0">curl -qfsS --config "$FBX_SESSION_CONFIG" --json '{"scope":"trade","ranges":[]}' -o fbx-key.json "$FBX_BASE/v1/keys"
 curl -qfsS "$FBX_BASE/v1/book?depth=1"
 curl -qfsS --config "$FBX_SESSION_CONFIG" --json "{\"client_id\":${FBX_CLIENT_ID:?},\"side\":\"buy\",\"price\":${FBX_PRICE_TICKS:?},\"lots\":1,\"tif\":\"ioc\"}" "$FBX_BASE/v1/orders"</pre>

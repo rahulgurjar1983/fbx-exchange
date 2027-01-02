@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 from playwright.sync_api import expect
@@ -115,13 +116,38 @@ def quickstart_runs(run):
     status, answer = b.signed(run.seller, "DELETE", "/v1/orders")
     if status != 200:
         b.fail(f"the second account's cancel all answered {status}: {answer}")
+    status, guest = b.asked("POST", "/v1/guest")
+    if status != 200:
+        b.fail(f"the quickstart guest call answered {status}")
+    status, market = b.asked("GET", "/v1/markets")
+    if status != 200 or not market["accepted"]:
+        b.fail(f"the quickstart could not read the accepted price band: {status}")
+    tick = Decimal(market["tick"])
+    ask = int(Decimal(market["reference"]["price"]) / tick)
+    status, quote = b.signed(run.seller, "POST", "/v1/orders",
+                             {"client_id": 9_100_002, "side": "sell", "price": ask, "lots": 1, "tif": "gtc"})
+    if status != 200 or quote.get("reply") != "accepted":
+        b.fail(f"the quickstart's counterparty sell answered {status}: {quote}")
     ran = subprocess.run([sys.executable, "-I", "-c", html.unescape(found[0]).replace(PILOT, b.BASE)], capture_output=True, text=True, timeout=120,
-                         check=False, env={**os.environ, "FBX_KEY": run.seller["id"], "FBX_SECRET": run.seller["secret"]})
+                         check=False, env={**os.environ, "FBX_KEY": guest["id"], "FBX_SECRET": guest["secret"]})
     said = dict(line.split(":", 1) for line in ran.stdout.splitlines() if ":" in line)
-    if (ran.returncode or set(said) != {"faucet", "order", "history", "cancel"} or "'reply': 'accepted'" not in said["order"]
-            or "'order_accepted'" not in said["history"] or not re.search(r"'cancelled'|'already_filled'", said["cancel"])):
+    if ran.returncode or set(said) != {"faucet", "order", "history", "fill", "resting", "cancel"}:
         b.fail(f"the quickstart's script exited {ran.returncode} and said {ran.stdout[-1500:]} {ran.stderr[-1000:]}")
-    b.passed("the_docs_page_links_a_python_quickstart_whose_script_run_as_printed_with_a_trade_key_places_reads_and_cancels_an_order")
+    answers = {name: json.loads(value) for name, value in said.items()}
+    order, resting = answers["order"], answers["resting"]
+    fills = b.fills_of(answers["history"], order["order"])
+    if (order["reply"] != "accepted" or resting["reply"] != "accepted" or order["order"] == resting["order"]
+            or answers["cancel"].get("reply") != "cancelled"
+            or len(fills) != 1 or fills[0]["body"] != answers["fill"] or answers["fill"]["lots"] != 1):
+        b.fail(f"the quickstart did not fill one lot and cancel its later resting order: {answers}")
+    at = market["watermark"]
+    status, history = b.signed(guest, "GET", f"/v1/history?from_gen={at['gen']}&from_seq={at['seq']}")
+    orders = [entry["body"] for entry in history.get("entries", []) if entry["kind"] == "order_accepted"]
+    submitted = [(o["side"], o["lots"], o["tif"]) for o in orders]
+    buy_max = int(Decimal(market["accepted"]["buy_max"]) / tick)
+    if status != 200 or submitted != [("buy", 1, "ioc"), ("buy", 1, "gtc")] or orders[0]["price"] != buy_max:
+        b.fail(f"the quickstart did not submit the documented IOC and resting buys: {orders}")
+    b.passed("the quickstart's printed script fills a one-lot IOC at the accepted buy maximum, then places and cancels a resting buy")
 
 
 def links(run, page):
@@ -170,6 +196,5 @@ def checks(run, page):
     desc = served(run)
     described_routes_exist(run, desc)
     live_shapes(run, desc)
-    quickstart_runs(run)
     links(run, page)
     rendered(run, desc)
