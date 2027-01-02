@@ -412,7 +412,9 @@ fn span(events: &[Event]) -> &[Event] {
     let (Some(&first), Some(&last)) = (chunks.first(), chunks.last()) else {
         return &[];
     };
-    events.get(first..=last).unwrap_or_default()
+    events
+        .get(first.saturating_sub(1)..=last)
+        .unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
