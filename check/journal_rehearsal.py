@@ -298,6 +298,16 @@ def budget(name):
     return int(found[0].replace("_", "")) / 1000
 
 
+def needs_seed(served_s, seeded, start_bound_s):
+    if seeded:
+        return None
+    if served_s is not None and served_s < start_bound_s:
+        return None
+    if served_s is None:
+        return "the cold start did not serve and left no usable snapshot"
+    return f"the cold start served in {served_s} s, past the {start_bound_s:g} s start bound, and left no usable snapshot"
+
+
 def pilot_size():
     text = (ROOT / "deploy" / "aws" / "terraform" / "pilot" / "variables.tf").read_text()
     m = re.search(r'variable "exchange_instance_type" \{[^}]*default\s*=\s*"([^"]+)"', text)
@@ -412,6 +422,18 @@ def cold_replay_problems(v, bounds):
     if peak is not None and not peak < bounds["memory_bytes"]:
         out.append(f"peak memory {peak} bytes is not under {bounds['memory_bytes']}")
     return out
+
+
+START_SNAPSHOT_SAID = ("replay: snapshot at ", "replay: no snapshot ")
+
+
+def start_snapshot_line(said):
+    return next((s for s in reversed(said or []) if s.startswith(START_SNAPSHOT_SAID)), None)
+
+
+def pilot_compressed_snapshots():
+    settings = json.loads((ROOT / "deploy" / "aws" / "pilot-settings.json").read_text())
+    return "true" if settings.get("compressed_snapshots") is True else "false"
 
 
 def cold_start_within(replay_s):
@@ -603,7 +625,7 @@ class Stack:
                     "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": str(ur.free_port()), "FBX_MAIL_PORT": str(ur.free_port()),
                     "FBX_TAG": self.project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc"),
                     "FBX_ARCHIVE_EXPIRY_DAYS": str(EXPIRY_DAYS), "FBX_CPUS": str(self.bounds["cpus"]), "FBX_MEMORY": f"{self.bounds['memory_bytes']}b",
-                    "FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"}
+                    "FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false", "FBX_COMPRESSED_SNAPSHOTS": pilot_compressed_snapshots()}
         self.base = f"http://127.0.0.1:{self.env['FBX_PORT']}"
         self.guard()
 
@@ -1145,11 +1167,19 @@ class Run:
         measured = {"served_s": facts["served_s"], "replay_s": facts["replay_s"], "rows": h0,
                     "rows_per_s": round(h0 / facts["served_s"], 1) if facts["served_s"] else None, "peak_memory_bytes": facts["peak_memory_bytes"],
                     "snapshot_before_serving": before, "writer_statement_max_ms": worst, "cap_s": facts["within"]}
-        self.stage("a0_cold_start", problems, measured, start_line=facts["start_line"], attempts=facts["attempts"])
+        said = start_snapshot_line(facts["said"])
+        self.stage("a0_cold_start", problems, measured, start_line=facts["start_line"], attempts=facts["attempts"],
+                   snapshot_line=said or "the exchange printed no line about a snapshot after its start")
         s.compose("stop", "exchange", "front", timeout=900)
-        if facts["served_s"] is not None:
-            self.skip("a0_seed_snapshot", "the cold start served in the pilot's size, so stage a starts the same way")
+        why = needs_seed(facts["served_s"], self.seeded, s.bounds["start_bound_s"])
+        if why is None and self.seeded:
+            self.skip("a0_seed_snapshot", f"the cold start served in the pilot's size and left the snapshot at {self.seeded}, so stage a starts from it")
             return True
+        if why is None:
+            self.short = True
+            self.skip("a0_seed_snapshot", f"the cold start served in {facts['served_s']} s, inside the start bound, so stage a may replay its {h0} rows from row 1")
+            return True
+        say(f"{why} ({said or 'it printed no line about one'}); seeding one so stage a does not start from row 1")
         return self.seed()
 
     def seed(self):
@@ -1164,9 +1194,11 @@ class Run:
             return False
         h0, _ = s.head()
         try:
+            since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             facts = s.restart("a0: seed start with the memory limit lifted", {**env, "FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"}, within=SEED_WITHIN_S)
         finally:
             s.env["FBX_MEMORY"] = f"{s.bounds['memory_bytes']}b"
+        facts["writer_statement_max_ms"] = s.slow_statements(since)[0]
         problems, more = [], {"memory_limit_bytes": facts["memory_limit_bytes"], "cpus": facts["nano_cpus"] / 10**9 if facts["nano_cpus"] else None}
         if facts["served_s"] is None:
             problems.append(never_served(facts))
@@ -1194,10 +1226,13 @@ class Run:
         release, previous = images["release"], images["previous"]
         s.tag(release)
         self.seeded = None
+        self.short = False
         self.restart_plant()
         if not self.a0(release):
             return
         facts, problems = self.started("a: format-1 start", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
+        if not self.seeded and not self.short:
+            problems.append("no snapshot to start from: stage a would replay from row 1 again")
         if self.seeded and not (facts["start_line"] or "").startswith(f"start: from the snapshot at {self.seeded}"):
             problems.append(f"the start said {facts['start_line']!r}, not 'start: from the snapshot at {self.seeded}, ...'")
         if facts["served_s"] is None:

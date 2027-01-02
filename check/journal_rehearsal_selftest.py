@@ -523,6 +523,30 @@ def the_cold_start_is_recorded_not_bounded():
     need('self.started("a: format-1 start"' in go, "stage a, which starts from the snapshot, keeps the 60 s start bound")
 
 
+def the_cold_start_leaves_a_snapshot_for_stage_a():
+    said = ["listening FBX_LISTEN 127.0.0.1:8080", "replay: 20000 records replayed, at g:20000",
+            "replay: no snapshot after 11533562 records: a storage error; the hourly snapshot tries again", "start: from the launch, 0 passed over"]
+    need(jr.start_snapshot_line(said) == said[2], f"the cold start keeps the exchange's own line about its snapshot: {jr.start_snapshot_line(said)}")
+    need(jr.start_snapshot_line(["replay: snapshot at g:9 after 60000 records"]) == "replay: snapshot at g:9 after 60000 records", "a written snapshot's line is kept")
+    need(jr.start_snapshot_line(said[:2]) is None and jr.start_snapshot_line(None) is None, "no line is no line")
+    need(jr.pilot_compressed_snapshots() in ("true", "false"), "the compressed setting is read from the pilot's settings file")
+    need(jr.needs_seed(2053.8, "g:9", 60.0) is None, "a cold start that left a snapshot needs no seed")
+    need(jr.needs_seed(0.5, None, 60.0) is None, "a cold start inside the start bound lets stage a replay from row 1")
+    need(jr.needs_seed(2053.8, None, 60.0) is not None, "a cold start past the start bound with no snapshot is seeded")
+    need(jr.needs_seed(None, None, 60.0) is not None, "a cold start that did not serve is seeded")
+    text = (HERE / "journal_rehearsal.py").read_text()
+    a0 = text[text.index("    def a0(self"):text.index("    def seed(self")]
+    need('snapshot_line=' in a0 and "start_snapshot_line(facts[\"said\"])" in a0, "the cold start's record says why no snapshot was written, in the exchange's words")
+    need("needs_seed(" in a0 and a0.rstrip().endswith("return self.seed()"),
+         "a cold start that left no usable snapshot over a long journal runs the seed stage, never a skip")
+    go = text[text.index("    def go(self"):text.index("    def b(self")]
+    need("no snapshot to start from" in go and "not self.short" in go, "stage a refuses to start a long journal from row 1 again")
+    seed = text[text.index("    def seed(self"):text.index("    def go(self")]
+    need('facts["writer_statement_max_ms"]' in seed, "the seed start's record has the measure every start's record has")
+    prepare = text[text.index("    def prepare(self"):text.index("    def guard(self")]
+    need('"FBX_COMPRESSED_SNAPSHOTS": pilot_compressed_snapshots()' in prepare, "the exchange writes its snapshots as the pilot does")
+
+
 def the_restore_is_fast():
     text = (HERE / "journal_rehearsal.py").read_text()
     body = text[text.index("def restore(stack"):text.index("def put_segments(")]
@@ -564,7 +588,7 @@ def the_wiring():
 def main():
     for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_pending_seal_holds_only_its_own_outcome, the_segment_objects, the_row_judge, the_state_compare,
                  the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_restart_reasons,
-                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_restore_is_fast, the_wiring):
+                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_cold_start_leaves_a_snapshot_for_stage_a, the_restore_is_fast, the_wiring):
         case()
     if FAILS:
         sys.exit(f"FAIL: {len(FAILS)} of {CASES[0]} journal rehearsal cases")
