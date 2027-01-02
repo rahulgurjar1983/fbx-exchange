@@ -784,6 +784,14 @@ def approval_cases(repo, base, tmp):
                words=("already in the last release and approves nothing again",)))
     check("an_approval_that_matches_nothing_in_the_range_is_reported_as_a_note",
           auto_notes(repo, held, tmp, "ap-unused", crates, ["unused approval"]))
+    def rehearsal_docs(r, *more):
+        for rel in ("check/journal_rehearsal.py", "check/journal_rehearsal_selftest.py", "docs/pilot-runbook.md", *more):
+            (r / rel).parent.mkdir(parents=True, exist_ok=True)
+            (r / rel).write_text("changed\n")
+    check("a_checks_and_runbook_range_is_a_tooling_release_though_an_unused_approval_is_noted",
+          auto_notes(repo, held, tmp, "ap-tooling", rehearsal_docs, ["unused approval"], want_class="tooling"))
+    check("a_checks_and_runbook_range_with_a_rust_file_stays_a_stack_release_with_an_unused_approval",
+          auto_notes(repo, held, tmp, "ap-tooling-rust", lambda r: (rehearsal_docs(r), crates(r)), ["unused approval"], want_class="stack"))
     check("an_approval_for_a_stop_that_has_no_evidence_is_invalid_and_the_stop_still_blocks",
           plan(repo, base, tmp, "ap-wipe", lambda r: (wipe_run(r), approve(r, "wipe", "1" * 64)), ["wipe", "approval-invalid"]))
     check("an_approval_file_that_is_not_json_exits_2",
