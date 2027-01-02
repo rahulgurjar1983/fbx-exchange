@@ -640,9 +640,12 @@ class Stack:
                 seen = int(state[1])
                 found = self.attempts(cid, since)
                 if give_up(found) or state[0] in ("exited", "dead"):
+                    ur.docker("update", "--restart", "no", cid)
+                    ur.docker("kill", cid)
                     break
             time.sleep(0.25)
-        found = self.attempts(cid, since)
+        seen_all = self.attempts(cid, since)
+        found = seen_all[:MAX_ATTEMPTS] if give_up(seen_all) else seen_all
         inspect = ur.docker("inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.RestartCount}} {{.State.OOMKilled}}", self.exchange).stdout.split()
         lines = self.logs()
         start_line = next((ln for ln in reversed(lines) if ln.split(" ", 1)[-1].startswith("start: ")), None)
@@ -664,7 +667,7 @@ class Stack:
                  "nano_cpus": int(inspect[0]) if inspect else None, "memory_limit_bytes": int(inspect[1]) if inspect else None,
                  "memory_swap_bytes": int(inspect[2]) if inspect else None, "restarts": inspect[3] if inspect else None,
                  "oom_killed": inspect[4] == "true" if inspect else None, "start_line": start_line.split(" ", 1)[-1] if start_line else None,
-                 "said": said, "attempts": found, "within": within}
+                 "said": said, "attempts": found, "attempts_seen": len(seen_all), "within": within}
         say(f"{label}: served {facts['served_s']} s, replay {replay_s} s, peak {peak} bytes; {facts['start_line']}")
         return facts
 
