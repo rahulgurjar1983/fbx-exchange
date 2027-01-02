@@ -52,6 +52,9 @@ RESTART_PLANT_LINE = "fbx-exchange: FBX_SEAL_INTERVAL_MS is not a number: "
 RESTART_PLANT_FAST_S = 300
 COLD_REPLAY_TIMEOUT_S = 6 * 3600
 SEED_WITHIN_S = 6 * 3600
+COLD_START_FLOOR_S = 900
+COLD_START_HEADROOM = 4
+COLD_START_CEILING_S = 8 * 3600
 SEED_SNAPSHOT_WAIT_S = 75 * 60
 RESTORE_INDEX_MEMORY = "512MB"
 STAGES = ("plant_restart_reason", "a0_cold_replay", "a0_cold_start", "a0_seed_snapshot", "a_format1_start", "plant_no_funding_file", "plant_bad_signature", "b_format2_step", "b_restart_from_step_snapshot", "b_faucet_pays_a_guest",
@@ -411,6 +414,29 @@ def cold_replay_problems(v, bounds):
     return out
 
 
+def cold_start_within(replay_s):
+    if replay_s is None:
+        return COLD_START_CEILING_S
+    return min(COLD_START_CEILING_S, max(COLD_START_FLOOR_S, replay_s * COLD_START_HEADROOM))
+
+
+def cold_start_problems(facts, bounds):
+    out = []
+    if facts["nano_cpus"] != bounds["cpus"] * 10**9 or facts["memory_limit_bytes"] != bounds["memory_bytes"] or facts["memory_swap_bytes"] != bounds["memory_bytes"]:
+        out.append(f"the exchange ran with NanoCpus {facts['nano_cpus']}, Memory {facts['memory_limit_bytes']}, MemorySwap {facts['memory_swap_bytes']}, "
+                   f"not the pilot's {bounds['cpus']} CPUs and {bounds['memory_bytes']} bytes")
+    if facts["oom_killed"] or any(a["oom"] for a in facts.get("attempts") or []):
+        out.append("the exchange was killed for memory")
+    if facts["served_s"] is None:
+        out.append(never_served(facts))
+        return out
+    if facts["peak_memory_bytes"] is not None and not facts["peak_memory_bytes"] < bounds["memory_bytes"]:
+        out.append(f"peak memory {facts['peak_memory_bytes']} bytes is not under {bounds['memory_bytes']}")
+    if facts["restarts"] != "0":
+        out.append(f"RestartCount {facts['restarts']}: {describe_attempts(facts.get('attempts') or [])}")
+    return out
+
+
 def host_memory_bytes(meminfo):
     m = re.search(r"^MemTotal:\s+(\d+) kB$", meminfo, re.M)
     return int(m.group(1)) * 1024 if m else None
@@ -437,7 +463,10 @@ def cold_start_line(result):
                 f"peak {mib(replay.get('peak_memory_bytes'))}) in {b['cpus']} CPUs and {b['memory_bytes'] // 2**20} MiB") if replay else ""
     served = (start.get("measured") or {}).get("served_s")
     if served is not None:
-        return f"cold start from the first record: served {served} s after its process started, peak {mib(start['measured'].get('peak_memory_bytes'))}{windowed}"
+        m = start["measured"]
+        snap = {True: "yes", False: "no"}.get(m.get("snapshot_before_serving"), "not read")
+        return (f"cold start from the first record: served {served} s after its process started ({m.get('rows_per_s')} rows/s), "
+                f"peak {mib(m.get('peak_memory_bytes'))}, snapshot written before serving: {snap}{windowed}")
     kills = [a["reason"] for a in start.get("attempts") or []]
     seed = (st.get("a0_seed_snapshot") or {}).get("measured") or {}
     lifted = (f"; with the memory limit lifted it served in {seed['served_s']} s and peaked at {mib(seed.get('peak_memory_bytes'))}"
@@ -1095,10 +1124,28 @@ class Run:
         self.stage("a0_cold_replay", cold_replay_problems(v, s.bounds), {"rows": v["rows"], "replay_s": v["verifier_s"], "rows_per_s": rows_per_s(v),
                                                                       "peak_memory_bytes": v["verifier_peak_memory_bytes"], "exit": v["verifier_exit"]},
                    said=v["verifier_said"])
-        facts, problems = self.started("a0: cold start from the first record", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"})
+        h0, _ = s.head()
+        since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        facts = s.restart("a0: cold start from the first record", {"FBX_FORMAT2_STEP": "false", "FBX_FORMAT3_SWITCH": "false"},
+                          within=cold_start_within(v["verifier_s"] if v["verifier_ok"] else None))
+        problems = cold_start_problems(facts, s.bounds)
         if facts["start_line"] and not facts["start_line"].startswith("start: from the launch"):
             problems.append(f"the start said {facts['start_line']!r}, not a start from the launch: the throwaway bucket should hold no snapshot yet")
-        self.stage("a0_cold_start", problems, self.measured(facts, replay_s=facts["replay_s"]), start_line=facts["start_line"], attempts=facts["attempts"])
+        worst, over = s.slow_statements(since)
+        problems += [f"a writer statement reached the {s.bounds['writer_transaction_s']:g} s limit: {o}" for o in over]
+        before = None
+        if facts["served_s"] is not None:
+            served_at = s.started_at() + facts["served_s"]
+            snap = s.psql("journal", f"SELECT line FROM journal WHERE seq > {int(h0)} AND kind = 'snapshot' ORDER BY seq LIMIT 1")
+            before = bool(snap) and record_time(snap) <= served_at
+            if before:
+                body = json.loads(snap)["body"]
+                if s.object_size(f"snapshots/{body['covers_gen']}/{int(body['covers_seq']):020}") is not None:
+                    self.seeded = f"{body['covers_gen']}:{body['covers_seq']}"
+        measured = {"served_s": facts["served_s"], "replay_s": facts["replay_s"], "rows": h0,
+                    "rows_per_s": round(h0 / facts["served_s"], 1) if facts["served_s"] else None, "peak_memory_bytes": facts["peak_memory_bytes"],
+                    "snapshot_before_serving": before, "writer_statement_max_ms": worst, "cap_s": facts["within"]}
+        self.stage("a0_cold_start", problems, measured, start_line=facts["start_line"], attempts=facts["attempts"])
         s.compose("stop", "exchange", "front", timeout=900)
         if facts["served_s"] is not None:
             self.skip("a0_seed_snapshot", "the cold start served in the pilot's size, so stage a starts the same way")

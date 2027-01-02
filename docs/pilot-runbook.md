@@ -2176,7 +2176,13 @@ read back from the running container into the result):
    memory.
 3. `a0_cold_start`: the writer's own start from the first record. The dump holds no snapshot (those
    live in the pilot's records bucket), so this is the pilot's start after a restore from its
-   database when no snapshot survives. It is judged by the same bounds as any start.
+   database when no snapshot survives. A start from the launch is a recovery outside the 60 s
+   start bound, so this stage passes when the start serves at all inside 2 CPUs and 2 GiB, without
+   a restart. It records the time to serving, rows a second, peak memory and whether the writer
+   wrote a snapshot before serving; stage a must then start from that snapshot, within 60 s. A hung
+   start still ends: the cap is four times the `a0_cold_replay` time, at least 15 minutes and at
+   most 8 hours (`COLD_START_HEADROOM`, `COLD_START_FLOOR_S`, `COLD_START_CEILING_S`). The four
+   times leave room for the snapshot the start writes and for a busier machine than the replay saw.
 4. `a0_seed_snapshot`, only when `a0_cold_start` did not serve: the same start with the memory limit
    lifted to the machine's (still 2 CPUs). It records the time to serve and the peak memory a cold
    start needs, then waits up to 75 minutes for the writer's hourly snapshot and checks its object is
@@ -2218,10 +2224,10 @@ what an approval entry's `rehearsal` field cites (see "Approving a planned chang
 breaks, b (with its restart and the guest) and e all PASS on a fresh dump, with the owner's own
 signed file given as `--funding-file`. Before the format switch: the same, plus c, the no-grant break,
 d and the refusal of the previous release, run with the reader release and `--format3`. In both,
-`plant_restart_reason` and `a0_cold_replay` must PASS. Until issue 767 is fixed, `a0_cold_start` fails
-on the real journal (the writer's start from row 1 holds every row in memory and is killed at 2 GiB),
-so the verdict is FAIL. Every other stage must still PASS, and the approval entry names issue 767 as
-the known failure.
+`plant_restart_reason`, `a0_cold_replay` and `a0_cold_start` must PASS. A release without the fix
+for issue 767 fails `a0_cold_start` on the real journal (its start from row 1 holds every row in
+memory and is killed at 2 GiB, `exit 137, killed for memory`). The seed stage then lets the later
+stages run, but the verdict stays FAIL.
 
 ## A Bitcoin payment the node dropped (issue 618)
 
