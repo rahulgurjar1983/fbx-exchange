@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -585,10 +587,161 @@ def the_wiring():
     need("## Rehearsing the upgrades on a copy of the real journal" in runbook and "python3 -I check/journal_rehearsal.py run" in runbook, "the runbook gives the command")
 
 
+@contextlib.contextmanager
+def account_fixture(work):
+    generation = "a" * 32
+    funds = {f"{asset}_{kind}": "0" for asset in ("btc", "usdt") for kind in ("available", "reserved", "held")}
+    funds["fee_reserved"] = "0"
+    routes = {"/v1/balance": funds, "/v1/orders/open": {"orders": []}, "/v1/fills": {"fills": []}}
+    fixture = {"polls": 0, "reads": [], "failure": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, response = 200, {"generation": generation, "watermark": {"gen": generation, "seq": 9 if fixture["polls"] < 3 else 10}}
+            if self.path == "/v1/live":
+                response = {"state": "serving"}
+            elif self.path == "/v1/status":
+                fixture["polls"] += 1
+                if fixture["polls"] == 1:
+                    status, response = 503, {"state": "resuming", "code": "resuming"}
+                else:
+                    response["state"] = "serving"
+            elif self.path == "/v1/book?depth=3":
+                response.update(bids=[], asks=[], as_of=None if 0 < fixture["polls"] < 4 else "2027-01-01T00:00:00Z")
+            elif self.path == "/v1/leaderboard":
+                response.update(ranked=[], unranked=[], operator=[], warming=fixture["polls"] < 5)
+            elif self.path in routes:
+                fixture["reads"].append((self.path, fixture["polls"]))
+                if fixture["polls"] < 5:
+                    status, response = 503, {"code": "stopped"}
+                elif fixture["failure"] and fixture["failure"][0] == self.path:
+                    _, status, response = fixture["failure"]
+                else:
+                    response.update(routes[self.path])
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(response if isinstance(response, bytes) else json.dumps(response).encode())
+
+        def log_message(self, *args):
+            return
+
+    key = work / "read.json"
+    key.write_text(json.dumps({"account": "fixture", "id": "read", "scope": "read", "secret": "00" * 32}))
+    key.chmod(0o600)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            stack = jr.Stack(work, "release", "previous", None, [], jr.budgets())
+            stack.base = f"http://127.0.0.1:{server.server_port}"
+            stack.accounts = [("fixture", key)]
+            stack.head = lambda **kw: (10, 1)
+            yield stack, fixture
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def the_account_state_waits_and_rejects_errors():
+    with tempfile.TemporaryDirectory() as tmp, account_fixture(Path(tmp)) as (stack, fixture):
+        need(jr.fbx_request.call(stack.base, "GET", "/v1/live")[0] == 200, "the fixture is live before its account state is ready")
+        before = stack.state()
+        routes = ["/v1/balance", "/v1/orders/open", "/v1/fills"]
+        need(fixture["reads"] == [(route, 5) for route in routes], f"no account reads precede the serving writer, acknowledged head, book and leaderboard: {fixture['reads']}")
+        need(jr.compare_states(before, {**before, "accounts": {"fixture": {**before["accounts"]["fixture"], "fills": [{"order": 4}]}}})
+             == ["fixture: fills [] -> [{'order': 4}]"], "fills are part of the state comparison")
+        fixture["polls"] = 5
+        for route, status, response in (("/v1/balance", 503, {"code": "stopped"}), ("/v1/orders/open", 200, {}),
+                                        ("/v1/fills", 503, b"unavailable")):
+            fixture["failure"] = (route, status, response)
+            fixture["reads"].clear()
+            need(refused(stack.state, f"{route} answered {status} while taking the before state"), f"{route} HTTP {status} or invalid shape names the before state and yields no comparison value")
+            need([got for got, _ in fixture["reads"]].count(route) == 1, f"{route} is read once even if it fails")
+
+
+def the_bad_plant_leaves_the_format2_attempt_visible():
+    with tempfile.TemporaryDirectory() as tmp, account_fixture(Path(tmp)) as (stack, fixture):
+        fixture["polls"] = 5
+        facts = {"served_s": 1, "replay_s": 1, "peak_memory_bytes": 1, "writer_statement_max_ms": 0,
+                 "start_line": "start: from the launch", "said": [jr.LINES["no_file"], jr.LINES["bad_signature"]]}
+        stack.tag = stack.trade_key = stack.place_step_file = lambda _: None
+        stack.compose = lambda *args, **kw: None
+        stack.rows_after = lambda _: []
+        stack.read_keys = lambda: []
+        stack.verifier = lambda _: {"verifier_ok": True, "rows": 10}
+        stack.remove_step_file = lambda: None
+        stack.restart = lambda label, env: facts
+
+        def pending_seal(_):
+            raise jr.Refused("the pending-seal order answered 409")
+
+        stack.pending_seal = pending_seal
+        result = {"stages": {}}
+
+        class FixtureRun(jr.Run):
+            def restart_plant(self):
+                return
+
+            def a0(self, release):
+                self.short = True
+                return True
+
+            def started(self, label, env):
+                if label == "plant_no_funding_file":
+                    fixture["failure"] = ("/v1/balance", 503, {"code": "stopped"})
+                elif label == "plant_bad_signature":
+                    fixture["failure"] = None
+                return facts, []
+
+        stages = result["stages"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                FixtureRun(stack, result).go({"funding": [{"operators": [{"signature": "00"}]}]},
+                                             {"release": {"fbx-exchange": "release"}, "previous": {}}, {}, None)
+            except jr.Refused:
+                pass
+        need(stages.get("plant_no_funding_file", {}).get("problems") == ["/v1/balance answered 503 while taking the after state"],
+             f"the planted failure names the read and compares no HTTP error as state: {stages.get('plant_no_funding_file')}")
+        need(stages.get("plant_bad_signature", {}).get("problems") == [], "the next plant still compares its own state")
+        need(stages.get("b_format2_step", {}).get("problems") == ["the pending-seal order answered 409"], "the attempt to plant stage b's seal is reported under b_format2_step")
+        need(all("b_format2_step" in stages.get(name, {}).get("skipped", "") for name in jr.STAGES[jr.STAGES.index("b_format2_step") + 1:]),
+             "stages that require a successful format-2 step name b_format2_step as the reason they were skipped")
+
+
+def the_cold_start_measures_the_snapshot():
+    t = 1_798_844_472.0
+    generation = "a" * 32
+    start = stamp(t + 20, "start: from the launch, 0 passed over")
+    snapshot = stamp(t + 23.25, f"replay: snapshot at {generation}:80000 after 80000 records")
+    measure = getattr(jr, "replay_timing", lambda *args: {})
+    need(measure([start, snapshot], t, t + 24.5) == {"replay_s": 20, "snapshot_write_s": 3.25, "replay_end_to_serving_s": 4.5},
+         "the snapshot log measures the write separately from the full time between replay and serving")
+    need(measure([start], t, t + 21).get("snapshot_write_s", "missing") is None, "a short replay has no startup snapshot write time")
+    bounds = jr.budgets()
+    snap = {"time": stamp(t + 22, "").split()[0].replace(".000000000", ".000000"), "body": {"covers_gen": generation, "covers_seq": 80000}}
+    facts = {"served_s": 24.5, "replay_s": 20, "snapshot_write_s": 3.25, "replay_end_to_serving_s": 4.5, "peak_memory_bytes": 1, "within": 900,
+             "nano_cpus": bounds["cpus"] * 10**9, "memory_limit_bytes": bounds["memory_bytes"], "memory_swap_bytes": bounds["memory_bytes"],
+             "oom_killed": False, "restarts": "0", "start_line": start.split(" ", 1)[1], "said": [snapshot.split(" ", 1)[1]], "attempts": []}
+    got = []
+    stack = jr.argparse.Namespace(bounds=bounds, head=lambda: (79999, 1), started_at=lambda: t, restart=lambda *a, **kw: facts,
+                                  verifier=lambda *a, **kw: {"rows": 79999, "verifier_s": 20, "verifier_ok": True, "verifier_peak_memory_bytes": 1,
+                                                             "verifier_exit": 0, "verifier_said": "REPLAY ok"},
+                                  slow_statements=lambda _: (0, []), psql=lambda *args: json.dumps(snap), compose=lambda *a, **kw: None,
+                                  object_size=lambda key: got.append(key) or 43210)
+    result = {"stages": {}}
+    with contextlib.redirect_stdout(io.StringIO()):
+        jr.Run(stack, result).a0({"fbx-exchange": "release"})
+    measured = result["stages"]["a0_cold_start"]["measured"]
+    need(got == [f"snapshots/{generation}/{80000:020}"] and measured.get("snapshot_bytes") == 43210
+         and measured.get("snapshot_write_s") == 3.25 and measured.get("replay_end_to_serving_s") == 4.5,
+         f"the cold start records the throwaway object's size and both startup intervals: {measured}")
+
+
 def main():
     for case in (the_loopback_guard, the_checksum_refusal, the_backup_chain, the_dump_input, the_pending_seal_holds_only_its_own_outcome, the_segment_objects, the_row_judge, the_state_compare,
                  the_bounds_come_from_the_code, the_refusal_lines_are_the_codes, the_reader_release_is_detected, the_work_directory_and_keys, the_restart_reasons,
-                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_cold_start_leaves_a_snapshot_for_stage_a, the_restore_is_fast, the_wiring):
+                 the_cold_start_stages, the_cold_start_is_recorded_not_bounded, the_cold_start_leaves_a_snapshot_for_stage_a, the_restore_is_fast, the_wiring,
+                 the_account_state_waits_and_rejects_errors, the_bad_plant_leaves_the_format2_attempt_visible, the_cold_start_measures_the_snapshot):
         case()
     if FAILS:
         sys.exit(f"FAIL: {len(FAILS)} of {CASES[0]} journal rehearsal cases")
