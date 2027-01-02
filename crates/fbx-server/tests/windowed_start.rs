@@ -362,13 +362,22 @@ async fn a_long_start_from_the_launch_writes_a_snapshot_the_next_start_loads() {
     let (live, _) = long_journal(&w, past_the_snapshot_bound(), false).await;
     let (engine, head) = (live.engine().clone(), live.head());
     live.release().await.expect("released");
-    let first = w.start("b").await;
+    let mut first = w.start("b").await;
     assert_eq!(first.restored_from(), None, "there is no snapshot");
     assert!(
         first.start_replay().rows > START_SNAPSHOT_ROWS,
         "{} records",
         first.start_replay().rows
     );
+    assert_eq!(
+        first.start_replay().snapshot,
+        None,
+        "the start leaves the snapshot to its caller, after the snapshot settings"
+    );
+    first
+        .snapshot_after_a_long_start(UtcMicros::new(T0))
+        .await
+        .expect("the snapshot after a long start");
     assert_eq!(
         first.start_replay().snapshot,
         Some(head),
@@ -400,6 +409,57 @@ async fn a_long_start_from_the_launch_writes_a_snapshot_the_next_start_loads() {
     assert_eq!(second.start_replay().snapshot, None);
     assert!(second.start_replay().progress.is_empty());
     assert_eq!(second.engine(), &engine);
+}
+
+#[tokio::test]
+async fn the_snapshot_after_a_long_start_follows_the_compressed_snapshots_setting() {
+    let w = world().await;
+    let (live, _) = long_journal(&w, past_the_snapshot_bound(), false).await;
+    let (engine, head) = (live.engine().clone(), live.head());
+    live.release().await.expect("released");
+    let mut first = w.start("b").await;
+    first.set_compressed_snapshots(true);
+    first
+        .snapshot_after_a_long_start(UtcMicros::new(T0))
+        .await
+        .expect("the snapshot after a long start");
+    assert_eq!(first.start_replay().snapshot, Some(head));
+    assert!(
+        w.store
+            .compressed_snapshot(head)
+            .await
+            .expect("a get")
+            .is_some(),
+        "the object is compressed, as the hourly snapshot is"
+    );
+    assert_eq!(
+        w.store.snapshot(head).await.expect("a get"),
+        None,
+        "no uncompressed object"
+    );
+    first.release().await.expect("released");
+    let second = w.start("c").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(head),
+        "the next start loads it"
+    );
+    assert_eq!(second.start_replay().rows, 1);
+    assert_eq!(second.engine(), &engine);
+}
+
+#[tokio::test]
+async fn a_short_start_writes_no_snapshot_after_it() {
+    let w = world().await;
+    let (live, _) = long_journal(&w, past_the_window(), false).await;
+    live.release().await.expect("released");
+    let mut started = w.start("b").await;
+    started
+        .snapshot_after_a_long_start(UtcMicros::new(T0))
+        .await
+        .expect("nothing to do");
+    assert_eq!(started.start_replay().snapshot, None);
+    assert!(w.store.snapshots().await.expect("list").is_empty());
 }
 
 fn span(events: &[Event]) -> &[Event] {
