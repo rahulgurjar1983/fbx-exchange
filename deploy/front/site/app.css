@@ -1827,6 +1827,10 @@ p.line {
   text-wrap: balance;
 }
 
+#front-sign-in[inert] {
+  visibility: hidden;
+}
+
 #front-pitch {
   min-height: 2lh;
 }

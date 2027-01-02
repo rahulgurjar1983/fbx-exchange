@@ -1182,6 +1182,7 @@
     if (!front.isConnected) app.replaceChildren(front);
     watchFront(front);
     const signInPanel = front.querySelector("#front-sign-in");
+    signInPanel.querySelector("h2").textContent = "Sign in";
     signInPanel.inert = false;
     signInPanel.removeAttribute("aria-hidden");
   }
