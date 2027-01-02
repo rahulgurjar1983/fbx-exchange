@@ -595,8 +595,12 @@ class Stack:
         self.env.update(env or {})
         self.must(self.compose("run", "--rm", "--no-deps", "install", timeout=1800), f"{label}: install")
         self.up_at = int(time.time()) - 1
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
         self.must(r, f"{label}: recreating the exchange")
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "front", timeout=900)
+        state = ur.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", self.exchange).stdout.split()
+        if r.returncode != 0 and state == ["running", "0"]:
+            self.must(r, f"{label}: recreating the front")
         return self.observe(label, expect_serving, within)
 
     def started_at(self):
