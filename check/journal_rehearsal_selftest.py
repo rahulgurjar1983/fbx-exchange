@@ -530,13 +530,19 @@ def the_cold_start_leaves_a_snapshot_for_stage_a():
     need(jr.start_snapshot_line(["replay: snapshot at g:9 after 60000 records"]) == "replay: snapshot at g:9 after 60000 records", "a written snapshot's line is kept")
     need(jr.start_snapshot_line(said[:2]) is None and jr.start_snapshot_line(None) is None, "no line is no line")
     need(jr.pilot_compressed_snapshots() in ("true", "false"), "the compressed setting is read from the pilot's settings file")
+    need(jr.needs_seed(2053.8, "g:9", 60.0) is None, "a cold start that left a snapshot needs no seed")
+    need(jr.needs_seed(0.5, None, 60.0) is None, "a cold start inside the start bound lets stage a replay from row 1")
+    need(jr.needs_seed(2053.8, None, 60.0) is not None, "a cold start past the start bound with no snapshot is seeded")
+    need(jr.needs_seed(None, None, 60.0) is not None, "a cold start that did not serve is seeded")
     text = (HERE / "journal_rehearsal.py").read_text()
     a0 = text[text.index("    def a0(self"):text.index("    def seed(self")]
     need('snapshot_line=' in a0 and "start_snapshot_line(facts[\"said\"])" in a0, "the cold start's record says why no snapshot was written, in the exchange's words")
-    need('facts["served_s"] is not None and self.seeded' in a0 and a0.rstrip().endswith("return self.seed()"),
-         "a cold start that served but left no usable snapshot runs the seed stage, never a skip")
+    need("needs_seed(" in a0 and a0.rstrip().endswith("return self.seed()"),
+         "a cold start that left no usable snapshot over a long journal runs the seed stage, never a skip")
     go = text[text.index("    def go(self"):text.index("    def b(self")]
-    need("no snapshot to start from" in go, "stage a refuses to start from row 1 again")
+    need("no snapshot to start from" in go and "not self.short" in go, "stage a refuses to start a long journal from row 1 again")
+    seed = text[text.index("    def seed(self"):text.index("    def go(self")]
+    need('facts["writer_statement_max_ms"]' in seed, "the seed start's record has the measure every start's record has")
     prepare = text[text.index("    def prepare(self"):text.index("    def guard(self")]
     need('"FBX_COMPRESSED_SNAPSHOTS": pilot_compressed_snapshots()' in prepare, "the exchange writes its snapshots as the pilot does")
 
