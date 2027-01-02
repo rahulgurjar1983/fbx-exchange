@@ -1379,6 +1379,28 @@ AGENT_TELL = "Read https://pilot.fbatchex.com/skill.md and trade on FbatchEx (te
 AGENT_CURL = "curl -fsS -X POST https://pilot.fbatchex.com/v1/guest"
 
 
+def front_sign_in_waits_for_session(run):
+    ctx, page = run.context()
+    who = "**/auth/sessions/whoami"
+    held = []
+    page.route(who, lambda route: held.append(route))
+    with page.expect_request(who):
+        page.goto("/#account")
+    expect(page.locator("#front-agent-text")).to_have_text(AGENT_TELL)
+    exposed = page.get_by_role("heading", name="Sign in", exact=True).count()
+    for route in held:
+        route.continue_()
+    if exposed:
+        b.fail("Sign in is exposed while the session check is pending and the form is inert")
+    b.heading(page, "Sign in")
+    if page.url != b.BASE + "/":
+        b.fail(f"the ready sign-in form still has {page.url}")
+    page.locator("body").click(position={"x": 1, "y": 1})
+    page.keyboard.press("Tab")
+    expect(page.get_by_label("Email", exact=True)).to_be_focused()
+    run.close(ctx)
+
+
 def front_agent_block(run):
     for size in (NARROW, PHONE, TABLET, DESKTOP):
         ctx, page = front_page(run, front_answer(), paused=True, viewport={**size})
@@ -1440,6 +1462,7 @@ FRONT = [
     ("FD9 sign_up_closed_since_is_said_after_the_next_read_with_no_reload", front_sign_up_closes),
     ("FD10 the_front_page_tells_an_agent_what_to_paste_with_a_copy_button_and_the_one_line_curl_at_320_390_820_and_1280_px", front_agent_block),
     ("FD11 the_challenge_and_leaderboard_pages_say_in_one_line_how_a_bot_enters_and_the_terms_page_has_no_script", static_pages_say_how_to_enter),
+    ("FD12 the_agent_instruction_is_visible_while_sign_in_waits_for_the_session", front_sign_in_waits_for_session),
 ]
 
 
