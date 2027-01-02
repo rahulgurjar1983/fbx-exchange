@@ -1164,14 +1164,14 @@
       event.preventDefault();
       if (!s.leaving) signIn();
     });
-    front.querySelector("#front-sign-up").addEventListener("click", () => { say(""); showSignUp(); });
+    front.querySelector("[data-front-sign-up]").addEventListener("click", () => { say(""); showSignUp(); });
     const guest = front.querySelector("#try-guest");
     guest.hidden = !(certification() && s.market?.guest === true && s.market.faucet === true);
     guest.addEventListener("click", () => once(startGuest));
-    const feedback = front.querySelector("#front-feedback");
+    const feedback = front.querySelector("[data-front-feedback]");
     feedback.disabled = false;
     feedback.addEventListener("click", () => showFeedback("sign-in"));
-    front.querySelector("#front-terms").href = TERMS_PATH;
+    front.querySelector("[data-front-terms]").href = TERMS_PATH;
     const challenge = window.fbxChallenge?.front();
     if (challenge) front.querySelector("#front-facts").before(challenge);
     const guide = front.querySelector("#front-agent-guide");
