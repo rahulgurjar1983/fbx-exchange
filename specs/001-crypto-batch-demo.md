@@ -804,6 +804,8 @@ counsel reviews it before any licence application.
       journal position and chain hash it covers.
     - **Restart:** the server finds the active chain (Records 3, "The active chain"), loads
       the newest snapshot whose position and hash lie on it, then replays the chain after it.
+      The replay holds one window of records, not the chain; a long one ends in a new snapshot
+      (plan 1zzp).
     - **Identity store:** every identity change is also a journal event, carrying the identity
       data encrypted under that person's own KMS key. The identity store can therefore be
       rebuilt from the buckets alone. Each person's key is a multi-Region KMS key, made with

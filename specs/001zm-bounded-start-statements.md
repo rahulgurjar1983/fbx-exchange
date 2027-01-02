@@ -106,6 +106,7 @@ p5 did (W1, W8); expect the start to log "migrations applied" once; no wipe, no 
   statement: each statement is bounded, the start's total time is not. The pilot is format 1 (no
   `segment_confirmed` in the last hour of the journal). Plan 1j's bounded start owns it.
 - A start with no snapshot it can use replays the whole journal in one `records(1)` statement.
+  Slice 2 pages the read; plan 1zzp replays it through a window, so memory is bounded too.
 - Request-time queries (`/v1` history, `published_page`) are not audited here.
 
 ## Done when
